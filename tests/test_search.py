@@ -1384,7 +1384,8 @@ def test_an_unfiltered_arm_wider_than_the_index_is_priced_as_a_scan():
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 def test_a_query_batch_is_read_by_rows_whatever_its_layout(dtype):
     """A two dimensional query batch is its rows, as NumPy defines them,
-    whether it is C-ordered, Fortran-ordered or strided."""
+    whether it is C-ordered, Fortran-ordered, strided, in the other byte
+    order or not aligned."""
     rows = np.arange(12, dtype=np.float32).reshape(3, 4) + 1
     index = VectorDatabase().create("hnsw", dim=4, space="l2", expected_size=10)
     assert index.add({"ids": ["a", "b", "c"], "embeddings": rows}).is_success()
@@ -1400,8 +1401,9 @@ def test_a_query_batch_is_read_by_rows_whatever_its_layout(dtype):
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 def test_a_one_dimensional_query_is_read_by_its_values_whatever_its_layout(dtype):
     """search() reads a one dimensional query as NumPy defines its values,
-    whether it is a column, a reversed view or a stepped view, and finds
-    what the same values as a list find."""
+    whether it is a column, a reversed view, a stepped view, a copy in the
+    other byte order or a copy whose values are not aligned, and finds what
+    the same values as a list find."""
     rows = np.arange(12, dtype=np.float32).reshape(3, 4) + 1
     index = VectorDatabase().create("hnsw", dim=4, space="l2", expected_size=10)
     assert index.add({"ids": ["a", "b", "c"], "embeddings": rows}).is_success()
@@ -1413,8 +1415,9 @@ def test_a_one_dimensional_query_is_read_by_its_values_whatever_its_layout(dtype
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 def test_a_one_dimensional_dense_arm_is_read_by_its_values_whatever_its_layout(dtype):
     """query() and explain() read a dense arm's one dimensional array as
-    NumPy defines its values, whether it is a column, a reversed view or a
-    stepped view, and query() finds what the same values as a list find."""
+    NumPy defines its values, whether it is a column, a reversed view, a
+    stepped view, a copy in the other byte order or a copy whose values are
+    not aligned, and query() finds what the same values as a list find."""
     rows = np.arange(12, dtype=np.float32).reshape(3, 4) + 1
     index = VectorDatabase().create("hnsw", dim=4, space="l2", expected_size=10)
     assert index.add({"ids": ["a", "b", "c"], "embeddings": rows}).is_success()

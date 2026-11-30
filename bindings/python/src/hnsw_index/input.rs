@@ -47,11 +47,11 @@ use super::HNSWIndex;
 use crate::conversion::{metadata_value, python_dict_to_value_map};
 use crate::PyEngineError;
 use numpy::{
-    PyArray, PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray2, PyUntypedArray,
-    PyUntypedArrayMethods,
+    PyArray, PyArray1, PyArray2, PyArrayDescrMethods, PyArrayMethods, PyReadonlyArray2,
+    PyUntypedArray, PyUntypedArrayMethods,
 };
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyList, PySequence, PyString};
+use pyo3::types::{PyBytes, PyDict, PyList, PySequence, PyString, PyTuple};
 use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -67,11 +67,15 @@ pub(super) enum SparseInput {
 }
 
 /// One record out of Python, with the vector processed for the space and
-/// the sparse half not yet counted. `generated` is set where the id is one
-/// this call generated, which the insert moves past a held or a named id
-/// under the mutation guard; see `Collection::add_generated_records`.
+/// the sparse half not yet counted. `name` is what `errors` names the
+/// record by: the id the caller gave, or, where `generated` is set, the
+/// record's place in the input. Parsing generates no id. `add` gives a
+/// record with `generated` set a generated id once its sparse half has
+/// passed as well, so a record refused before then takes none, and the
+/// insert moves that id past a held or a named id under the mutation
+/// guard; see `Collection::add_generated_records`.
 pub(super) struct Parsed {
-    pub(super) id: String,
+    pub(super) name: String,
     pub(super) vector: Vec<f32>,
     pub(super) metadata: HashMap<String, Value>,
     pub(super) sparse: SparseInput,
@@ -79,11 +83,11 @@ pub(super) struct Parsed {
 }
 
 impl Parsed {
-    /// A record of the dense space alone, with no metadata, under the id
-    /// `id` this call generated.
-    fn generated_dense(id: String, vector: Vec<f32>) -> Self {
+    /// A record of the dense space alone, with no metadata, at the place
+    /// `name` in the input, which takes a generated id in `add`.
+    fn generated_dense(name: String, vector: Vec<f32>) -> Self {
         Parsed {
-            id,
+            name,
             vector,
             metadata: HashMap::new(),
             sparse: SparseInput::None,
@@ -238,24 +242,35 @@ fn parallel_list<'py>(dict: &Bound<'py, PyDict>, key: &str) -> Option<Bound<'py,
         .and_then(|item| item.cast::<PyList>().ok().cloned())
 }
 
-/// A two dimensional array of `f32` or of `f64`, as `add` reads one. An
-/// `f64` array is narrowed to `f32` in one pass, as `search` narrows one, and
-/// the narrowing is the rounding `extract::<f32>` applies to each element.
+/// A two dimensional array of `f32` or of `f64`, as `add` reads one, held
+/// C-ordered, aligned and in the machine's byte order. An `f64` array is
+/// narrowed to `f32` in one pass, as `search` narrows one, and the narrowing
+/// is the rounding `extract::<f32>` applies to each element.
 enum Rows<'py> {
     F32(PyReadonlyArray2<'py, f32>),
     F64(PyReadonlyArray2<'py, f64>),
 }
 
 impl<'py> Rows<'py> {
-    /// The array `value` is, where it is a two dimensional array of either.
-    fn of(value: &Bound<'py, PyAny>) -> Option<Rows<'py>> {
-        if let Ok(array) = value.cast::<PyArray2<f32>>() {
-            return Some(Rows::F32(array.readonly()));
+    /// The array `value` is, where it is a two dimensional array of
+    /// `float32` or `float64` in either byte order: `value` itself where it
+    /// is C-ordered, aligned and in the machine's byte order, and NumPy's
+    /// copy of it otherwise; see [`in_native_order`] and [`c_ordered`].
+    fn of(value: &Bound<'py, PyAny>) -> PyResult<Option<Rows<'py>>> {
+        let Ok(array) = value.cast::<PyUntypedArray>() else {
+            return Ok(None);
+        };
+        if array.ndim() != 2 {
+            return Ok(None);
         }
-        if let Ok(array) = value.cast::<PyArray2<f64>>() {
-            return Some(Rows::F64(array.readonly()));
+        let array = in_native_order(array)?;
+        if let Ok(array) = array.cast::<PyArray2<f32>>() {
+            return Ok(Some(Rows::F32(c_ordered(array)?.readonly())));
         }
-        None
+        if let Ok(array) = array.cast::<PyArray2<f64>>() {
+            return Ok(Some(Rows::F64(c_ordered(array)?.readonly())));
+        }
+        Ok(None)
     }
 
     fn shape(&self) -> &[usize] {
@@ -271,14 +286,16 @@ impl<'py> Rows<'py> {
     fn given(&self, row: usize, component: usize) -> Option<f64> {
         match self {
             Rows::F32(_) => None,
-            Rows::F64(array) => array.as_array().get([row, component]).copied(),
+            Rows::F64(array) => {
+                let width = array.shape().get(1).copied()?;
+                array.as_slice().ok()?.get(row * width + component).copied()
+            }
         }
     }
 
-    /// Every value, row after row, whatever the array's layout in memory,
-    /// refusing an array whose rows are not `dim` wide with
-    /// `BatchArrayShape`. A C-ordered array is read in place, and any other
-    /// through NumPy's own C-ordered copy; see [`c_ordered`].
+    /// Every value, row after row, refusing an array whose rows are not
+    /// `dim` wide with `BatchArrayShape`. The array is read in place, since
+    /// [`Rows::of`] holds it C-ordered and aligned.
     fn flat(&self, dim: usize) -> Result<Cow<'_, [f32]>, PyEngineError> {
         let shape = self.shape();
         if shape.len() != 2 || shape[1] != dim {
@@ -296,31 +313,49 @@ impl<'py> Rows<'py> {
             .into());
         }
         Ok(match self {
-            Rows::F32(array) if array.is_c_contiguous() => Cow::Borrowed(array.as_slice()?),
-            Rows::F32(array) => Cow::Owned(c_ordered(array)?.readonly().as_slice()?.to_vec()),
-            Rows::F64(array) if array.is_c_contiguous() => Cow::Owned(narrowed(array.as_slice()?)),
-            Rows::F64(array) => Cow::Owned(narrowed(c_ordered(array)?.readonly().as_slice()?)),
+            Rows::F32(array) => Cow::Borrowed(array.as_slice()?),
+            Rows::F64(array) => Cow::Owned(narrowed(array.as_slice()?)),
         })
     }
 }
 
-/// `array` as a C-ordered array of the same values: `array` itself where it
-/// is one, and NumPy's `ascontiguousarray` of it otherwise, so its slice
-/// holds its values in row order whatever its layout in memory, a
-/// Fortran-ordered, a strided or a reversed array among them. `add`,
-/// `search` and `query` read an array's buffer only where it is C-ordered,
-/// and read this copy of it where it is not.
+/// `array` as a C-ordered and aligned array of the same values: `array`
+/// itself where it is one, and otherwise NumPy's copy of it through
+/// `numpy.require` with the requirements `C`, `A` and `E`, an `ndarray`
+/// that is C-ordered and aligned, so its slice holds its values in row
+/// order whatever its layout in memory, a Fortran-ordered, a strided, a
+/// reversed or an unaligned array among them. `ascontiguousarray` hands back
+/// a C-ordered array that is not aligned as it is, and its buffer cannot be
+/// read as a slice. `add`, `search` and `query` read an array's buffer only
+/// where it is C-ordered and aligned, and read this copy of it where it is
+/// not.
 pub(super) fn c_ordered<'py, T: numpy::Element, D: numpy::ndarray::Dimension>(
     array: &Bound<'py, PyArray<T, D>>,
 ) -> PyResult<Bound<'py, PyArray<T, D>>> {
-    if array.is_c_contiguous() {
+    if array.is_c_contiguous() && array.is_aligned() {
         return Ok(array.clone());
     }
     let py = array.py();
-    let copy = py
-        .import(pyo3::intern!(py, "numpy"))?
-        .call_method1(pyo3::intern!(py, "ascontiguousarray"), (array,))?;
+    let copy = py.import(pyo3::intern!(py, "numpy"))?.call_method1(
+        pyo3::intern!(py, "require"),
+        (array, py.None(), ["C", "A", "E"]),
+    )?;
     Ok(copy.cast_into::<PyArray<T, D>>()?)
+}
+
+/// `array` itself, where its values are not floating point values in the
+/// byte order that is not the machine's, and NumPy's C-ordered copy of it in
+/// the machine's byte order where they are, so that `add` reads a `float32`
+/// or `float64` array in either byte order, as `search` reads one.
+fn in_native_order<'py>(array: &Bound<'py, PyUntypedArray>) -> PyResult<Bound<'py, PyAny>> {
+    let dtype = array.dtype();
+    if dtype.kind() != b'f' || dtype.is_native_byteorder() != Some(false) {
+        return Ok(array.clone().into_any());
+    }
+    let py = array.py();
+    let native = dtype.call_method1(pyo3::intern!(py, "newbyteorder"), ("=",))?;
+    py.import(pyo3::intern!(py, "numpy"))?
+        .call_method1(pyo3::intern!(py, "ascontiguousarray"), (array, native))
 }
 
 /// Every value of `values` narrowed to `f32`, the rounding `extract::<f32>`
@@ -397,6 +432,46 @@ fn shaped_as_a_vector(value: &Bound<PyAny>) -> bool {
         return false;
     }
     value.cast::<PySequence>().is_ok() || value.cast::<PyUntypedArray>().is_ok()
+}
+
+/// The keys a batch dict carries and a record dict does not.
+const BATCH_KEYS: [&str; 5] = ["ids", "vectors", "embeddings", "metadatas", "texts"];
+
+/// Whether `dict` is one record rather than a batch. A dict that carries
+/// `id` is one record where it carries `values` or `vector` as well. A dict
+/// that carries no `id` is one record where it carries none of the keys only
+/// a batch carries, and its `values` holds one vector, or it carries
+/// `vector` and no `values`. A batch's `values` is a list of vectors, so a
+/// dict whose `values` holds one vector is read as no batch.
+fn is_one_record(dict: &Bound<PyDict>) -> bool {
+    let has = |key: &str| dict.contains(key).unwrap_or(false);
+    if has("id") {
+        return has("values") || has("vector");
+    }
+    if BATCH_KEYS.iter().any(|key| has(key)) {
+        return false;
+    }
+    match dict.get_item("values").ok().flatten() {
+        Some(values) => holds_one_vector(&values),
+        None => has("vector"),
+    }
+}
+
+/// Whether `value` is one vector rather than a list of vectors: a one
+/// dimensional array, or a list or a tuple whose first item is not shaped as
+/// a vector.
+fn holds_one_vector(value: &Bound<PyAny>) -> bool {
+    if let Ok(array) = value.cast::<PyUntypedArray>() {
+        return array.ndim() == 1;
+    }
+    let first = if let Ok(list) = value.cast::<PyList>() {
+        list.get_item(0).ok()
+    } else if let Ok(tuple) = value.cast::<PyTuple>() {
+        tuple.get_item(0).ok()
+    } else {
+        None
+    };
+    first.is_some_and(|item| !shaped_as_a_vector(&item))
 }
 
 /// The name of `value`'s type, for a refusal.
@@ -487,14 +562,14 @@ impl HNSWIndex {
             self.parse_dict_input_safe(dict, &mut parsed_vectors, &mut errors)?;
         } else if let Ok(list) = data.cast::<PyList>() {
             self.parse_list_input_safe(list, &mut parsed_vectors, &mut errors)?;
-        } else if let Some(rows) = Rows::of(data) {
+        } else if let Some(rows) = Rows::of(data)? {
             self.parse_numpy_input_safe(&rows, &mut parsed_vectors, &mut errors)?;
         } else if shaped_as_a_vector(data) {
             // Single vector
             match self.extract_single_vector_safe(data) {
                 Ok(vector) => {
-                    let id = self.inner.generate_id();
-                    parsed_vectors.push(Parsed::generated_dense(id, vector));
+                    parsed_vectors
+                        .push(Parsed::generated_dense("single_vector".to_string(), vector));
                 }
                 Err(e) => {
                     errors.push(format!("Single vector error: {}", e));
@@ -528,11 +603,8 @@ impl HNSWIndex {
         parsed_vectors: &mut Vec<Parsed>,
         errors: &mut Vec<String>,
     ) -> PyResult<()> {
-        // Check for single object format
-        if dict.contains("id").unwrap_or(false)
-            && (dict.contains("values").unwrap_or(false)
-                || dict.contains("vector").unwrap_or(false))
-        {
+        // A record dict alone, read as one record; see `is_one_record`.
+        if is_one_record(dict) {
             // Single object format
             let vector_result = if let Ok(Some(values_item)) = dict.get_item("values") {
                 self.extract_single_vector_safe(&values_item)
@@ -552,29 +624,25 @@ impl HNSWIndex {
                         }
                     };
 
-                    // Read before the record takes a generated id, so a record
-                    // refused for its metadata takes none.
+                    let generated = provided.is_none();
+                    let name = provided.unwrap_or_else(|| "single_object".to_string());
                     let metadata = match record_dict_metadata(dict) {
                         Ok(metadata) => metadata,
                         Err(e) => {
-                            let label = provided.unwrap_or_else(|| "single_object".to_string());
-                            errors.push(format!("Vector {}: {}", label, e));
+                            errors.push(format!("Vector {}: {}", name, e));
                             return Ok(());
                         }
                     };
 
-                    let generated = provided.is_none();
-                    let id = provided.unwrap_or_else(|| self.inner.generate_id());
-
                     match sparse_input_of_record(dict) {
                         Ok(sparse) => parsed_vectors.push(Parsed {
-                            id,
+                            name,
                             vector,
                             metadata,
                             sparse,
                             generated,
                         }),
-                        Err(e) => errors.push(format!("Vector {}: {}", id, e)),
+                        Err(e) => errors.push(format!("Vector {}: {}", name, e)),
                     }
                 }
                 Err(e) => {
@@ -631,7 +699,7 @@ impl HNSWIndex {
                     "values field must be a list in batch format",
                 ));
             }
-            if let Some(rows) = Rows::of(&item) {
+            if let Some(rows) = Rows::of(&item)? {
                 return Ok((field, BatchVectors::Rows(rows)));
             }
             return Err(PyErr::new::<pyo3::exceptions::PyTypeError, _>(format!(
@@ -821,12 +889,8 @@ impl HNSWIndex {
                 }
             };
             let generated = provided.is_none();
-            let id = match provided {
-                Some(id) => id,
-                None => self.inner.generate_id(),
-            };
             parsed_vectors.push(Parsed {
-                id,
+                name: label(),
                 vector,
                 metadata,
                 sparse,
@@ -868,9 +932,8 @@ impl HNSWIndex {
         let mut rejected = 0usize;
 
         for (i, raw_vector) in flat.chunks(dim).enumerate() {
-            // Resolve the caller's id before validating, so a rejected row can
-            // be named without advancing the generated id counter for a record
-            // that is never stored.
+            // The caller's id, which names a rejected row, or the row's
+            // position where the batch gives it none.
             let provided_id = match Self::provided_id(ids_list.as_ref(), i)? {
                 Ok(provided) => provided,
                 Err(e) => {
@@ -930,31 +993,27 @@ impl HNSWIndex {
 
             let processed_vector = self.inner.process_vector_for_space(raw_vector.to_vec());
 
-            // Get ID from provided IDs or generate
             let generated = provided_id.is_none();
-            let id = match provided_id {
-                Some(id) => id,
-                None => self.inner.generate_id(),
-            };
+            let name = label();
 
             trace!(
                 operation = "parse_numpy_vector",
                 vector_index = i,
-                vector_id = %id,
+                vector_id = %name,
                 metadata_keys = metadata.keys().len(),
                 "Parsed NumPy vector with context"
             );
 
             match sparse_input_at(sparse_list.as_ref(), texts_list.as_ref(), i) {
                 Ok(sparse) => parsed_vectors.push(Parsed {
-                    id,
+                    name,
                     vector: processed_vector,
                     metadata,
                     sparse,
                     generated,
                 }),
                 Err(e) => {
-                    errors.push(format!("Vector {}: {}", id, e));
+                    errors.push(format!("Vector {}: {}", name, e));
                     rejected += 1;
                 }
             }
@@ -1011,30 +1070,25 @@ impl HNSWIndex {
                             }
                         };
 
-                        // Read before the record takes a generated id, so a
-                        // record refused for its metadata takes none.
+                        let generated = provided.is_none();
+                        let name = provided.unwrap_or_else(|| format!("item_{}", item_index));
                         let metadata = match record_dict_metadata(item_dict) {
                             Ok(metadata) => metadata,
                             Err(e) => {
-                                let label =
-                                    provided.unwrap_or_else(|| format!("item_{}", item_index));
-                                errors.push(format!("Vector {}: {}", label, e));
+                                errors.push(format!("Vector {}: {}", name, e));
                                 continue;
                             }
                         };
 
-                        let generated = provided.is_none();
-                        let id = provided.unwrap_or_else(|| self.inner.generate_id());
-
                         match sparse_input_of_record(item_dict) {
                             Ok(sparse) => parsed_vectors.push(Parsed {
-                                id,
+                                name,
                                 vector,
                                 metadata,
                                 sparse,
                                 generated,
                             }),
-                            Err(e) => errors.push(format!("Vector {}: {}", id, e)),
+                            Err(e) => errors.push(format!("Vector {}: {}", name, e)),
                         }
                     }
                     Err(e) => {
@@ -1053,8 +1107,10 @@ impl HNSWIndex {
                 // Direct vector item
                 match self.extract_single_vector_safe(&item) {
                     Ok(vector) => {
-                        let id = self.inner.generate_id();
-                        parsed_vectors.push(Parsed::generated_dense(id, vector));
+                        parsed_vectors.push(Parsed::generated_dense(
+                            format!("item_{}", item_index),
+                            vector,
+                        ));
                     }
                     Err(e) => {
                         errors.push(format!("Item {}: {}", item_index, e));
@@ -1117,8 +1173,10 @@ impl HNSWIndex {
             }
 
             let processed_vector = self.inner.process_vector_for_space(raw_vector.to_vec());
-            let id = self.inner.generate_id();
-            parsed_vectors.push(Parsed::generated_dense(id, processed_vector));
+            parsed_vectors.push(Parsed::generated_dense(
+                format!("row_{}", i),
+                processed_vector,
+            ));
         }
 
         Ok(())
@@ -1128,10 +1186,10 @@ impl HNSWIndex {
     /// failure returned as words `add` reports against the record.
     ///
     /// The NumPy branch reads the values out of the array's buffer, or out of
-    /// a C-ordered copy where the array is not one, and every branch holds
-    /// the vector to the same `Collection::screen_vector`, since a NaN that
-    /// reaches the graph degrades every later query rather than only the one
-    /// that carried it.
+    /// a C-ordered and aligned copy where the array is not one, and every
+    /// branch holds the vector to the same `Collection::screen_vector`, since
+    /// a NaN that reaches the graph degrades every later query rather than
+    /// only the one that carried it.
     fn extract_single_vector_safe(&self, data: &Bound<PyAny>) -> Result<Vec<f32>, String> {
         let vector = if let Ok(array1d) = data.cast::<PyArray1<f32>>() {
             c_ordered(array1d)

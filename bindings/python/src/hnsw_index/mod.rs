@@ -103,10 +103,10 @@ pub struct AddResult {
     /// it is not in the index. So this is not positionally aligned with the
     /// input, and a caller who needs that alignment reads `errors`, which
     /// names each rejection in a batch by its id or by its position. A record
-    /// given no id may take a generated id before its sparse half or its text
-    /// is refused, and the next generated id follows it. A generated id never
-    /// names a record the index holds, across a save and a load and a replay
-    /// of its journal.
+    /// given no id takes a generated id once it has been read and its sparse
+    /// half has passed, so a record refused before it is inserted takes none.
+    /// A generated id never names a record the index holds, across a save and
+    /// a load and a replay of its journal.
     ///
     /// Why it exists. An `add` that is given no ids generates them, as
     /// `vec_{counter}`, and until this field the generated ids were
@@ -667,16 +667,21 @@ impl HNSWIndex {
             // Use error-collecting parsing
             let (parsed, mut errors) = self.parse_input_data(&data)?;
 
-            // The texts, tokenized with the lock held and no guard taken. A
-            // tokenizer that fails on a record is that record's error, and so
-            // is a supplied vector on a space with a text layer, whose term
-            // ids are the dictionary's to issue. Whether the space has one is
-            // read once per call, with no guard taken.
+            // Each record's sparse half, with the lock held and no guard
+            // taken. A text is tokenized, and a tokenizer that fails on a
+            // record is that record's error. So is a supplied vector on a
+            // space with a text layer, whose term ids are the dictionary's to
+            // issue, and a vector that breaks a rule the insert holds it to
+            // that the collection's declaration settles; see
+            // `Collection::screen_sparse_record`. Whether the space has a
+            // text layer is read once per call, with no guard taken. A record
+            // given no id takes a generated id once it has passed, so a
+            // record refused here takes none and is named as parsing names it.
             let takes_text_alone = inner.takes_text();
             let mut records: Vec<ParsedRecord> = Vec::with_capacity(parsed.len());
             let mut generated: Vec<bool> = Vec::with_capacity(parsed.len());
             for Parsed {
-                id,
+                name,
                 vector,
                 metadata,
                 sparse,
@@ -686,18 +691,22 @@ impl HNSWIndex {
                 let sparse = match sparse {
                     SparseInput::None => None,
                     SparseInput::Vector(vector) => {
-                        if takes_text_alone {
+                        let screened = if takes_text_alone {
                             // The vector's own rules first, as the engine
                             // applies them, so a malformed vector reads the
                             // same message on either kind of space, and then
                             // the space's.
-                            let refused = match vector.as_ref().validate_bounded() {
-                                Err(rule) => rule,
-                                Ok(()) => Error::SparseVectorOnTextSpace,
-                            };
+                            vector
+                                .as_ref()
+                                .validate_bounded()
+                                .and(Err(Error::SparseVectorOnTextSpace))
+                        } else {
+                            inner.screen_sparse_record(vector.as_ref())
+                        };
+                        if let Err(refused) = screened {
                             errors.push(format!(
                                 "Vector {}: {}: {}",
-                                id,
+                                name,
                                 refused.exception().name(),
                                 refused
                             ));
@@ -708,10 +717,20 @@ impl HNSWIndex {
                     SparseInput::Text(text) => match inner.tokenize(&text) {
                         Ok(terms) => Some(SparseHalf::Terms(terms)),
                         Err(e) => {
-                            errors.push(format!("Vector {}: {}: {}", id, e.exception().name(), e));
+                            errors.push(format!(
+                                "Vector {}: {}: {}",
+                                name,
+                                e.exception().name(),
+                                e
+                            ));
                             continue;
                         }
                     },
+                };
+                let id = if id_generated {
+                    inner.generate_id()
+                } else {
+                    name
                 };
                 records.push(ParsedRecord {
                     id,
@@ -872,7 +891,7 @@ impl HNSWIndex {
             // `extract::<f32>` performs per element, so the values are identical.
             let queries = if let Ok(np_array) = vector.cast::<PyArray2<f32>>() {
                 // Format: NumPy 2-D array (N, dims), read by rows, in place
-                // where it is C-ordered; see `input::c_ordered`.
+                // where it is C-ordered and aligned; see `input::c_ordered`.
                 let readonly = input::c_ordered(np_array)?.readonly();
                 let shape = readonly.shape();
 

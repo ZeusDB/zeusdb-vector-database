@@ -359,15 +359,22 @@ fn requested_filter(call: &str, level: Option<&str>) -> PyResult<EnvFilter> {
         ))
     };
     // A name of the table `ZEUSDB_LOG_LEVEL` is read through, such as
-    // Python's `warning`, is that level. `EnvFilter` reads one word that is
-    // no level as a target at every level, as it would read a misspelt
+    // Python's `warning`, is that level, whatever its case and the space
+    // around it, alone or as a piece of a filter between its commas, since
+    // `EnvFilter` reads a piece as a level only where it is one of its own
+    // level names with no space around it. `EnvFilter` reads one word that
+    // is no level as a target at every level, as it would read a misspelt
     // level, so such a word is refused unless it is the engine's own target
     // or one under it. Any other text is a filter.
-    let text = known_level(level).unwrap_or(level);
-    if names_no_level(text) {
+    let text = level
+        .split(',')
+        .map(|piece| known_level(piece).unwrap_or(piece))
+        .collect::<Vec<_>>()
+        .join(",");
+    if names_no_level(&text) {
         return Err(refused(&"it names no level"));
     }
-    EnvFilter::try_new(text).map_err(|error| refused(&error))
+    EnvFilter::try_new(&text).map_err(|error| refused(&error))
 }
 
 /// The target of the engine's records, which each record carries or one
