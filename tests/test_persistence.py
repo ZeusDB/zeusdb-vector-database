@@ -1,8 +1,10 @@
 """Saving an index to disk and loading it back."""
 
+import gc
 import json
 import os
 import shutil
+import stat
 import struct
 import warnings
 
@@ -2801,6 +2803,47 @@ def test_an_index_moved_aside_by_a_killed_save_is_put_back_by_a_load(tmp_path):
     shutil.copytree(path, aside)
     assert VectorDatabase().load(str(path)).get_vector_count() == expected
     assert aside.is_dir()
+
+
+@pytest.mark.parametrize("journaled", [False, True], ids=["unjournaled", "journaled"])
+def test_a_load_that_may_not_write_reads_an_index_moved_aside_where_it_stands(tmp_path, journaled):
+    """A load whose lock file this process cannot write may not write, so it
+    moves nothing: an index a killed save left at `<name>.zdbold` is read
+    where it stands and stays there. A journaled one replays its journal in
+    memory and opens read only, and an unjournaled one opens as a directory
+    in place does on such a medium. On a medium that refuses writes the
+    same load raised, since it moved the index back first; the engine's
+    Rust tests hold that case on every system."""
+    path = tmp_path / "aside.zdb"
+    index = VectorDatabase().create("hnsw", dim=8, expected_size=100)
+    if journaled:
+        index.journal_to(str(path))
+    rng = np.random.default_rng(11)
+    added = index.add({"ids": [f"r{i}" for i in range(5)],
+                       "embeddings": rng.standard_normal((5, 8)).astype(np.float32)})
+    assert added.is_success(), added.errors
+    if not journaled:
+        index.save(str(path))
+    del index
+    gc.collect()
+    os.rename(path, tmp_path / "aside.zdb.zdbold")
+    lock = tmp_path / "aside.zdb.zdblock"
+    os.chmod(lock, stat.S_IREAD)
+    try:
+        if os.access(lock, os.W_OK):
+            pytest.skip("this process writes through a read-only permission")
+        before = sorted(p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*"))
+        with warnings.catch_warnings(record=True):
+            warnings.simplefilter("always")
+            loaded = VectorDatabase().load(str(path))
+        assert len(loaded) == 5
+        assert loaded.recovery["restored_from_aside"] is False
+        assert loaded.recovery["read_only"] is journaled
+        del loaded
+        gc.collect()
+        assert sorted(p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*")) == before
+    finally:
+        os.chmod(lock, stat.S_IREAD | stat.S_IWRITE)
 
 
 @pytest.mark.parametrize("quantized", [False, True])

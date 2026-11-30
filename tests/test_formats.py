@@ -650,6 +650,28 @@ def test_a_directory_holding_a_value_past_the_bound_opens_read_only(tmp_path, na
     assert files_of(path.parent) == before
 
 
+@pytest.mark.parametrize("call", ["save", "backup", "journal_to"])
+@pytest.mark.parametrize("edit", ["bound", "generation"])
+def test_a_refused_write_into_another_directory_creates_nothing_there(tmp_path, edit, call):
+    """A collection read only for a value past the bound, or read from the
+    largest generation, refuses a save, a backup and a journal into another
+    directory before it takes the target's lock, so neither the folders the
+    target would sit in nor the lock file beside it are created, and no
+    journal is attached."""
+    if edit == "bound":
+        path = opened_copy("v4.0.0-pq-l2-raw", tmp_path)
+        a_raw_vector_of_norm_1e19(path)
+    else:
+        path = opened_copy("v4.0.0-raw-l2", tmp_path)
+        at_the_largest_generation(path)
+    index, _ = loaded_with_warnings(path)
+    target = tmp_path / "new" / "deeper" / "copy.zdb"
+    with pytest.raises(RuntimeError):
+        getattr(index, call)(str(target))
+    assert not (tmp_path / "new").exists()
+    assert index.journal_path is None
+
+
 # r5's node in the three raw fixtures, which 0.13.0 kept with its vector when
 # it removed r5.
 REMOVED_NODE = 5

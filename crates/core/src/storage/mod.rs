@@ -107,8 +107,9 @@ pub trait ArtefactWriter: Write {
 /// writes before it replaces that one, the journal beside them, and the lock.
 pub trait Storage {
     /// Put back a directory a save was killed in the middle of replacing,
-    /// and say whether anything moved. A load runs this before it looks for
-    /// the directory, and [`Storage::stage`] runs it before it stages.
+    /// and say whether anything moved. A load that may write runs this
+    /// before it looks for the directory, and [`Storage::stage`] runs it
+    /// before it stages.
     fn recover(&self) -> Result<bool, Error>;
 
     /// Whether a directory is in place.
@@ -122,6 +123,11 @@ pub trait Storage {
 
     /// The directory in place, to read.
     fn dir(&self) -> &dyn Dir;
+
+    /// The directory a save left aside, to read where it stands. A load
+    /// that may not write reads it there where no directory is in place,
+    /// since [`Storage::recover`] would move it.
+    fn aside_dir(&self) -> &dyn Dir;
 
     /// Clear what an earlier save left behind and open an empty directory
     /// for this save to write into.

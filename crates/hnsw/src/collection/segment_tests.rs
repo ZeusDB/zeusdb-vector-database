@@ -412,3 +412,56 @@ fn a_forked_sink_refuses_with_the_fork_while_a_fault_stands() {
         "{checkpointed:?}"
     );
 }
+
+/// A load whose resume cannot remove the empty segment a refused checkpoint
+/// left, for a reason other than a refusal of writes, opens with every
+/// record and that segment counted, and the journal takes nothing until the
+/// roll of a checkpoint removes it. The records a checkpoint lets in after
+/// it come back at the next load.
+#[test]
+fn a_load_whose_resume_cannot_remove_the_empty_segment_opens_with_it_counted() {
+    let temp = TempDir::new("segment-tests");
+    let path = temp.at("namesake.zdb");
+    let storage = FaultyStorage::at(&path);
+    let collection = Collection::build(declaration(), None);
+    add(&collection, 0..4);
+    let sink = sink_over(
+        &storage,
+        &path,
+        collection.collection_id(),
+        Durability::PerCall,
+    );
+    collection.attach_sink(Box::new(sink));
+    collection.save(path.to_str().unwrap()).unwrap();
+    add(&collection, 4..8);
+    collection.checkpoint().unwrap();
+    storage.faults.removes.arm(0, 1);
+    assert!(
+        collection.checkpoint().is_err(),
+        "the checkpoint whose roll cannot remove the empty segment is refused"
+    );
+    drop(collection);
+
+    storage.faults.removes.arm(0, 2);
+    let (loaded, _) = crate::persistence::load_from(
+        &storage,
+        path.to_str().unwrap(),
+        None,
+        crate::journal::JournalPolicy::Replay(Durability::PerCall),
+    )
+    .unwrap_or_else(|error| panic!("the load is refused: {error}"));
+    assert_eq!(ids(&loaded).len(), 8);
+    assert_eq!(loaded.journal_status().unwrap().segments, 1);
+    let refused = loaded.add_records(vec![record(8)], vec![], false);
+    assert_eq!(refused.total_errors, 1);
+    assert!(
+        refused.errors[0].contains("could not give way to the checkpoint's"),
+        "{:?}",
+        refused.errors
+    );
+    loaded.checkpoint().unwrap();
+    add(&loaded, 8..10);
+    drop(loaded);
+    let (recovered, _) = recover(&path);
+    assert_eq!(ids(&recovered).len(), 10);
+}

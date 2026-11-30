@@ -352,6 +352,9 @@ impl Storage for Fails {
     fn dir(&self) -> &dyn Dir {
         self.inner.dir()
     }
+    fn aside_dir(&self) -> &dyn Dir {
+        self.inner.aside_dir()
+    }
     fn stage(&self) -> Result<Box<dyn Staged>, Error> {
         self.inner.stage()
     }
@@ -615,4 +618,143 @@ fn a_version_1_journal_held_open_on_windows_is_left_after_the_upgrade() {
         Collection::recover(path.to_str().unwrap(), None, Durability::PerCall).unwrap();
     holds_fixture(&reopened, name).unwrap();
     assert!(!wal.exists());
+}
+
+/// The sibling a save killed between its two renames leaves the directory
+/// at, `<name>.zdbold`.
+fn aside_of(path: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.zdbold", path.display()))
+}
+
+/// R8. A directory a save killed between its two renames left only at
+/// `<name>.zdbold` opens through a medium that refuses writes, under both
+/// kinds, read where it stands: nothing on the medium moves or changes and
+/// no lock file is created. A journaled one replays its journal in memory
+/// and opens read only, and an unjournaled one and the checkpoint alone of a
+/// journaled one open as a directory in place does on such a medium.
+#[test]
+fn a_directory_a_killed_save_left_aside_opens_where_it_stands_on_a_medium_that_refuses_writes() {
+    for kind in KINDS {
+        for name in FIXTURES {
+            let temp = TempDir::new("read-only-tests");
+            let path = copy_fixture(name, &temp.0);
+            std::fs::rename(&path, aside_of(&path)).unwrap();
+            let folder = path.parent().unwrap().to_path_buf();
+            let before = files_under(&[&folder]);
+            let storage = RefusingStorage::at(&path, kind);
+            let (collection, report) = load_through(&storage, &path, replay())
+                .unwrap_or_else(|error| panic!("{name} {kind:?}: the load is refused: {error}"));
+            holds_fixture(&collection, name).unwrap();
+            assert!(report.read_only.is_some(), "{name}");
+            assert!(
+                !report.restored_from_aside,
+                "{name}: nothing was moved back"
+            );
+            drop(collection);
+            let (alone, report) =
+                load_through(&storage, &path, JournalPolicy::CheckpointOnly).unwrap();
+            assert_eq!(report.read_only, None, "{name}");
+            assert_eq!(
+                alone.len() as u64,
+                fixture_expected(name)["checkpoint_records"]
+                    .as_u64()
+                    .unwrap()
+            );
+            drop(alone);
+            assert_eq!(
+                files_under(&[&folder]),
+                before,
+                "{name}: nothing on the medium changed"
+            );
+        }
+
+        let temp = TempDir::new("read-only-tests");
+        let journaled = temp.at("journaled.zdb");
+        let plain = temp.at("plain.zdb");
+        let declaration = || Declaration::validate(2, "l2", 4, 50, 100, vec![]).unwrap();
+        let collection = Collection::build(declaration(), None);
+        collection
+            .journal_to(journaled.to_str().unwrap(), Durability::PerCall)
+            .unwrap();
+        let records: Vec<ParsedRecord> = (0..4).map(|i| record(i, 2)).collect();
+        assert_eq!(
+            collection.add_records(records, vec![], false).total_errors,
+            0
+        );
+        drop(collection);
+        let collection = Collection::build(declaration(), None);
+        let records: Vec<ParsedRecord> = (0..3).map(|i| record(i, 2)).collect();
+        assert_eq!(
+            collection.add_records(records, vec![], false).total_errors,
+            0
+        );
+        collection.save(plain.to_str().unwrap()).unwrap();
+        drop(collection);
+        for path in [&journaled, &plain] {
+            std::fs::rename(path, aside_of(path)).unwrap();
+        }
+        let before = files_under(&[&temp.0]);
+        let (opened, report) =
+            load_through(&RefusingStorage::at(&journaled, kind), &journaled, replay()).unwrap();
+        assert!(report.read_only.is_some());
+        assert_eq!(opened.len(), 4);
+        refuses_every_change(&opened, &journaled, &temp.at("elsewhere.zdb"), 2);
+        drop(opened);
+        let (opened, report) =
+            load_through(&RefusingStorage::at(&plain, kind), &plain, replay()).unwrap();
+        assert_eq!(report.read_only, None);
+        assert!(!report.restored_from_aside);
+        assert_eq!(opened.len(), 3);
+        drop(opened);
+        assert_eq!(
+            files_under(&[&temp.0]),
+            before,
+            "nothing on the medium changed"
+        );
+    }
+}
+
+/// R8 on Linux and macOS, with the real permissions: the folder holding a
+/// fixture a killed save left at `<name>.zdbold`, at mode 0555 and every
+/// file at 0444. Skipped where the process can write there regardless,
+/// which is a process running as root.
+#[cfg(unix)]
+#[test]
+fn a_fixture_left_aside_under_real_read_only_permissions_opens_where_it_stands() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = TempDir::new("read-only-tests");
+    let path = copy_fixture(FIXTURES[2], &temp.0);
+    std::fs::rename(&path, aside_of(&path)).unwrap();
+    let folder = path.parent().unwrap().to_path_buf();
+    let set = |mode_dir: u32, mode_file: u32| {
+        for (file, _) in files_under(&[&folder]) {
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode_file)).unwrap();
+        }
+        let mut dirs = vec![folder.clone()];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_type().unwrap().is_dir() {
+                    dirs.push(entry.path());
+                }
+            }
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode_dir)).unwrap();
+        }
+    };
+    set(0o555, 0o444);
+    if std::fs::write(folder.join("probe"), b"x").is_ok() {
+        let _ = std::fs::remove_file(folder.join("probe"));
+        set(0o755, 0o644);
+        eprintln!("skipped: this process writes through read-only permissions");
+        return;
+    }
+    let before = files_under(&[&folder]);
+    let result = Collection::recover(path.to_str().unwrap(), None, Durability::PerCall);
+    let after = files_under(&[&folder]);
+    set(0o755, 0o644);
+    let (collection, report) = result.unwrap();
+    assert!(report.read_only.is_some());
+    assert!(!report.restored_from_aside);
+    holds_fixture(&collection, FIXTURES[2]).unwrap();
+    assert_eq!(after, before);
 }

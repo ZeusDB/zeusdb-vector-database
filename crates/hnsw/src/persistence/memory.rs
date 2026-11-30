@@ -154,6 +154,8 @@ impl ArtefactWriter for MemWriter {
 /// journal beside it.
 pub(crate) struct MemStorage {
     dir: MemDir,
+    /// Empty, since nothing in memory is left aside.
+    aside: MemDir,
     journal: PathBuf,
     legacy: PathBuf,
     lock: PathBuf,
@@ -165,6 +167,7 @@ impl MemStorage {
     pub(crate) fn holding(files: Files) -> Self {
         MemStorage {
             dir: MemDir::holding(files),
+            aside: MemDir::default(),
             journal: PathBuf::from("memory.zdbjournal"),
             legacy: PathBuf::from("memory.zdbwal"),
             lock: PathBuf::from("memory.zdblock"),
@@ -199,6 +202,10 @@ impl Storage for MemStorage {
 
     fn dir(&self) -> &dyn Dir {
         &self.dir
+    }
+
+    fn aside_dir(&self) -> &dyn Dir {
+        &self.aside
     }
 
     fn stage(&self) -> Result<Box<dyn Staged>, Error> {

@@ -554,14 +554,20 @@ class VectorDatabase:
         every record in errors, and every other
         change, save, checkpoint() and backup() is refused with RuntimeError
         naming that generation. A directory a release before 0.14.0 wrote
-        from values past a bound, being a stored vector of an l2, dot or l1
+        from values past a bound, being a raw vector of an l2, dot or l1
         index whose Euclidean norm passes 2^62, a codebook value past 2^62, a
         scale past the largest one vectors within 2^62 fit, a sparse value
         whose magnitude passes 2^40 or a term weighting k1 past 2^40, opens
         read only the same way, journaled or not and whatever the medium: a
         RuntimeWarning names the value, its file and the bound, add() names
         every record in errors, and every other change, save, checkpoint()
-        and backup() is refused with RuntimeError in the same words.
+        and backup() is refused with RuntimeError in the same words. An index
+        that keeps no raw vector is held to its codebook or its scales alone,
+        which bound each value a record decodes to and not the record's norm.
+        A codebook or a scale so far past its bound that a centroid's squared
+        norm, the squared distance between two centroids or 254 times a scale
+        passes what a float32 holds raises RuntimeError naming it, since every
+        distance the index takes reads them.
 
         Args:
             path: Path to the .zdb directory containing the saved index

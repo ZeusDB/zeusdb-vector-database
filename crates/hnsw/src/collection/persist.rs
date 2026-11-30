@@ -621,6 +621,11 @@ impl Collection {
             }
         }
         refuse_foreign_target(&storage, path)?;
+        // A collection read only for a value past the bound, or at the
+        // largest generation, writes nothing into any directory, so it is
+        // refused before the target's lock, which a save into a new
+        // directory creates with the folders the directory sits in.
+        self.refuse_every_directory()?;
         // The directory's lock. A journal holds it for the collection's life,
         // and any other save takes it for the save, so a second writer in
         // this process or another is refused before anything is written.
@@ -798,9 +803,11 @@ impl Collection {
     /// before anything is written: the directory the collection's journal
     /// sits beside or a read-only collection was read from, a directory with
     /// a journal of either version beside it, a path that is not an index
-    /// directory, and a directory another holder locks. The journal is
-    /// synced as a checkpoint syncs it. A child forked from the process that
-    /// opened the journal is refused there, and any other failure is logged
+    /// directory, and a directory another holder locks. A collection read
+    /// only for a value past the bound, one at the largest generation and a
+    /// child forked from the process that opened the journal are refused
+    /// before the target's lock too, so nothing is created there. The
+    /// journal is synced as a checkpoint syncs it, and a failure is logged
     /// and leaves the fault, since the copy is written from memory and holds
     /// every record the collection holds whatever the journal lost. Then
     /// the save's four phases under the target's lock.
@@ -844,6 +851,13 @@ impl Collection {
             });
         }
         refuse_foreign_target(&storage, path)?;
+        // The refusals that hold whatever the target, and a forked child's,
+        // are asked before the target's lock, which a backup into a new
+        // directory creates with the folders the directory sits in.
+        self.refuse_every_directory()?;
+        if let Some(forked) = self.sink_forked() {
+            return Err(forked);
+        }
         let _lock = crate::journal::lock_for_save(&storage, path)?;
         let sequence = match self.sync_sink_locked(true)? {
             Some(reached) => reached,
@@ -873,6 +887,24 @@ impl Collection {
         current
             .next(super::construct::draw_id())
             .ok_or_else(|| Error::Engine(super::generation_exhausted(current.generation)))
+    }
+
+    /// The refusals of a save, a backup and a journal that hold whatever the
+    /// target: a collection read only for a value past the bound on a
+    /// vector's norm or on a sparse value, and one at the largest generation
+    /// a manifest can hold, each in the words its save is refused in. Asked
+    /// before the target's lock, so a refused call creates nothing there.
+    fn refuse_every_directory(&self) -> Result<(), Error> {
+        if let Some(refusal) = self.sink_bound_refusal() {
+            return Err(refusal);
+        }
+        let current = self.identity();
+        if current.next(0).is_none() {
+            return Err(Error::Engine(super::generation_exhausted(
+                current.generation,
+            )));
+        }
+        Ok(())
     }
 
     /// Write the HNSW graph in ZeusDB's own format. See `graph::dump`.
@@ -969,9 +1001,10 @@ impl Collection {
     /// same directory wanting different ones.
     ///
     /// The order matters and is the whole of recovery. The index a save was
-    /// killed between its two renames left aside is put back first, because
-    /// otherwise there is no directory to open. The checkpoint is read as it
-    /// always was. The journal beside it is held to the checkpoint by
+    /// killed between its two renames left aside is put back first where the
+    /// load may write, because otherwise there is no directory to open, and
+    /// read where it stands where the load may not. The checkpoint is read as
+    /// it always was. The journal beside it is held to the checkpoint by
     /// collection id and by sequence. Every record above the sequence the
     /// checkpoint holds is applied, in order, at the internal id and the
     /// level it names. Only then is a sink attached, because
@@ -1085,6 +1118,10 @@ impl Collection {
         }
         let storage = FsStorage::at(Path::new(dir))?;
         refuse_foreign_target(&storage, dir)?;
+        // The checkpoint the journal follows is a save, so the refusals of a
+        // save that hold whatever the target are asked before the lock and
+        // the journal are created.
+        self.refuse_every_directory()?;
         let lock = crate::journal::lock_for_journal(&storage, dir)?;
         zeusdb_vector_core::kill_at(zeusdb_vector_core::KillPoint::LockHeld);
         info!(target: LOG_TARGET, operation = "journal_open",

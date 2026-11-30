@@ -738,3 +738,35 @@ def test_an_empty_segment_a_checkpoint_cannot_remove_gives_way_at_the_next_check
     del index
     gc.collect()
     assert len(VectorDatabase().load(str(path))) == 60
+
+
+@pytest.mark.skipif(os.name != "nt", reason="an open file stops its deletion on Windows alone")
+def test_a_load_while_another_handle_holds_the_empty_segment_opens_with_it_counted(tmp_path):
+    """A load of a directory whose checkpoint could not replace the empty
+    segment the one before it left, while another handle still holds that
+    segment open without leave to delete it, opens with every record. The
+    segment stays in the journal and in journal_segments, and the journal
+    takes nothing until a checkpoint removes it, which the next one does
+    once the handle is closed. The journal's Rust tests hold the same on
+    every system."""
+    path = tmp_path / "held.zdb"
+    index = build(20)
+    index.journal_to(str(path))
+    add(index, 20, 40)
+    index.checkpoint()
+    [segment] = sorted(journal_of(path).glob("*.zdbseg"))
+    with open(segment, "rb"):
+        with pytest.raises(RuntimeError, match="could not give way"):
+            index.checkpoint()
+        del index
+        gc.collect()
+        loaded = VectorDatabase().load(str(path))
+        assert len(loaded) == 40
+        assert loaded.get_stats()["journal_segments"] == "1"
+        refused = loaded.add({"ids": ["late"], "embeddings": np.zeros((1, DIM), dtype=np.float32)})
+        assert refused.total_errors == 1 and "could not give way" in refused.errors[0], refused.errors
+    loaded.checkpoint()
+    add(loaded, 40, 60)
+    del loaded
+    gc.collect()
+    assert len(VectorDatabase().load(str(path))) == 60

@@ -3653,16 +3653,29 @@ fn load_locked(
 ) -> Result<(Collection, Recovery), Error> {
     // A save killed between its two renames left the whole index beside the
     // target and nothing at it. Recovery from a killed process is a load, so
-    // it is put back here, before the directory is looked for. See
-    // `Storage::recover`.
-    let restored_from_aside = storage.recover()? || restored_before;
+    // a load that may write puts it back here, before the directory is
+    // looked for. A load that may not write moves nothing and reads that
+    // index where it stands. See `Storage::recover`.
+    let restored_from_aside = (lock.read_only.is_none() && storage.recover()?) || restored_before;
+    let in_place = lock.read_only.is_some() && !storage.exists() && storage.aside_exists();
 
     // Validate directory exists
-    if !storage.exists() {
+    if !storage.exists() && !in_place {
         return Err(Error::IndexDirectoryNotFound {
             path: path.to_string(),
         });
     }
+    let dir = if in_place {
+        warn!(target: LOG_TARGET, operation = "load_aside_in_place",
+            directory = path,
+            aside = %storage.aside_dir().locate(""),
+            "A save killed between its two renames left the index aside, and this load may not \
+             write, so it reads the index there and moves nothing"
+        );
+        storage.aside_dir()
+    } else {
+        storage.dir()
+    };
 
     // The load's own time, taken once, so a repair that reads the checkpoint
     // again takes the same value wherever the load takes it.
@@ -3675,7 +3688,7 @@ fn load_locked(
         graph_rebuilt,
         read_only_features,
         replaced,
-    } = read_checkpoint(storage, tokenizer.clone(), &loaded_at)?;
+    } = read_checkpoint(dir, tokenizer.clone(), &loaded_at)?;
 
     // Phase 3: The journal beside the directory, where the manifest names
     // one. Nothing below runs for a directory saved without one, so such a
@@ -3810,6 +3823,7 @@ fn load_locked(
     recovery.checkpoint_sequence = record.sequence;
     let opened = Opened {
         storage,
+        dir,
         path,
         tokenizer,
         record: &record,
@@ -3850,21 +3864,20 @@ struct Checkpoint {
     replaced: Vec<Replaced>,
 }
 
-/// Phases 1 and 2 of a load: every artefact of the directory `storage`
-/// keeps read and held to its manifest, and the collection built from them
-/// at the identity the manifest records. A repair reads the checkpoint again
-/// where a record it replayed would not apply, so the call that record began
-/// is applied whole or not at all. `loaded_at` is the load's own time, which
+/// Phases 1 and 2 of a load: every artefact of the directory `dir` read and
+/// held to its manifest, and the collection built from them at the identity
+/// the manifest records. A repair reads the checkpoint again where a record
+/// it replayed would not apply, so the call that record began is applied
+/// whole or not at all. `loaded_at` is the load's own time, which
 /// [`restored_created_at`] takes where the manifest holds no other.
 fn read_checkpoint(
-    storage: &dyn Storage,
+    dir: &dyn Dir,
     tokenizer: Option<Arc<dyn Tokenizer>>,
     loaded_at: &str,
 ) -> Result<Checkpoint, Error> {
     // Phase 1: Load all ZeusDB components
     debug!(target: LOG_TARGET, "Phase 1: Loading ZeusDB components...");
 
-    let dir = storage.dir();
     let manifest = load_manifest(dir)?;
     let major = check_format_version(&manifest.format_version)?;
 
@@ -4325,6 +4338,9 @@ fn check_quantization_fields(
 /// What a load of a journaled directory carries into the replay.
 struct Opened<'a> {
     storage: &'a dyn Storage,
+    /// The directory the checkpoint was read from, being the one in place or
+    /// the one a killed save left aside, which a repair reads again.
+    dir: &'a dyn Dir,
     path: &'a str,
     /// The tokenizer the load was handed, which a repair hands again where
     /// it reads the checkpoint again.
@@ -4372,8 +4388,7 @@ impl Opened<'_> {
     /// collection and the sequence the load holds the journal to, for a
     /// repair whose replay met a record that would not apply.
     fn reopened(&self) -> Result<Collection, Error> {
-        let mut index =
-            read_checkpoint(self.storage, self.tokenizer.clone(), self.loaded_at)?.index;
+        let mut index = read_checkpoint(self.dir, self.tokenizer.clone(), self.loaded_at)?.index;
         index.set_collection_id(self.directory_id);
         index.set_journal_sequence(self.record.sequence);
         Ok(index)

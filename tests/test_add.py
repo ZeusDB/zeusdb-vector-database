@@ -1359,6 +1359,8 @@ REFUSED = [
     (2 ** 63, "range", "9223372036854775808"),
     (-(2 ** 63) - 1, "range", "-9223372036854775809"),
     (2 ** 70, "range", str(2 ** 70)),
+    (10 ** 5000, "range", "an integer of 16610 bits"),
+    (-(10 ** 6000), "range", "an integer of 19932 bits"),
 ]
 
 
@@ -1493,10 +1495,13 @@ def test_every_entry_add_takes_comes_back_after_a_save_and_a_load(tmp_path, leve
     ({1: "x"}, "the mapping at the entry holds the key 1, of type int"),
     ({"outer": [{"inner": {(1, 2): "x"}}]},
      "the mapping at key 'outer', item 0, key 'inner' holds the key (1, 2), of type tuple"),
-], ids=["entry", "nested"])
+    ({10 ** 5000: "x"}, "the mapping at the entry holds a key of type int"),
+    ({"outer": {(10 ** 5000,): "x"}}, "the mapping at key 'outer' holds a key of type tuple"),
+], ids=["entry", "nested", "integer past the limit", "tuple past the limit"])
 def test_a_metadata_key_that_is_not_a_str_is_refused_with_its_place(metadata, words):
     """A key that is not a str refuses its record with TypeError, in words
-    that name the mapping holding it, the key as Python writes it and its
+    that name the mapping holding it, the key as Python writes it where
+    Python's limit on the digits of an integer string lets it, and its
     type, and the records around it go in."""
     index = VectorDatabase().create("hnsw", dim=2, expected_size=10)
     added = index.add({"ids": ["a", "b"], "embeddings": np.ones((2, 2), dtype=np.float32),
