@@ -691,6 +691,42 @@ fn the_last_generation_opens_and_cannot_be_saved_again() {
     assert_eq!(loaded.identity().generation, u64::MAX);
 }
 
+/// A collection read from the largest generation is refused a save, a
+/// backup and a journal into another directory before the target's lock,
+/// so nothing is created there and no journal is attached, and it takes
+/// changes after the refusals.
+#[test]
+fn the_last_generation_creates_nothing_where_a_write_elsewhere_is_refused() {
+    let temp = TempDir::new();
+    let collection = Collection::build(declaration(), None);
+    add(&collection, 0..4);
+    let path = temp.at("last.zdb");
+    save(&collection, &path);
+    drop(collection);
+    rewrite_manifest(&path, |m| m["identity"]["generation"] = json!(u64::MAX));
+    let loaded = load(&path);
+    let target = temp.at("new").join("deeper").join("copy.zdb");
+    let target = target.to_str().unwrap();
+    let refused = |result: Result<(), Error>, what: &str| match result {
+        Err(Error::Engine(message)) => {
+            assert!(
+                message.contains("18446744073709551615"),
+                "{what}: {message}"
+            )
+        }
+        other => panic!("{what}: expected the refusal, got {other:?}"),
+    };
+    refused(loaded.save(target), "save");
+    refused(loaded.backup(target).map(|_| ()), "backup");
+    refused(loaded.journal_to(target, Durability::PerCall), "journal_to");
+    assert!(
+        !temp.at("new").exists(),
+        "nothing was created at the target"
+    );
+    assert!(loaded.journal_status().is_none(), "no journal was attached");
+    add(&loaded, 4..6);
+}
+
 // ============================================================================
 // WHAT TWO SAVES OF THE SAME RECORDS DIFFER IN
 // ============================================================================

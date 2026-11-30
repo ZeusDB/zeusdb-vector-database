@@ -23,6 +23,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **`add()` reads a record dict with no `id` as one record**, where it carries one vector under `values` or `vector` and no key that only a batch carries, and gives it a generated id, as a list of records does.
 
+- **A load on a medium that refuses writes reads an index a killed save left at `<path>.zdbold` where it stands**, where it raised `RuntimeError`, and a load whose lock file this process cannot write or lock leaves that index where it stands.
+
+- **A save or a backup into another directory that is refused for a value past a bound or at the largest generation, and a backup refused in a forked child, create nothing there**, where each left the target's folders and `<target>.zdblock`.
+
+- **A `journal_to()` refused at the largest generation creates nothing and attaches no journal.** It kept an empty `<target>.zdbjournal` attached, so every later change was refused, and into another directory it also left the target's folders and `<target>.zdblock`.
+
+- **A load while another handle holds the empty segment of a refused checkpoint opens the index**, with that segment counted in `journal_segments` and every change refused until a checkpoint succeeds, where it raised `RuntimeError`.
+
+- **The refusal of a metadata integer or key that Python cannot write as a string names where it sits**, and names such an integer by its count of bits.
+
 ## [0.14.0] - 2026-11-28
 
 ### Added

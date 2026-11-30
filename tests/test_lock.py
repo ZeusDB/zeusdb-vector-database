@@ -183,6 +183,33 @@ def test_a_forked_child_refuses_every_mutation_and_leaves_the_parent_whole(tmp_p
     assert "parent" in reopened and "child" not in reopened and "r0" in reopened
 
 
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="os.fork exists on POSIX alone")
+def test_a_forked_child_creates_nothing_where_its_backup_is_refused(tmp_path):
+    """A child forked from the process that journals an index refuses a
+    backup into another directory before it takes the target's lock, so
+    neither the folders the target would sit in nor the lock file beside it
+    are created."""
+    index = build(2)
+    path = tmp_path / "forked.zdb"
+    index.journal_to(str(path))
+    said = tmp_path / "child.said"
+    target = tmp_path / "new" / "deeper" / "copy.zdb"
+    pid = os.fork()
+    if pid == 0:
+        try:
+            try:
+                index.backup(str(target))
+                words = "backup ran"
+            except RuntimeError as error:
+                words = "backup refused" if "forked" in str(error) else f"backup {error}"
+            made = "made" if (tmp_path / "new").exists() else "absent"
+            said.write_text(f"{words}, target folder {made}")
+        finally:
+            os._exit(0)
+    os.waitpid(pid, 0)
+    assert said.read_text() == "backup refused, target folder absent"
+
+
 # A process that journals the directory named first, adds one record and
 # forks. The child writes its process id to the file named second and lives
 # until the file named fourth exists, then writes the file named fifth and

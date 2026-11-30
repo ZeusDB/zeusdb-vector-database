@@ -600,7 +600,7 @@ impl Arm {
 /// permission. `dir_syncs` fails a sync of the journal directory's own
 /// entries, `quarantine_syncs` a sync of a quarantine folder's, and
 /// `in_place_denied` the sync of the directory in place with the system's
-/// refusal of a missing permission.
+/// refusal of a missing permission, and `removes` the removal of a segment.
 #[derive(Debug, Default)]
 pub(super) struct Faults {
     pub(super) writes: Arm,
@@ -612,6 +612,7 @@ pub(super) struct Faults {
     pub(super) dir_syncs: Arm,
     pub(super) quarantine_syncs: Arm,
     pub(super) in_place_denied: Arm,
+    pub(super) removes: Arm,
     /// Every sync the interval thread made through this directory.
     pub(super) thread_syncs: ThreadSyncs,
 }
@@ -794,6 +795,9 @@ impl JournalDir for FaultyDir {
         }))
     }
     fn remove_segment(&self, number: u64) -> io::Result<()> {
+        if self.faults.removes.trips() {
+            return Err(injected());
+        }
         self.inner.remove_segment(number)
     }
     fn sync(&self) -> io::Result<()> {
@@ -898,6 +902,9 @@ impl Storage for FaultyStorage {
     }
     fn dir(&self) -> &dyn Dir {
         self.inner.dir()
+    }
+    fn aside_dir(&self) -> &dyn Dir {
+        self.inner.aside_dir()
     }
     fn stage(&self) -> Result<Box<dyn Staged>, Error> {
         self.inner.stage()
@@ -1062,6 +1069,9 @@ impl Storage for RefusingStorage {
     }
     fn dir(&self) -> &dyn Dir {
         self.inner.dir()
+    }
+    fn aside_dir(&self) -> &dyn Dir {
+        self.inner.aside_dir()
     }
     fn stage(&self) -> Result<Box<dyn Staged>, Error> {
         Err(Error::StagingCreateFailed {

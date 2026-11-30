@@ -519,3 +519,53 @@ fn a_save_refuses_a_target_that_is_not_an_index_directory() {
     collection.save(empty.to_str().unwrap()).unwrap();
     assert_eq!(manifest(&empty)["format_version"], json!("5.0.0"));
 }
+
+/// A collection read only for a value past the bound refuses a save and a
+/// backup into another directory before the target's lock, so nothing is
+/// created there.
+#[test]
+fn a_collection_past_the_bound_creates_nothing_where_a_write_elsewhere_is_refused() {
+    let tmp = TempDir::new("backup-bound");
+    let collection = Collection::build(declaration(), None);
+    add(&collection, 0..4);
+    let cause = crate::journal::ReadOnlyCause::Bound(crate::journal::PastBound {
+        file: "vectors.bin".to_string(),
+        detail: "the vector of 'r0', whose Euclidean norm is 1e19".to_string(),
+        allowed: "2^62".to_string(),
+    });
+    collection.attach_sink(Box::new(crate::journal::ReadOnlySink::new(
+        tmp.at("index.zdb"),
+        cause,
+        0,
+    )));
+    let target = tmp.at("new").join("deeper").join("copy.zdb");
+    let target = target.to_str().unwrap();
+    assert!(matches!(collection.save(target), Err(Error::Engine(_))));
+    assert!(matches!(collection.backup(target), Err(Error::Engine(_))));
+    assert!(!tmp.at("new").exists(), "nothing was created at the target");
+}
+
+/// A child forked from the process that opened the journal refuses a backup
+/// into another directory before the target's lock, so nothing is created
+/// there. The fork is the writer's pretence of one.
+#[test]
+fn a_forked_child_creates_nothing_where_its_backup_is_refused() {
+    let tmp = TempDir::new("backup-forked");
+    let path = tmp.at("index.zdb");
+    let collection = Collection::build(declaration(), None);
+    add(&collection, 0..4);
+    let mut sink = sink_over(
+        &FsStorage::at(&path).unwrap(),
+        &path,
+        collection.collection_id(),
+        Durability::PerCall,
+    );
+    sink.pretend_forked();
+    collection.attach_sink(Box::new(sink));
+    let target = tmp.at("new").join("deeper").join("copy.zdb");
+    match collection.backup(target.to_str().unwrap()) {
+        Err(Error::JournalForked { .. }) => {}
+        other => panic!("expected the fork's refusal, got {other:?}"),
+    }
+    assert!(!tmp.at("new").exists(), "nothing was created at the target");
+}

@@ -1819,6 +1819,59 @@ fn an_empty_segment_a_roll_cannot_remove_gives_way_at_the_next_roll() {
     the_next_roll_lands(writer, &storage, base(LIVE + 3, reached), problems);
 }
 
+/// A resume over a journal whose one segment is the empty one a checkpoint
+/// left, naming the checkpoint before the directory's, gives that segment
+/// way to the one naming the directory's. Where its removal fails for a
+/// reason other than a refusal of writes, as another handle that holds it
+/// open gives on Windows, the resume is taken: the segment stays in the
+/// journal, in `segments` and in `journal_bytes`, the writer takes nothing,
+/// and the roll of the next checkpoint removes it and lands.
+#[test]
+fn an_empty_segment_a_resume_cannot_remove_gives_way_at_the_next_roll() {
+    let (_tmp, storage) = journal_storage();
+    let mut writer = started(storage.journal_dir());
+    writer.append(OperationKind::Insert, b"one").unwrap();
+    writer.commit(CommitMode::Sync).unwrap();
+    let reached = writer.sequence_reached();
+    writer.roll_to(base(LIVE + 1, reached)).unwrap();
+    drop(writer);
+    let follows = base(LIVE + 2, reached);
+    let loaded = load(&storage);
+    let contents = loaded
+        .read(&Expected {
+            collection_id: COLLECTION,
+            base: follows,
+        })
+        .unwrap();
+    assert!(
+        contents.active.is_none(),
+        "the empty segment names the checkpoint before"
+    );
+    let (dir, faults) = faulty(&storage);
+    faults.removes.arm(0, 1);
+    let mut writer = match JournalWriter::resume(dir, COLLECTION, follows, &contents) {
+        Ok(writer) => writer,
+        Err(failure) => panic!("the resume is refused: {}", message(failure.error)),
+    };
+    assert_eq!(
+        load(&storage).numbers,
+        vec![reached + 1],
+        "the empty segment stands"
+    );
+    let mut problems = Vec::new();
+    counts_every_segment(&writer, &storage, &mut problems);
+    let reason = format!(
+        "the empty segment numbered {} could not give way to the checkpoint's (injected: the \
+         device refused it), so the journal takes nothing more until checkpoint() succeeds.",
+        reached + 1
+    );
+    assert_eq!(
+        refused_append(&mut writer, "the append after the resume"),
+        append_refusal(&storage, &reason)
+    );
+    the_next_roll_lands(writer, &storage, base(LIVE + 3, reached), problems);
+}
+
 /// A segment the roll of a checkpoint creates whose header does not reach
 /// the device, and whose removal fails, stays in the journal and is
 /// counted, and the writer takes nothing more. The roll of the next

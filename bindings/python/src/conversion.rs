@@ -128,16 +128,23 @@ enum Kind {
     Type(String),
     /// A float that is not finite, as Python writes it.
     NotFinite(String),
-    /// An integer outside -2^63 to 2^63 - 1, as Python writes it.
+    /// An integer outside -2^63 to 2^63 - 1, as Python writes it, or by its
+    /// count of bits where writing it raises `ValueError`, as Python's limit
+    /// on the digits of an integer string makes it.
     OutOfRange(String),
     /// A float of a type other than Python's own that a float64 holds only
     /// rounded, as Python writes it, with its type's Python name.
     Rounded { value: String, type_name: String },
     /// A `str` holding a lone surrogate, which UTF-8 does not encode.
     Surrogate,
-    /// A mapping's key that is not a `str`, as Python writes it, with its
-    /// type's Python name. The steps lead to the mapping.
-    Key { key: String, type_name: String },
+    /// A mapping's key that is not a `str`, as Python writes it, or `None`
+    /// where writing it raises `ValueError`, as Python's limit on the digits
+    /// of an integer string makes it for a key holding such an integer, with
+    /// its type's Python name. The steps lead to the mapping.
+    Key {
+        key: Option<String>,
+        type_name: String,
+    },
     /// A mapping's key that is a `str` holding a lone surrogate, as Python
     /// writes it. The steps lead to the mapping.
     KeySurrogate(String),
@@ -212,13 +219,22 @@ impl Refused {
                  cannot hold, so remove it.",
                 place
             )),
-            Kind::Key { key, type_name } => {
-                PyErr::new::<pyo3::exceptions::PyTypeError, _>(format!(
+            Kind::Key {
+                key: Some(key),
+                type_name,
+            } => PyErr::new::<pyo3::exceptions::PyTypeError, _>(format!(
                 "the mapping at {} holds the key {}, of type {}, and a metadata key is a str, so \
                  convert it to one.",
                 place, key, type_name
-            ))
-            }
+            )),
+            Kind::Key {
+                key: None,
+                type_name,
+            } => PyErr::new::<pyo3::exceptions::PyTypeError, _>(format!(
+                "the mapping at {} holds a key of type {}, and a metadata key is a str, so \
+                 convert it to one.",
+                place, type_name
+            )),
             Kind::KeySurrogate(key) => PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
                 "the mapping at {} holds the key {}, a str holding a lone surrogate, which a \
                  metadata key cannot hold, so remove it.",
@@ -245,8 +261,13 @@ fn key_of(key: &Bound<PyAny>, rule: Rule) -> Result<String, Refused> {
         return Ok(key.extract::<String>()?);
     }
     if !key.is_instance_of::<PyString>() {
+        let written = match key.repr() {
+            Ok(text) => Some(text.to_string()),
+            Err(error) if error.is_instance_of::<pyo3::exceptions::PyValueError>(key.py()) => None,
+            Err(error) => return Err(error.into()),
+        };
         return Err(refused(Kind::Key {
-            key: key.repr()?.to_string(),
+            key: written,
             type_name: key.get_type().name()?.to_string(),
         }));
     }
@@ -278,6 +299,26 @@ fn float_value(py_obj: &Bound<PyAny>, f: f64, rule: Rule) -> Result<Value, Refus
     }
 }
 
+/// An integer as a refusal names it: as Python writes it, or by its count of
+/// bits where writing it raises `ValueError`, as Python's limit on the digits
+/// of an integer string makes it, so the refusal names the value's place
+/// whatever its size.
+fn integer_text(py_obj: &Bound<PyAny>) -> PyResult<String> {
+    let py = py_obj.py();
+    match py_obj.str() {
+        Ok(text) => Ok(text.to_string()),
+        Err(error) if error.is_instance_of::<pyo3::exceptions::PyValueError>(py) => {
+            let bits: u64 = py
+                .import(intern!(py, "operator"))?
+                .call_method1(intern!(py, "index"), (py_obj,))?
+                .call_method0(intern!(py, "bit_length"))?
+                .extract()?;
+            Ok(format!("an integer of {} bits", bits))
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// The recursion the entry points above share, carrying the level it is at
 /// and the rule it keeps.
 fn convert_value(py_obj: &Bound<PyAny>, depth: usize, rule: Rule) -> Result<Value, Refused> {
@@ -302,7 +343,7 @@ fn convert_value(py_obj: &Bound<PyAny>, depth: usize, rule: Rule) -> Result<Valu
             if rule == Rule::Metadata
                 && error.is_instance_of::<pyo3::exceptions::PyOverflowError>(py_obj.py()) =>
         {
-            return Err(refused(Kind::OutOfRange(py_obj.str()?.to_string())));
+            return Err(refused(Kind::OutOfRange(integer_text(py_obj)?)));
         }
         Err(_) => {}
     }

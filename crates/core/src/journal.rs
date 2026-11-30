@@ -2129,8 +2129,12 @@ impl JournalWriter {
     /// that was opened has the journal's directory synced before the writer
     /// is returned, since the process that created it may have stopped
     /// before its directory sync, or met one that failed, and no record goes
-    /// into a segment whose name may not be durable. Stale segments stay
-    /// until [`JournalWriter::remove_stale`].
+    /// into a segment whose name may not be durable. A stale segment holding
+    /// no record under the name the new one takes gives way to it, and one
+    /// whose removal fails for a reason other than a refusal of writes stays
+    /// counted, with the writer taking nothing until the roll of a
+    /// checkpoint removes it. Stale segments stay until
+    /// [`JournalWriter::remove_stale`].
     pub fn resume(
         dir: Box<dyn JournalDir>,
         collection_id: u128,
@@ -2186,17 +2190,41 @@ impl JournalWriter {
                 }
                 // A stale segment holding no record can carry the name the new
                 // one takes, being the empty active segment of the checkpoint
-                // before; it gives way.
+                // before; it gives way. One that will not be removed, for a
+                // reason other than a refusal of writes, stays counted among
+                // the segments and the writer takes nothing until the roll of
+                // a checkpoint removes it, as the roll keeps one it cannot
+                // remove.
                 if contents
                     .segments
                     .iter()
                     .any(|s| s.stale && s.number == number)
                 {
                     let path = writer.dir.segment_path(number);
-                    writer
-                        .dir
-                        .remove_segment(number)
-                        .map_err(failure(&path, "remove"))?;
+                    if let Err(error) = writer.dir.remove_segment(number) {
+                        if crate::storage::refuses_writes(&error) {
+                            return Err(failure(&path, "remove")(error));
+                        }
+                        warn!(target: LOG_TARGET, operation = "journal_namesake_kept",
+                            journal = %writer.path.display(),
+                            segment = number,
+                            error = %error,
+                            "The empty segment the checkpoint's would replace could not be \
+                             removed; it is kept and counted, and the journal takes nothing more \
+                             until checkpoint() succeeds"
+                        );
+                        writer.poisoned = Some(namesake_kept(number, &error));
+                        writer.others = contents
+                            .segments
+                            .iter()
+                            .map(|segment| Other {
+                                number: segment.number,
+                                bytes: segment.bytes,
+                                stale: segment.stale,
+                            })
+                            .collect();
+                        return Ok(writer);
+                    }
                 }
                 let file = writer.create_segment(number, base).map_err(|not_created| {
                     let NotCreated {
@@ -2762,10 +2790,7 @@ impl JournalWriter {
         }
         if let Some(at) = self.others.iter().position(|o| o.number == number) {
             if let Err(error) = self.dir.remove_segment(number) {
-                let reason = format!(
-                    "the empty segment numbered {number} could not give way to the checkpoint's \
-                     ({error}), so the journal takes nothing more until checkpoint() succeeds."
-                );
+                let reason = namesake_kept(number, &error);
                 self.poisoned = Some(reason.clone());
                 return Err(Error::JournalIoFailed {
                     path: self.path.clone(),
@@ -2931,6 +2956,16 @@ impl JournalWriter {
     pub fn in_its_own_process(&self) -> bool {
         std::process::id() == self.process
     }
+}
+
+/// The reason a writer takes nothing more where the empty segment numbered
+/// `number`, which the segment naming a checkpoint replaces, was not
+/// removed, with the system's `error`. The roll and the resume give it.
+fn namesake_kept(number: u64, error: &std::io::Error) -> String {
+    format!(
+        "the empty segment numbered {number} could not give way to the checkpoint's ({error}), \
+         so the journal takes nothing more until checkpoint() succeeds."
+    )
 }
 
 /// Why a writer could not carry on a journal, and whether the medium refused

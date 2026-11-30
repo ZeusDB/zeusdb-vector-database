@@ -233,9 +233,11 @@ impl ArtefactWriter for FsArtefact {
 /// between them. **A reader in that window sees no directory rather than a
 /// partial one**, which is the property that matters, and a process killed
 /// in it leaves the whole previous index at `<name>.zdbold`.
-/// [`Storage::recover`] puts that back, and both a load and the next save run
-/// it first. A save to a path that holds nothing yet is step 3 alone between
-/// its two syncs, which is atomic outright.
+/// [`Storage::recover`] puts that back, and the next save runs it first, as
+/// does a load that may write. A load that may not write reads that index
+/// where it stands, through [`Storage::aside_dir`], and moves nothing. A save
+/// to a path that holds nothing yet is step 3 alone between its two syncs,
+/// which is atomic outright.
 ///
 /// If step 3 fails the target is renamed back from `<name>.zdbold`, so a
 /// failed save leaves the previous directory where it was. If step 4 fails
@@ -250,8 +252,9 @@ impl ArtefactWriter for FsArtefact {
 ///
 /// A leftover `<name>.zdbtmp` from a save that died before the move, and a
 /// leftover `<name>.zdbold` from one that died inside the window.
-/// [`Storage::stage`] deals with both before it stages, and neither is
-/// inside the index directory, so a load reads neither.
+/// [`Storage::stage`] deals with both before it stages. Neither is inside the
+/// index directory, so a load reads neither, but for a load that may not
+/// write, which reads `<name>.zdbold` where no index directory stands.
 ///
 /// # The journal
 ///
@@ -281,6 +284,7 @@ impl ArtefactWriter for FsArtefact {
 pub struct FsStorage {
     target: PathBuf,
     dir: FsDir,
+    aside: FsDir,
     staging: PathBuf,
     replaced: PathBuf,
     journal: PathBuf,
@@ -292,9 +296,11 @@ impl FsStorage {
     /// The collection kept at `target`. Refused where the path names no
     /// directory, since each sibling is the target's name with a suffix.
     pub fn at(target: &Path) -> Result<Self, Error> {
+        let replaced = sibling(target, REPLACED_SUFFIX)?;
         Ok(FsStorage {
             staging: sibling(target, STAGING_SUFFIX)?,
-            replaced: sibling(target, REPLACED_SUFFIX)?,
+            aside: FsDir::new(&replaced),
+            replaced,
             journal: sibling(target, JOURNAL_SUFFIX)?,
             legacy_journal: sibling(target, LEGACY_JOURNAL_SUFFIX)?,
             lock: sibling(target, LOCK_SUFFIX)?,
@@ -378,6 +384,10 @@ impl Storage for FsStorage {
 
     fn dir(&self) -> &dyn Dir {
         &self.dir
+    }
+
+    fn aside_dir(&self) -> &dyn Dir {
+        &self.aside
     }
 
     /// Put right whatever a killed save left behind, then create the staging
