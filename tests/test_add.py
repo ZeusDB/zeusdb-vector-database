@@ -693,6 +693,23 @@ def test_add_batch_non_list_ids_raises():
             assert len(index) == 0
 
 
+def test_a_batch_whose_ids_are_none_raises_type_error():
+    """`ids` given as None is a parallel array that is not a list, so the
+    batch raises TypeError naming the field before anything is inserted, on
+    the list and the NumPy branch, in words that say leaving `ids` out gives
+    every record a generated id."""
+    rows = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]]
+    for vectors in (rows, np.array(rows, dtype=np.float32)):
+        index = VectorDatabase().create("hnsw", dim=4, expected_size=10)
+        with pytest.raises(TypeError) as excinfo:
+            index.add({"ids": None, "embeddings": vectors})
+        assert str(excinfo.value) == (
+            "add expected 'ids' to be a list, got NoneType. A batch pairs 'ids' with "
+            "'embeddings' by position and reads only a list that way, and with 'ids' left "
+            "out every record takes a generated id.")
+        assert len(index) == 0
+
+
 # ------------------------------------------------------------
 # Test 103: agreeing lengths and the other four input shapes are unchanged
 # ------------------------------------------------------------
@@ -835,6 +852,44 @@ def test_a_batch_vector_field_of_the_wrong_type_raises():
 
 
 # ------------------------------------------------------------
+# A record dict with no id is one record
+# ------------------------------------------------------------
+@pytest.mark.parametrize("record,sparse", [
+    ({"values": [0.1, 0.2], "metadata": {"k": "v"}}, None),
+    ({"vector": [0.1, 0.2], "metadata": {"k": "v"}}, None),
+    ({"values": [0.1, 0.2]}, None),
+    ({"vector": [0.1, 0.2]}, None),
+    ({"values": (0.1, 0.2)}, None),
+    ({"values": np.array([0.1, 0.2], dtype=np.float32)}, None),
+    ({"values": [0.1, 0.2], "text": "the quick brown fox"}, {"tokenizer": "simple"}),
+], ids=["values-and-metadata", "vector-and-metadata", "values", "vector", "a-tuple",
+        "an-array", "values-and-text"])
+def test_a_record_dict_with_no_id_is_one_record(record, sparse):
+    """A dict that carries one vector, under `values` or under `vector`
+    where it carries no `values`, and none of the keys only a batch carries,
+    is one record, and with no `id` it takes a generated one, as it does in a
+    list of records."""
+    space = {} if sparse is None else {"sparse": sparse}
+    alone = VectorDatabase().create("hnsw", dim=2, **space)
+    listed = VectorDatabase().create("hnsw", dim=2, **space)
+    added = alone.add(record)
+    assert (added.ids, added.errors, added.vector_shape) == (["vec_1"], [], (1, 2))
+    assert listed.add([record]).ids == ["vec_1"]
+    assert alone.get_records("vec_1") == listed.get_records("vec_1")
+
+
+def test_a_dict_whose_values_are_vectors_or_that_carries_a_batch_key_is_a_batch():
+    """A dict whose `values` is a list of vectors or is empty, or that
+    carries a key only a batch carries, is a batch."""
+    index = VectorDatabase().create("hnsw", dim=2)
+    assert index.add({"values": [[0.1, 0.2], [0.3, 0.4]]}).ids == ["vec_1", "vec_2"]
+    assert index.add({"values": []}).vector_shape == (0, 2)
+    with pytest.raises(ValueError, match="^add received 1 entries under 'ids' and 2 under 'values'"):
+        index.add({"values": [0.1, 0.2], "ids": ["a"]})
+    assert len(index) == 2
+
+
+# ------------------------------------------------------------
 # A parallel array that is not a list raises under every key
 # ------------------------------------------------------------
 def test_a_tuple_of_metadata_raises_rather_than_dropping_it():
@@ -972,6 +1027,55 @@ def test_a_record_refused_for_its_metadata_takes_no_generated_id():
     assert added.ids == ["vec_3"]
 
 
+def _refusing_tokenizer(text):
+    raise RuntimeError("the tokenizer refuses " + text)
+
+
+@pytest.mark.parametrize("sparse,key,bad,words", [
+    ({"name": "encoder"}, "sparse", {"dims": [1], "values": "x"},
+     "'sparse' values must be a list of numbers"),
+    ({"tokenizer": "simple"}, "sparse", {"dims": [1], "values": [1.0]},
+     "ValueError: This collection's sparse space takes text alone"),
+    ({"name": "encoder"}, "text", "hello",
+     "ValueError: This collection's sparse space takes no text"),
+    (None, "text", "hello", "ValueError: This collection declares no sparse space"),
+    (None, "sparse", {"dims": [1], "values": [1.0]},
+     "ValueError: This collection declares no sparse space"),
+    ({"name": "counts", "weighting": "bm25"}, "sparse", {"dims": [1], "values": [0.5]},
+     "ValueError: Sparse vector value at index 0 is 0.5, and a space weighted by term "
+     "frequency takes whole numbers alone"),
+    ({"name": "encoder"}, "sparse", {"dims": [2, 1], "values": [1.0, 1.0]},
+     "ValueError: Sparse vector dims must be strictly increasing, and the dim at position 1 "
+     "is not above the one before it"),
+    ({"tokenizer": _refusing_tokenizer}, "text", "hello",
+     "RuntimeError: The tokenizer raised RuntimeError: the tokenizer refuses hello"),
+], ids=["malformed", "vector-on-a-text-space", "text-on-a-term-id-space",
+        "text-with-no-sparse-space", "vector-with-no-sparse-space", "count-not-whole",
+        "dims-out-of-order", "tokenizer-raises"])
+def test_a_record_refused_for_its_sparse_half_takes_no_generated_id(sparse, key, bad, words):
+    """A record given no id and refused for its sparse half before it is
+    inserted is named by its position in every shape that carries one, and
+    leaves the id it would have taken to the next record, as a record
+    refused for its vector or its metadata does."""
+    batch_key = "texts" if key == "text" else key
+    shapes = {
+        "single object": ({"id": None, "values": [0.1, 0.2], key: bad}, "single_object"),
+        "list of records": ([{"values": [0.1, 0.2], key: bad}, {"values": [0.3, 0.4]}],
+                            "item_0"),
+        "list batch": ({"vectors": [[0.1, 0.2], [0.3, 0.4]], batch_key: [bad, None]}, "item_0"),
+        "array batch": ({"vectors": np.array([[0.1, 0.2], [0.3, 0.4]], dtype=np.float32),
+                         batch_key: [bad, None]}, "row_0"),
+    }
+    for shape, (data, name) in shapes.items():
+        index = VectorDatabase().create("hnsw", dim=2,
+                                        **({} if sparse is None else {"sparse": sparse}))
+        added = index.add(data)
+        assert added.errors == [f"Vector {name}: {words}"], shape
+        taken = [] if shape == "single object" else ["vec_1"]
+        assert added.ids == taken, shape
+        assert index.add({"vectors": [[0.5, 0.6]]}).ids == [f"vec_{len(taken) + 1}"], shape
+
+
 def test_every_shape_reads_a_metadata_entry_the_same_way():
     """A dict is the record's metadata, a string is kept under `text`, any
     other value under `value`, and `None` is no metadata, in each of the four
@@ -1101,7 +1205,7 @@ def test_a_cosine_vector_whose_squares_leave_the_float32_range_is_stored_at_unit
 def test_a_two_dimensional_array_is_read_by_rows_whatever_its_layout(dtype):
     """add() stores each row of a two dimensional array as NumPy defines it,
     bare and under a batch dict, whether the array is C-ordered,
-    Fortran-ordered or strided."""
+    Fortran-ordered, strided, in the other byte order or not aligned."""
     rows = (np.arange(12).reshape(3, 4) + 1).astype(dtype)
     for name, array in layouts(rows).items():
         for shape in ("bare", "batch dict"):
@@ -1119,8 +1223,9 @@ def test_a_two_dimensional_array_is_read_by_rows_whatever_its_layout(dtype):
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 def test_a_one_dimensional_array_is_read_by_its_values_whatever_its_layout(dtype):
     """add() stores a one dimensional array as NumPy defines its values,
-    whether it is a column, a reversed view or a stepped view, in every
-    shape that takes one vector."""
+    whether it is a column, a reversed view, a stepped view, a copy in the
+    other byte order or a copy whose values are not aligned, in every shape
+    that takes one vector."""
     values = [1.0, 2.0, 3.0, 4.0]
     for name, array in vector_layouts(np.array(values, dtype=dtype)).items():
         for shape in ("single object", "list of records", "list batch", "bare",
@@ -1570,4 +1675,24 @@ def test_add_names_a_value_past_the_float32_range_as_given():
     for shape, (data, error) in shapes.items():
         added = index.add(data)
         assert added.errors == [error], (shape, added.errors)
+    assert len(index) == 0
+
+
+def test_add_names_a_value_past_the_float32_range_as_given_in_an_array_that_is_not_aligned():
+    """A float64 batch that is neither C-ordered nor aligned, such as a field
+    of a packed structured array, is read through NumPy's C-ordered and
+    aligned copy of it, so a refusal of a value past what a float32 holds
+    names the value given in every row."""
+    packed = np.zeros(2, dtype=[("pad", "u1"), ("v", "<f8", (2,))])
+    packed["v"] = [[1e39, 0.0], [0.0, 1e39]]
+    rows = packed["v"]
+    assert not rows.flags["C_CONTIGUOUS"] and not rows.flags["ALIGNED"]
+    index = VectorDatabase().create("hnsw", dim=2, expected_size=10)
+    added = index.add({"ids": ["a", "b"], "vectors": rows})
+    assert added.errors == [
+        "Vector a: contains invalid value at index 0: 1e39, which a float32 holds as inf "
+        "(must be finite)",
+        "Vector b: contains invalid value at index 1: 1e39, which a float32 holds as inf "
+        "(must be finite)",
+    ], added.errors
     assert len(index) == 0

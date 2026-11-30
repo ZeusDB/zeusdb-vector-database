@@ -1288,7 +1288,7 @@ def _doc(name):
     ("HNSWIndex.backup", "(FeatureReadOnly)", "on one opened read only."),
     ("HNSWIndex.query", "refused on a query of one arm too",
      "It is read where there is more than one arm"),
-    ("AddResult.ids", "may take a generated id", "because none was ever"),
+    ("AddResult.ids", "takes a generated id once it has been read", "may take a generated id"),
 ])
 def test_a_docstring_says_what_the_code_does(name, says, no_longer_says):
     doc = " ".join(_doc(name).split())

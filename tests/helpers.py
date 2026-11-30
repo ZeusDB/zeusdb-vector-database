@@ -429,10 +429,30 @@ def as_old_wire(directory, version):
     (directory / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
 
+def in_the_other_byte_order(array):
+    """A copy of `array` in the byte order that is not the machine's."""
+    copy = array.astype(array.dtype.newbyteorder("S"))
+    assert not copy.dtype.isnative
+    return copy
+
+
+def not_aligned(array):
+    """A C-ordered copy of `array` whose values start one byte past the start
+    of an aligned buffer, so that none of them is aligned."""
+    import numpy as np
+    buffer = np.zeros(array.nbytes + 1, dtype=np.uint8)
+    copy = buffer[1:].view(array.dtype).reshape(array.shape)
+    copy[...] = array
+    assert copy.flags["C_CONTIGUOUS"] and not copy.flags["ALIGNED"]
+    return copy
+
+
 def vector_layouts(vector):
-    """`vector` as one dimensional arrays that are not contiguous, being a
-    column of a two dimensional array, a reversed view and a stepped view,
-    every one of them holding the same values."""
+    """`vector` as one dimensional arrays that are not C-ordered, aligned and
+    in the machine's byte order, being a column of a two dimensional array,
+    a reversed view, a stepped view, a copy in the other byte order and a
+    copy whose values are not aligned, every one of them holding the same
+    values."""
     import numpy as np
     grid = np.zeros((len(vector), 3), dtype=vector.dtype)
     grid[:, 1] = vector
@@ -440,22 +460,30 @@ def vector_layouts(vector):
     spaced = np.zeros(2 * len(vector), dtype=vector.dtype)
     spaced[::2] = vector
     held = {"a column": grid[:, 1], "a reversed view": backwards[::-1],
-            "a stepped view": spaced[::2]}
+            "a stepped view": spaced[::2], "the other byte order": in_the_other_byte_order(vector),
+            "values not aligned": not_aligned(vector)}
     for name, array in held.items():
-        assert array.ndim == 1 and not array.flags["C_CONTIGUOUS"], name
+        in_place = (array.flags["C_CONTIGUOUS"] and array.flags["ALIGNED"]
+                    and array.dtype.isnative)
+        assert array.ndim == 1 and not in_place, name
         assert np.array_equal(array, vector), name
     return held
 
 
 def layouts(rows):
-    """`rows` C-ordered, Fortran-ordered and as a strided view, every one of
-    them holding the same rows."""
+    """`rows` C-ordered, Fortran-ordered, as a strided view, in the other
+    byte order and with its values not aligned, every one of them holding the
+    same rows."""
     import numpy as np
     wide = np.zeros((rows.shape[0], 2 * rows.shape[1]), dtype=rows.dtype)
     wide[:, ::2] = rows
     held = {"C order": np.ascontiguousarray(rows), "Fortran order": np.asfortranarray(rows),
-            "a strided view": wide[:, ::2]}
+            "a strided view": wide[:, ::2],
+            "the other byte order": in_the_other_byte_order(np.ascontiguousarray(rows)),
+            "values not aligned": not_aligned(np.ascontiguousarray(rows))}
     assert not held["Fortran order"].flags["C_CONTIGUOUS"]
     assert not held["a strided view"].flags["C_CONTIGUOUS"]
     assert not held["a strided view"].flags["F_CONTIGUOUS"]
+    for name, array in held.items():
+        assert np.array_equal(array, rows), name
     return held

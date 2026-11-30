@@ -2607,19 +2607,10 @@ impl Collection {
             },
         };
         if let Some(sparse) = &sparse {
-            let checked = self
-                .sparse()
-                .ok_or(Error::NoSparseSpace)
-                .and_then(|space| {
-                    space
-                        .config()
-                        .weighting
-                        .validate_bounded_record(sparse.as_ref())
-                })
-                .and_then(|()| {
-                    refuse_forward(taken.forward, taken.nonzeros, sparse.dims.len())
-                        .map_err(|err| self.sparse_refusal_named(err))
-                });
+            let checked = self.screen_sparse_record(sparse.as_ref()).and_then(|()| {
+                refuse_forward(taken.forward, taken.nonzeros, sparse.dims.len())
+                    .map_err(|err| self.sparse_refusal_named(err))
+            });
             if let Err(err) = checked {
                 return refuse(err, id);
             }

@@ -705,6 +705,36 @@ index.search([0.1, 0.2], filter={"cat": 1, "other": 2})
 
 
 # ------------------------------------------------------------
+# off, none and silent run both layers at the default
+# ------------------------------------------------------------
+@pytest.mark.parametrize("value", ["off", "none", "silent"])
+def test_off_none_and_silent_run_both_layers_at_the_default(value):
+    """ZEUSDB_LOG_LEVEL of off, none or silent names no level the Python
+    layer reads, so both layers run at the environment's default, which in
+    development is WARNING, the Python layer says so, and the engine writes
+    its warning."""
+    script = r"""
+import logging
+import os
+import zeusdb_vector_database as zdb
+print("level", os.environ.get("ZEUSDB_LOG_LEVEL"))
+print("python", logging.getLevelName(logging.getLogger("zeusdb.vector").getEffectiveLevel()))
+index = zdb.VectorDatabase().create("hnsw", dim=2, indexed_fields=["cat"])
+index.add({"ids": ["a"], "vectors": [[0.1, 0.2]], "metadatas": [{"cat": 1, "other": 2}]})
+# A filter naming a field the index did not declare, which the engine warns
+# of once.
+index.search([0.1, 0.2], filter={"cat": 1, "other": 2})
+"""
+    out, err = _run_script_with_logging_env(
+        script, ENVIRONMENT="development", ZEUSDB_LOG_LEVEL=value, ZEUSDB_LOG_FORMAT="json",
+        ZEUSDB_LOG_TARGET="stderr")
+    assert "level WARNING" in out and "python WARNING" in out, out
+    assert (f"Invalid ZEUSDB_LOG_LEVEL='{value.upper()}'. Valid levels: DEBUG, INFO, WARNING, "
+            f"ERROR, CRITICAL, TRACE. Using default: WARNING") in err, err[-600:]
+    assert any(entry["level"] == "WARN" for entry in _engine_records(err)), err[-600:]
+
+
+# ------------------------------------------------------------
 # A level that does not parse
 # ------------------------------------------------------------
 @pytest.mark.parametrize("call", ["init_logging", "init_file_logging"])
@@ -871,6 +901,44 @@ index.add({"ids": ["a"], "embeddings": np.ones((1, 2), dtype=np.float32)})
 
 
 # ------------------------------------------------------------
+# A level name in a filter is that level
+# ------------------------------------------------------------
+@pytest.mark.parametrize("level,written", [
+    ("warning,rayon=debug", {"WARN", "ERROR"}),
+    ("rayon=debug,WARNING", {"WARN", "ERROR"}),
+    ("rayon=debug, warn", {"WARN", "ERROR"}),
+    ("critical,rayon=debug", {"ERROR"}),
+    ("rayon=debug, info", {"INFO", "WARN", "ERROR"}),
+])
+@pytest.mark.parametrize("call", ["init_logging", "init_file_logging"])
+def test_a_level_name_in_a_filter_is_that_level(tmp_path, call, level, written):
+    """A piece of a filter between its commas that is a level name
+    ZEUSDB_LOG_LEVEL reads, such as Python's warning, is that level,
+    whatever its case and the space around it, so the engine writes its
+    records at that level and above."""
+    logs = tmp_path / "logs"
+    script = rf"""
+import numpy as np
+import zeusdb_vector_database as z
+call = z.{call}
+args = ({str(logs)!r},) if "{call}" == "init_file_logging" else ()
+print("returned", call(*args, level={level!r}))
+index = z.VectorDatabase().create("hnsw", dim=2, expected_size=1)
+index.add({{"ids": ["a", "b", "c"], "embeddings": np.ones((3, 2), dtype=np.float32)}})
+try:
+    index.add(None)
+except ValueError:
+    pass
+"""
+    out = _stdout_with_auto_logging_off(script)
+    assert "returned True" in out.splitlines(), out[-400:]
+    if call == "init_file_logging":
+        out = "".join(path.read_text(encoding="utf-8", errors="ignore")
+                      for path in logs.iterdir())
+    assert {record["level"] for record in _engine_records(out)} == written, out[-600:]
+
+
+# ------------------------------------------------------------
 # A log file the engine cannot open is warned of
 # ------------------------------------------------------------
 def _engine_records(text):
@@ -899,6 +967,36 @@ def test_the_engine_warns_where_it_cannot_open_the_log_file(tmp_path):
         "ZeusDB file logging cannot open the resolved path, so the engine's records go to "
         "stderr. Set ZEUSDB_LOG_FILE to a file this process can write"), warned
     assert warned[0]["error"], warned
+
+
+_REFUSE_NONE = r"""
+import zeusdb_vector_database as z
+index = z.VectorDatabase().create("hnsw", dim=2, expected_size=10)
+try:
+    index.add(None)
+except ValueError:
+    print("refused")
+"""
+
+
+def test_in_production_a_log_file_neither_layer_can_open_sends_errors_to_stderr(tmp_path):
+    """At the production default, where ZEUSDB_LOG_FILE names a file neither
+    layer can open, being one under a file, the import succeeds, the Python
+    layer writes its error to stderr, and the engine writes its records at
+    ERROR to stderr as JSON and no warning of the file, which it writes at
+    WARN. Nothing is made."""
+    blocker = tmp_path / "blocker"
+    blocker.write_text("", encoding="utf-8")
+    log_file = blocker / "app.log"
+    out, err = _run_script_with_logging_env(
+        _REFUSE_NONE, ENVIRONMENT="production", ZEUSDB_LOG_FILE=str(log_file))
+    assert out.strip() == "refused", (out, err[-400:])
+    python = [entry for entry in _json_lines(err) if entry.get("logger") == "zeusdb.vector"]
+    assert [entry["level"] for entry in python] == ["ERROR"], err[-600:]
+    assert python[0]["message"].startswith(f"Failed to create log file '{log_file}': "), python
+    engine = _engine_records(err)
+    assert engine and {entry["level"] for entry in engine} == {"ERROR"}, err[-600:]
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["blocker"]
 
 
 # ------------------------------------------------------------
@@ -932,6 +1030,43 @@ def test_an_unrecognised_format_runs_the_engine_at_the_default_it_names(tmp_path
     assert "HNSW index created successfully" not in err, err[-600:]
     written = log_file.read_text(encoding="utf-8", errors="ignore")
     assert "HNSW index created successfully" in written, written[-600:]
+
+
+# ------------------------------------------------------------
+# An unrecognised ZEUSDB_LOG_TARGET runs the engine at the default target
+# ------------------------------------------------------------
+@pytest.mark.parametrize("target", ["bogus", " stdout", "STDERRR", ""])
+def test_an_unrecognised_target_runs_the_engine_at_the_default_it_names(tmp_path, target):
+    """Where ZEUSDB_LOG_TARGET is unrecognised or empty, the Python layer
+    replaces it with its default, stderr where no log file is set and the
+    file where one is, and says so for a value that is not empty, and the
+    engine writes the format ZEUSDB_LOG_FORMAT names to that target, in
+    development and at the production default."""
+    words = (f"Invalid ZEUSDB_LOG_TARGET='{target.lower()}'. Valid targets: stdout, stderr, "
+             f"file. Using default: ")
+    out, err = _run_script_with_logging_env(
+        _CREATE, ENVIRONMENT="development", ZEUSDB_LOG_FORMAT="json", ZEUSDB_LOG_LEVEL="info",
+        ZEUSDB_LOG_TARGET=target)
+    assert out.strip() == "created", (out, err[-400:])
+    messages = [record["fields"].get("message") for record in _engine_records(err)]
+    assert "HNSW index created successfully" in messages, err[-600:]
+    assert (words + "stderr" in err) == bool(target), err[-600:]
+
+    log_file = tmp_path / "engine.log"
+    out, err = _run_script_with_logging_env(
+        _CREATE, ENVIRONMENT="development", ZEUSDB_LOG_FORMAT="json", ZEUSDB_LOG_LEVEL="info",
+        ZEUSDB_LOG_TARGET=target, ZEUSDB_LOG_FILE=str(log_file))
+    assert out.strip() == "created", (out, err[-400:])
+    assert "HNSW index created successfully" not in err, err[-600:]
+    written = log_file.read_text(encoding="utf-8", errors="ignore")
+    messages = [record["fields"].get("message") for record in _engine_records(written)]
+    assert "HNSW index created successfully" in messages, written[-600:]
+    assert (words + "file" in err) == bool(target), err[-600:]
+
+    out, err = _run_script_with_logging_env(
+        _REFUSE_NONE, ENVIRONMENT="production", ZEUSDB_LOG_TARGET=target)
+    assert out.strip() == "refused", (out, err[-400:])
+    assert {record["level"] for record in _engine_records(err)} == {"ERROR"}, err[-600:]
 
 
 # ------------------------------------------------------------

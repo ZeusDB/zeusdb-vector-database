@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+
+### Fixed
+
+- **An unrecognised or empty `ZEUSDB_LOG_TARGET` sends the engine's records to the default target in the format `ZEUSDB_LOG_FORMAT` names**, and the Python layer warns of a value it does not recognise where it writes its own warnings.
+
+- **A level name that `ZEUSDB_LOG_LEVEL` reads, such as `warning`, is that level in each piece of a filter that `init_logging()` and `init_file_logging()` take**, whatever its case and the space around it.
+
+- **A record that `add()` refuses for its sparse half before it inserts it takes no generated id**, and `errors` names it by its position where it carries no id of its own.
+
+- **`add()` reads a two dimensional `float32` or `float64` array in either byte order.**
+
+- **`add()`, `search()`, `query()` and `explain()` read an array whose values are not aligned**, such as one `numpy.frombuffer` makes at an odd offset, and a refusal of a value past what a `float32` holds names the value given in such a `float64` batch.
+
+- **`add()` reads a record dict with no `id` as one record**, where it carries one vector under `values` or `vector` and no key that only a batch carries, and gives it a generated id, as a list of records does.
+
 ## [0.14.0] - 2026-11-28
 
 ### Added

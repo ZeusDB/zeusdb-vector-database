@@ -173,8 +173,8 @@ use std::sync::{Arc, OnceLock};
 use tracing::{trace, warn};
 use zeusdb_vector_core::{
     matches_filter, ColumnStore, Error, Filter, IdStore, Int8Codec, MetadataStore, Operation,
-    OperationKind, Persist, Position, SegmentBase, Selection, SizedMap, SpaceName, SparseVector,
-    VectorGraph, VectorIndex, Withdrawal, PQ,
+    OperationKind, Persist, Position, SegmentBase, Selection, SizedMap, SpaceName, SparseRef,
+    SparseVector, VectorGraph, VectorIndex, Withdrawal, PQ,
 };
 use zeusdb_vector_sparse::{PostingsIndex, SparseConfig};
 use zeusdb_vector_text::{count_record_with, TermDictionary, Tokenizer, TokenizerConfig};
@@ -2473,6 +2473,20 @@ impl Collection {
     /// since the layer is declared at creation and never changes.
     pub fn takes_text(&self) -> bool {
         self.sparse().is_some_and(|space| space.text.is_some())
+    }
+
+    /// A record's sparse vector held to the rules the insert holds it to
+    /// that the collection's declaration settles, being a sparse space
+    /// declared, the vector's own rules and its weighting's, read without a
+    /// guard, since the declaration never changes. The binding applies it
+    /// to a record's vector before the record takes a generated id, so a
+    /// record it refuses takes none.
+    pub fn screen_sparse_record(&self, vector: SparseRef<'_>) -> Result<(), Error> {
+        self.sparse()
+            .ok_or(Error::NoSparseSpace)?
+            .config()
+            .weighting
+            .validate_bounded_record(vector)
     }
 
     /// Live records matching a filter, or every live record when none is given.

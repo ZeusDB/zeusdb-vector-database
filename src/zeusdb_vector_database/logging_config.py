@@ -231,6 +231,16 @@ def _get_smart_defaults(env_context: str) -> Dict[str, Any]:
     config['format'] = env_format
     
     config['log_file'] = os.getenv('ZEUSDB_LOG_FILE')
+
+    # ZEUSDB_LOG_TARGET names where the engine's records go. Its default is
+    # file where a log file is set and not empty, and stderr otherwise. A
+    # value the engine does not recognise, an empty one among them, is
+    # replaced by that default in _configure_rust_logging, as an
+    # unrecognised format is.
+    config['_default_log_target'] = 'file' if config['log_file'] else 'stderr'
+    env_target = os.getenv('ZEUSDB_LOG_TARGET')
+    if env_target is not None and env_target.lower() not in {'stdout', 'stderr', 'file'}:
+        config['_invalid_log_target'] = env_target.lower()
     
     # Special handling for boolean environment variables with validation
     console_env = os.getenv('ZEUSDB_LOG_CONSOLE')
@@ -306,15 +316,18 @@ def _configure_rust_logging(config: Dict[str, Any]) -> None:
     # and `critical` written back as `error` reads back as ERROR rather than
     # CRITICAL.
     #
-    # A level or a format the user set that this module does not recognise
-    # is replaced by the default the Python side fell back to, since the
-    # Rust side would fall back on its own, to warn and to human records on
-    # stderr. A level is written in its Python spelling, which both sides
-    # read as the same level and which reads back unchanged.
+    # A level, a format or a target the user set that this module does not
+    # recognise is replaced by its default, which for a level and a format
+    # is the one the Python side fell back to, since the Rust side would fall
+    # back on its own, to warn and to human records on stderr. A level is
+    # written in its Python spelling, which both sides read as the same level
+    # and which reads back unchanged.
     if '_invalid_log_level' in config:
         os.environ["ZEUSDB_LOG_LEVEL"] = config['level']
     if '_invalid_log_format' in config:
         os.environ["ZEUSDB_LOG_FORMAT"] = config['format']
+    if '_invalid_log_target' in config:
+        os.environ["ZEUSDB_LOG_TARGET"] = config['_default_log_target']
     os.environ.setdefault("ZEUSDB_LOG_LEVEL", rust_level)
     os.environ.setdefault("ZEUSDB_LOG_FORMAT", config['format'])
     
@@ -458,6 +471,12 @@ def _log_setup_warnings(logger: logging.Logger, config: Dict[str, Any]) -> None:
         logger.warning(
             "Invalid ZEUSDB_LOG_FORMAT='%s'. Valid formats: human, json. Using default: %s",
             config['_invalid_log_format'], config['format']
+        )
+
+    if config.get('_invalid_log_target'):
+        logger.warning(
+            "Invalid ZEUSDB_LOG_TARGET='%s'. Valid targets: stdout, stderr, file. Using default: %s",
+            config['_invalid_log_target'], config['_default_log_target']
         )
     
     if config.get('_invalid_console_setting'):
