@@ -15,6 +15,31 @@ from ._engine import _create_hnsw_index
 # is not. With that reader gone the entry was written and never read, and
 # create() stripped it before the config reached Rust, so it is gone too.
 
+
+def _integer_text(value: Any) -> str:
+    """`value` as a refusal or a warning writes it: as str() writes it, or,
+    for an integer str() refuses to write, by its count of bits. Python
+    refuses to write an integer past its limit on the digits of an integer
+    string, so the words name such a value whatever its size."""
+    try:
+        return str(value)
+    except ValueError:
+        if isinstance(value, int):
+            return f"an integer of {value.bit_length()} bits"
+        raise
+
+
+def _setting_text(value: Any) -> str:
+    """`value` as a refusal quotes a setting it does not take: as str()
+    writes it, lower cased as the setting is read and in single quotes, or,
+    for an integer str() refuses to write, by its count of bits with no
+    quotes, since those words are not the value."""
+    try:
+        return f"'{str(value).lower()}'"
+    except ValueError:
+        return _integer_text(value)
+
+
 class VectorDatabase:
     """
     Factory for creating various types of vector indexes with optional quantization.
@@ -188,9 +213,15 @@ class VectorDatabase:
             ) from None
         for name in names:
             if not isinstance(name, str):
+                # A name repr() refuses to write, being an integer past
+                # Python's limit on the digits of an integer string, is named
+                # by its type alone.
+                try:
+                    held = f"{name!r}, of type {type(name).__name__}"
+                except ValueError:
+                    held = f"a name of type {type(name).__name__}"
                 raise TypeError(
-                    f"indexed_fields must hold field names as strings, but it holds "
-                    f"{name!r}, of type {type(name).__name__}."
+                    f"indexed_fields must hold field names as strings, but it holds {held}."
                 )
         return names
 
@@ -269,7 +300,13 @@ class VectorDatabase:
                   the space, so a declaration and its config.json spell them
                   the same way:
                     - name (str): The space's name, which is the directory its
-                      artefacts are saved under. Default "sparse".
+                      artefacts are saved under. Default "sparse". It is one
+                      folder name every system holds: not empty, not "." or
+                      "..", with no slash or backslash, none of : * ? " < > |
+                      and no character below U+0020 or lone surrogate, no
+                      dot or space at its end, at most 255 bytes in UTF-8,
+                      and not a name Windows keeps for a device, such as
+                      "nul" or "con".
                     - weighting: The scoring rule. "dot" scores the product of
                       the stored weight and the query weight summed over the
                       shared term ids, and is the default where the space takes
@@ -280,7 +317,9 @@ class VectorDatabase:
                       a tokenizer is declared, since a text layer stores term
                       counts; as a dict, {"type": "bm25", "k1": 1.2,
                       "b": 0.75} sets its two parameters, k1 finite, at least
-                      zero and at most 2^40, and b between zero and one.
+                      zero and at most 2^40, and b between zero and one. A
+                      key the weighting does not read is refused, naming the
+                      keys it reads.
                     - unlink: What a removal does to the record's postings,
                       "lazy" (default), "strand" or "eager".
                     - lazy_threshold_percent (int): The dead share of a
@@ -567,7 +606,14 @@ class VectorDatabase:
         A codebook or a scale so far past its bound that a centroid's squared
         norm, the squared distance between two centroids or 254 times a scale
         passes what a float32 holds raises RuntimeError naming it, since every
-        distance the index takes reads them.
+        distance the index takes reads them. A directory an earlier release
+        saved under a sparse space name that leads outside it opens and reads,
+        and every save, checkpoint(), journal_to() and backup() of
+        it is refused with RuntimeError before anything is written, since a
+        save would put that space's files outside the directory. Where the
+        load itself would write it, to upgrade a journaled directory below
+        format 5.0.0 or for a checkpoint a repair or an abort takes, it opens
+        read only the same way, and add() names every record in errors.
 
         Args:
             path: Path to the .zdb directory containing the saved index
@@ -678,20 +724,25 @@ class VectorDatabase:
             raise TypeError("quantization_config must be a dictionary")
         for key in config:
             if not isinstance(key, str):
-                raise TypeError(
-                    f"quantization_config must have str keys, but it holds the key {key!r}, "
-                    f"of type {type(key).__name__}."
-                )
+                # A key repr() refuses to write, being an integer past
+                # Python's limit on the digits of an integer string, is named
+                # by its type alone.
+                try:
+                    held = f"the key {key!r}, of type {type(key).__name__}"
+                except ValueError:
+                    held = f"a key of type {type(key).__name__}"
+                raise TypeError(f"quantization_config must have str keys, but it holds {held}.")
         
         # Create a copy to avoid modifying the original
         validated_config = config.copy()
 
         # Validate quantization type
-        qtype = str(validated_config.get('type', '')).lower()
+        given_type = validated_config.get('type', '')
+        qtype = _integer_text(given_type).lower()
         if qtype == 'int8':
             return self._validate_int8_config(validated_config, dim, expected_size)
         if qtype != 'pq':
-            raise ValueError(f"Unsupported quantization type: '{qtype}'. Supported types: 'pq' and 'int8'.")
+            raise ValueError(f"Unsupported quantization type: {_setting_text(given_type)}. Supported types: 'pq' and 'int8'.")
 
         validated_config['type'] = 'pq'
 
@@ -721,11 +772,11 @@ class VectorDatabase:
         if subvectors_was_derived:
             subvectors = self._default_subvectors(dim)
         if not isinstance(subvectors, int) or subvectors <= 0:
-            raise ValueError(f"subvectors must be a positive integer, got {subvectors}")
+            raise ValueError(f"subvectors must be a positive integer, got {_integer_text(subvectors)}")
         
         if dim % subvectors != 0:
             raise ValueError(
-                f"subvectors ({subvectors}) must divide dimension ({dim}) evenly. "
+                f"subvectors ({_integer_text(subvectors)}) must divide dimension ({dim}) evenly. "
                 f"Consider using subvectors: {', '.join(map(str, self._suggest_subvector_divisors(dim)))}"
             )
         
@@ -739,7 +790,7 @@ class VectorDatabase:
         if bits is None:
             bits = 8
         if not isinstance(bits, int) or bits < 1 or bits > 8:
-            raise ValueError(f"bits must be an integer between 1 and 8, got {bits}")
+            raise ValueError(f"bits must be an integer between 1 and 8, got {_integer_text(bits)}")
         
         validated_config['bits'] = bits
         
@@ -754,7 +805,7 @@ class VectorDatabase:
                     f"{type(training_size).__name__}."
                 )
             if training_size < 1000:
-                raise ValueError(f"training_size must be at least 1000 for stable k-means clustering, got {training_size}")
+                raise ValueError(f"training_size must be at least 1000 for stable k-means clustering, got {_integer_text(training_size)}")
         
         validated_config['training_size'] = training_size
         
@@ -768,17 +819,18 @@ class VectorDatabase:
                 )
             if max_training_vectors < training_size:
                 raise ValueError(
-                    f"max_training_vectors ({max_training_vectors}) must be >= training_size ({training_size})"
+                    f"max_training_vectors ({_integer_text(max_training_vectors)}) must be >= "
+                    f"training_size ({_integer_text(training_size)})"
                 )
             validated_config['max_training_vectors'] = max_training_vectors
         
         # Validate storage mode
-        storage_mode = validated_config.get('storage_mode')
-        storage_mode = 'quantized_only' if storage_mode is None else str(storage_mode).lower()
+        given_mode = validated_config.get('storage_mode')
+        storage_mode = 'quantized_only' if given_mode is None else _integer_text(given_mode).lower()
         valid_modes = {'quantized_only', 'quantized_with_raw'}
         if storage_mode not in valid_modes:
             raise ValueError(
-                f"Invalid storage_mode: '{storage_mode}'. Supported modes: {', '.join(sorted(valid_modes))}"
+                f"Invalid storage_mode: {_setting_text(given_mode)}. Supported modes: {', '.join(sorted(valid_modes))}"
             )
         
         validated_config['storage_mode'] = storage_mode
@@ -930,10 +982,11 @@ class VectorDatabase:
         self._refuse_unread_keys(config, 'int8', self._INT8_KEYS, ('subvectors', 'bits'))
         config['type'] = 'int8'
 
-        scale = str(config.get('scale') or 'per_dimension').lower()
+        given_scale = config.get('scale') or 'per_dimension'
+        scale = _integer_text(given_scale).lower()
         if scale != 'per_dimension':
             raise ValueError(
-                f"scale must be 'per_dimension', got '{scale}'. A scalar quantized index "
+                f"scale must be 'per_dimension', got {_setting_text(given_scale)}. A scalar quantized index "
                 f"holds one scale a dimension, fitted as the largest magnitude seen in that "
                 f"dimension over the training sample divided by 127."
             )
@@ -948,7 +1001,7 @@ class VectorDatabase:
                 f"{type(training_size).__name__}."
             )
         elif isinstance(training_size, bool) or training_size < 1000:
-            raise ValueError(f"training_size must be at least 1000, got {training_size}")
+            raise ValueError(f"training_size must be at least 1000, got {_integer_text(training_size)}")
         config['training_size'] = training_size
 
         max_training_vectors = config.get('max_training_vectors')
@@ -960,12 +1013,13 @@ class VectorDatabase:
                 )
             if isinstance(max_training_vectors, bool) or max_training_vectors < training_size:
                 raise ValueError(
-                    f"max_training_vectors ({max_training_vectors}) must be >= training_size ({training_size})"
+                    f"max_training_vectors ({_integer_text(max_training_vectors)}) must be >= "
+                    f"training_size ({_integer_text(training_size)})"
                 )
             config['max_training_vectors'] = max_training_vectors
 
-        storage_mode = config.get('storage_mode')
-        storage_mode = 'quantized_only' if storage_mode is None else str(storage_mode).lower()
+        given_mode = config.get('storage_mode')
+        storage_mode = 'quantized_only' if given_mode is None else _integer_text(given_mode).lower()
         if storage_mode == 'quantized_with_raw':
             raise ValueError(
                 "storage_mode='quantized_with_raw' is not available under type 'int8'. The "
@@ -978,7 +1032,7 @@ class VectorDatabase:
             )
         if storage_mode != 'quantized_only':
             raise ValueError(
-                f"Invalid storage_mode: '{storage_mode}'. Under type 'int8' the one mode is quantized_only"
+                f"Invalid storage_mode: {_setting_text(given_mode)}. Under type 'int8' the one mode is quantized_only"
             )
         config['storage_mode'] = storage_mode
 
@@ -997,7 +1051,7 @@ class VectorDatabase:
         if declared_size is not None and declared_size < training_size:
             warnings.warn(
                 f"expected_size={expected_size} is below "
-                f"training_size={training_size}, so training will never trigger "
+                f"training_size={_integer_text(training_size)}, so training will never trigger "
                 f"at the declared size and quantization will never engage. Raise "
                 f"expected_size if the estimate is low, lower training_size, or "
                 f"drop quantization_config.",
@@ -1288,7 +1342,7 @@ class VectorDatabase:
         if never_trains:
             warnings.warn(
                 f"expected_size={expected_size} is below "
-                f"training_size={training_size}, so training will never trigger "
+                f"training_size={_integer_text(training_size)}, so training will never trigger "
                 f"at the declared size and quantization will never engage. Raise "
                 f"expected_size if the estimate is low, lower training_size, or "
                 f"drop quantization_config.",

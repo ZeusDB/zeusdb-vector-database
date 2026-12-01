@@ -33,6 +33,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **The refusal of a metadata integer or key that Python cannot write as a string names where it sits**, and names such an integer by its count of bits.
 
+- **A search orders a record whose distance to the query is not a number as the farthest, with a score of infinity.** A search through the graph stopped the index, and an exact scan or a rerank scored such a record as not a number, ahead of every other record on x86-64. A dot index whose vectors or scales pass their bound, or a cosine index holding a row that is not unit length, can give such a distance, and a load that met one while it timed its graph raised `RuntimeError` where it now opens.
+
+- **A refusal or a warning of `create()` that writes the value it is given names an integer that Python cannot write as a string by its count of bits**, as `an integer of N bits`, and a field name or a quantization key of that kind by its type, where it raised Python's own `ValueError` about its limit on integer strings, or named such an integer in a sparse declaration as `<unprintable int object>`. The refusals of a quantization type, a storage mode and a scale give those words without the quotes they put around a value Python can write.
+
+- **A `journal_to()` whose save fails before its directory is in place leaves the index unjournaled and taking changes**, lets the lock go and removes the `<path>.zdbjournal` it created where that holds nothing, where it kept the journal attached, so every change was refused until a checkpoint succeeded and a second `journal_to()` was refused.
+
+- **A load while another handle holds the active segment and lets others only read it opens the index**, with that segment counted in `journal_segments` and every change refused until a checkpoint succeeds, where it raised `RuntimeError`.
+
+- **`journal_to()` refuses a directory with a journal beside it that holds a segment, or a journal of an earlier release, and leaves the directory and that journal as they were.** Where its checkpoint committed it replaced such a directory and dropped that journal's records, and it emptied a journal of segments before that checkpoint, so a checkpoint that failed left the directory without them.
+
+- **A sparse declaration refuses a key of its weighting that the weighting it names does not read**, naming the keys that weighting reads, where it took such a key and ignored it, so a misspelled parameter did not take effect and a parameter given to the dot weighting was dropped. A directory whose `config.json` records such a key opens as before.
+
+- **A sparse declaration refuses a value it cannot read as itself in words of its own, naming where it sits**, being an integer outside -2^63 to 2^63 - 1, a float that is not finite, or a value of a type it does not read. In `unlink`, `lazy_threshold_percent` and `weighting`, an integer Python cannot write is named by its count of bits. Where it named such a value there, it named it as a string, a floating point value or a variant it does not know, and `unlink` took a `UserString` holding `eager` by its text.
+
+- **A sparse declaration reads a `str` value holding a lone surrogate in `unlink`, `lazy_threshold_percent` or `weighting` by its own characters**, with what UTF-8 cannot encode replaced, where a `str` of a class whose text is not its own characters was read by that text. A key of the declaration itself holding one is refused with `ValueError` as a key that is not a field, where it was refused with `TypeError` as not a string.
+
+- **`create()` refuses a sparse space name that is not one folder name every system holds.** A name such as `../../x` could lead a save to write the space's files outside its directory and replace another index's files, and a name Windows does not hold failed a save there. A name holding a lone surrogate is refused under the same rule with `ValueError`, where it was refused with `TypeError`.
+
+- **A directory an earlier release saved under a space name that leads outside it opens and reads as before.** Every save, checkpoint, `journal_to()` and `backup()` of it is refused before it writes anything, and a load that would write it opens it read only.
+
 ## [0.14.0] - 2026-11-28
 
 ### Added

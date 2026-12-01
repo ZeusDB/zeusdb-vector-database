@@ -1063,6 +1063,23 @@ pub(crate) fn cosine_normalized(a: &[f32], b: &[f32]) -> f32 {
     }
 }
 
+/// A distance as a search orders it: the distance itself, or positive
+/// infinity, the farthest, where it is not a number.
+///
+/// Finite values give a distance that is not a number in one way, an inner
+/// product whose partial sums pass what a float32 holds with both signs. A
+/// traversal applies this to the entry's distance and to each distance it
+/// keeps, and an exact scan and a rerank to each score, so no NaN reaches a
+/// heap or a sort and a page scores such a record as infinity.
+#[inline(always)]
+pub fn farthest_if_nan(distance: f32) -> f32 {
+    if distance.is_nan() {
+        f32::INFINITY
+    } else {
+        distance
+    }
+}
+
 /// The largest Euclidean norm, 2^62, of a vector an index under `l2`, `dot`
 /// or `l1` takes, and of a query such an index searches for.
 ///

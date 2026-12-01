@@ -91,10 +91,11 @@ use std::sync::Arc;
 
 use tracing::error;
 use zeusdb_vector_core::{
-    restore_graph, restore_int8_graph, Admit, ArtefactRecord, Bitmap, Bounds, Budget, CodeScores,
-    Cost, Dense, Dir, DumpBounds, DumpRefusal, DumpRegion, DumpRows, Error, Hit, Hits, Int8Codec,
-    Inventory, Ledger, Persist, Planned, Position, Prepared, Record, RecordId, Restore, Restored,
-    ScoreKind, Selectivity, VectorGraph, VectorIndex, DUMP_FILENAME, PQ,
+    farthest_if_nan, restore_graph, restore_int8_graph, Admit, ArtefactRecord, Bitmap, Bounds,
+    Budget, CodeScores, Cost, Dense, Dir, DumpBounds, DumpRefusal, DumpRegion, DumpRows, Error,
+    Hit, Hits, Int8Codec, Inventory, Ledger, Persist, Planned, Position, Prepared, Record,
+    RecordId, Restore, Restored, ScoreKind, Selectivity, VectorGraph, VectorIndex, DUMP_FILENAME,
+    PQ,
 };
 
 /// The empty marker, being a position that holds no record or a node that
@@ -987,6 +988,11 @@ impl DenseIndex {
                 })
             }
         };
+        // A score that is not a number orders as the farthest, as a
+        // traversal orders it.
+        for entry in &mut scored {
+            entry.0 = farthest_if_nan(entry.0);
+        }
         scored.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         let mut end = k.min(scored.len());
         if boundary_ties && end > 0 && end < scored.len() {

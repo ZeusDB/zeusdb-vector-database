@@ -371,6 +371,94 @@ fn journal_to_whose_first_segment_does_not_sync_raises_and_stops_the_index() {
     assert_eq!(ids(&recovered), before);
 }
 
+/// `journal_to` whose checkpoint fails before the save moves its directory
+/// into place, here at the sync of the staging directory, raises and undoes
+/// itself: no journal is attached, the collection takes changes, the
+/// journal's directory is removed where the call created it and kept where
+/// it stood before holding a file, and the lock is let go, so a later
+/// `journal_to` journals the collection. One whose directory is in place
+/// and whose folder does not sync keeps the journal, which takes nothing
+/// until a checkpoint commits.
+#[test]
+fn journal_to_whose_checkpoint_fails_before_its_directory_is_in_place_journals_nothing() {
+    for planted in [false, true] {
+        let temp = TempDir::new("directory-sync-tests");
+        let path = temp.at("undone.zdb");
+        let journal = journal_path(&path).unwrap();
+        let staging = temp.at("undone.zdb.zdbtmp");
+        if planted {
+            std::fs::create_dir_all(&journal).unwrap();
+            std::fs::write(journal.join("kept.txt"), b"kept").unwrap();
+        }
+        let collection = Collection::build(declaration(), None);
+        add(&collection, 0..2);
+        let (opened, spent) = failing_sync(&staging, 0, || {
+            collection.journal_to(path.to_str().unwrap(), Durability::PerCall)
+        });
+        assert!(
+            spent,
+            "planted {planted}: the staging directory's sync was asked"
+        );
+        assert!(opened.is_err(), "planted {planted}: journal_to raises");
+        assert!(
+            collection.journal_status().is_none(),
+            "planted {planted}: no journal is attached"
+        );
+        assert_eq!(
+            journal.exists(),
+            planted,
+            "planted {planted}: the journal's directory stands only where it stood before"
+        );
+        if planted {
+            assert!(journal.join("kept.txt").exists(), "the file in it stays");
+            std::fs::remove_file(journal.join("kept.txt")).unwrap();
+        }
+        assert!(!path.exists(), "planted {planted}: nothing is saved");
+        add(&collection, 2..4);
+        collection
+            .journal_to(path.to_str().unwrap(), Durability::PerCall)
+            .unwrap();
+        add(&collection, 4..5);
+        let before = ids(&collection);
+        drop(collection);
+        let (recovered, _) = recover(&path).unwrap();
+        assert_eq!(ids(&recovered), before, "planted {planted}");
+    }
+
+    let counted = TempDir::new("directory-sync-tests");
+    let asked = syncs_asked(&counted.0, || {
+        let probe = Collection::build(declaration(), None);
+        add(&probe, 0..2);
+        probe
+            .journal_to(
+                counted.at("moved.zdb").to_str().unwrap(),
+                Durability::PerCall,
+            )
+            .unwrap();
+    });
+    let temp = TempDir::new("directory-sync-tests");
+    let path = temp.at("moved.zdb");
+    let collection = Collection::build(declaration(), None);
+    add(&collection, 0..2);
+    let (opened, spent) = failing_sync(&temp.0, asked - 1, || {
+        collection.journal_to(path.to_str().unwrap(), Durability::PerCall)
+    });
+    assert!(spent, "the folder's last sync was asked");
+    assert!(
+        matches!(opened, Err(Error::SaveMoveNotDurable { .. })),
+        "{opened:?}"
+    );
+    assert!(collection.journal_status().is_some(), "the journal stays");
+    let refused = collection.add_records(vec![record(2)], vec![], false);
+    assert_eq!(refused.total_errors, 1, "the journal takes nothing");
+    collection.checkpoint().unwrap();
+    add(&collection, 3..4);
+    let before = ids(&collection);
+    drop(collection);
+    let (recovered, _) = recover(&path).unwrap();
+    assert_eq!(ids(&recovered), before);
+}
+
 /// A checkpoint makes each of its directory syncs through the system's own
 /// call, being the journal's directory once its segment is created and once
 /// the segments it holds are deleted, and the folder its directory sits in.

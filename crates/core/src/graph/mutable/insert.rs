@@ -62,6 +62,7 @@
 //! here to mis-size; see [`MutableGraph::new`].
 
 use super::{by_distance, Entry, MutableGraph};
+use crate::distance::farthest_if_nan;
 use crate::graph::levels::LevelGenerator;
 use crate::graph::store::VectorStore;
 use crate::graph::traverse::{self, OrderedNode, Topology};
@@ -332,7 +333,7 @@ where
         };
         let dist_f = path.scorer(self.distance());
         let mut pivot = self.entry();
-        let mut dist_to_entry = dist_f.eval(data, store.get(pivot));
+        let mut dist_to_entry = farthest_if_nan(dist_f.eval(data, store.get(pivot)));
         let max_level_observed = self.entry_level() as usize;
 
         // The descent. From the entry level down to the point's own level plus

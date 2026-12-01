@@ -22,7 +22,8 @@ use zeusdb_vector_core::{
 use zeusdb_vector_sparse::SparseConfig;
 
 use super::journal_support::{
-    copy_journaled, copy_tree, expected_of, manifest, rewrite_manifest, Segments, TempDir,
+    copy_journaled, copy_tree, expected_of, files_under, manifest, rewrite_manifest, Segments,
+    TempDir,
 };
 use super::{Collection, Declaration, ParsedRecord};
 use crate::journal::{journal_path, Durability};
@@ -1043,6 +1044,61 @@ fn a_collection_that_already_has_a_sink_is_not_journaled_again() {
     add(&collection, 4..8);
     collection.save(path.to_str().unwrap()).unwrap();
     assert_eq!(collection.journal_sequence(), 10);
+}
+
+/// A journal opened beside a journal that holds a segment, here another
+/// collection's holding records past its checkpoint, or beside a journal of
+/// format version 1, is refused, and nothing is written, the lock file among
+/// it. The directory recovers every record its journal holds. A journal's
+/// directory that holds no segment, which a call killed before its save
+/// leaves, holds no record, and the call takes it.
+#[test]
+fn a_journal_beside_a_journal_that_holds_a_segment_is_refused_and_writes_nothing() {
+    let temp = TempDir::new("journal-tests");
+    let theirs = temp.at("theirs.zdb");
+    let collection = journaled(&theirs);
+    add(&collection, 0..5);
+    drop(collection);
+    let legacy = temp.at("legacy.zdb");
+    let plain = Collection::build(declaration(), None);
+    add(&plain, 0..3);
+    plain.save(legacy.to_str().unwrap()).unwrap();
+    std::fs::write(
+        FsStorage::at(&legacy).unwrap().legacy_journal_path(),
+        b"a journal",
+    )
+    .unwrap();
+
+    let ours = Collection::build(declaration(), None);
+    add(&ours, 10..12);
+    for target in [&theirs, &legacy] {
+        let before = files_under(&[&temp.0]);
+        let message = ours
+            .journal_to(target.to_str().unwrap(), Durability::default())
+            .err()
+            .unwrap_or_else(|| panic!("{} was journaled", target.display()))
+            .to_string();
+        assert!(message.starts_with("A journal sits beside"), "{message}");
+        assert_eq!(
+            files_under(&[&temp.0]),
+            before,
+            "{}: nothing was written, the lock file among it",
+            target.display()
+        );
+    }
+    assert!(ours.journal_status().is_none());
+    let (recovered, _) = recover(&theirs).unwrap();
+    assert_eq!(ids(&recovered).len(), 5);
+    drop(recovered);
+
+    let emptied = temp.at("emptied.zdb");
+    std::fs::create_dir(journal_path(&emptied).unwrap()).unwrap();
+    ours.journal_to(emptied.to_str().unwrap(), Durability::default())
+        .unwrap();
+    add(&ours, 12..14);
+    drop(ours);
+    let (recovered, _) = recover(&emptied).unwrap();
+    assert_eq!(ids(&recovered).len(), 4);
 }
 
 /// A checkpoint saves to the directory its journal sits beside and to no

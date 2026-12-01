@@ -1285,8 +1285,19 @@ impl HNSWIndex {
     /// Raises ValueError for a durability that is not one of the three, for
     /// `interval_ms` under any other durability or of 0 or below, and for a
     /// path with no name of its own. Raises RuntimeError for an index that
-    /// already has a journal or was opened read only, and for a path that
-    /// cannot be locked or written as an index's directory.
+    /// already has a journal or was opened read only, for a path that cannot
+    /// be locked or written as an index's directory, and for a directory with
+    /// a journal beside it that holds a segment, or with a journal of format
+    /// version 1 beside it (JournalTargetJournaled), which the call leaves as
+    /// it was, since journaling it would lose that journal's records, and,
+    /// before anything is written, for an index whose sparse space's name
+    /// leads outside the directory a save writes (SpaceNameLeadsOutside). Where
+    /// the save fails before its directory is in place, the index has no
+    /// journal and takes changes as it did before the call, the lock is let
+    /// go, and `<path>.zdbjournal` is removed where this call created it and
+    /// it holds nothing, so `journal_to(path)` can be called again. Where the
+    /// save fails after that, the journal stays and the index refuses every
+    /// change until `checkpoint()` succeeds.
     #[pyo3(signature = (path, durability = "call", interval_ms = None))]
     #[instrument(level = "info", skip(self, py), fields(
         path = path,
@@ -1469,8 +1480,10 @@ impl HNSWIndex {
     /// (BackupIntoOwnDirectory), for a directory with a journal beside it
     /// (BackupTargetJournaled), for a path holding a file or a folder of
     /// other files (TargetNotAnIndex), for a directory another holder locks
-    /// (CollectionLocked), and for an index opened read only for a feature
-    /// this build does not know (FeatureReadOnly). It raises RuntimeError as
+    /// (CollectionLocked), for an index opened read only for a feature this
+    /// build does not know (FeatureReadOnly), and for an index whose sparse
+    /// space's name leads outside the directory a save writes
+    /// (SpaceNameLeadsOutside). It raises RuntimeError as
     /// well for a lock it cannot take and for an index it cannot save. A
     /// directory an earlier save or backup wrote at that path, of any format,
     /// is replaced whole.

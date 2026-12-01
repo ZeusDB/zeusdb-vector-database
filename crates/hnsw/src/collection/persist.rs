@@ -122,6 +122,35 @@ fn refuse_foreign_target(storage: &dyn Storage, path: &str) -> Result<(), Error>
         None => Ok(()),
     }
 }
+
+/// Refuse a target with a journal beside it that holds a segment, or with a
+/// journal of format version 1 beside it, whose records a journal opened
+/// there would lose: the journal's directory is emptied of its segments, and
+/// the checkpoint replaces the directory whole. A journal's directory that
+/// holds no segment holds no record, and is taken.
+fn refuse_journaled_target(storage: &dyn Storage, path: &str) -> Result<(), Error> {
+    let holds_a_segment = storage.journal_exists()
+        && !storage
+            .journal_dir()
+            .segments()
+            .map_err(|error| Error::JournalIoFailed {
+                path: storage.journal_path().to_path_buf(),
+                what: "read",
+                error: error.to_string(),
+            })?
+            .is_empty();
+    let journal = if holds_a_segment {
+        storage.journal_path()
+    } else if storage.legacy_journal_exists() {
+        storage.legacy_journal_path()
+    } else {
+        return Ok(());
+    };
+    Err(Error::JournalTargetJournaled {
+        path: path.to_string(),
+        journal: journal.display().to_string(),
+    })
+}
 use zeusdb_vector_sparse::{PostingsIndex, Weighting};
 use zeusdb_vector_text::{TermDictionary, Tokenizer};
 
@@ -891,9 +920,11 @@ impl Collection {
 
     /// The refusals of a save, a backup and a journal that hold whatever the
     /// target: a collection read only for a value past the bound on a
-    /// vector's norm or on a sparse value, and one at the largest generation
-    /// a manifest can hold, each in the words its save is refused in. Asked
-    /// before the target's lock, so a refused call creates nothing there.
+    /// vector's norm or on a sparse value, one at the largest generation a
+    /// manifest can hold, and one whose sparse space's name leads outside the
+    /// directory a save writes, each in the words its save is refused in.
+    /// Asked before the target's lock, so a refused call creates nothing
+    /// there.
     fn refuse_every_directory(&self) -> Result<(), Error> {
         if let Some(refusal) = self.sink_bound_refusal() {
             return Err(refusal);
@@ -903,6 +934,11 @@ impl Collection {
             return Err(Error::Engine(super::generation_exhausted(
                 current.generation,
             )));
+        }
+        // A space's files are saved under its name, so a name that leads
+        // outside the directory would put them outside it.
+        if let Some(name) = self.space_name_leading_outside() {
+            return Err(Error::SpaceNameLeadsOutside { name });
         }
         Ok(())
     }
@@ -1102,7 +1138,23 @@ impl Collection {
     ///
     /// A process killed between the journal's directory and the save leaves
     /// an empty journal with no directory, which nothing opens and the next
-    /// call empties again.
+    /// call empties again. A checkpoint that fails before the save moves its
+    /// directory into place undoes the call: the sink is detached, the
+    /// journal's directory is removed where this call created it and it
+    /// holds nothing, and the lock is let go, so the collection takes changes
+    /// as it did before and a later call can journal it. One that fails after
+    /// that keeps the journal, which takes nothing until a checkpoint
+    /// commits.
+    ///
+    /// A directory with a journal beside it that holds a segment, or with a
+    /// journal of format version 1 beside it, is refused with
+    /// [`Error::JournalTargetJournaled`] before the lock and again under it,
+    /// and the call leaves the directory and that journal as they were. The
+    /// journal's directory is emptied of its segments before the save, and
+    /// the save replaces the directory whole, so a call that went on would
+    /// lose that journal's records. A journal's directory that holds no
+    /// segment, which a call killed before its save leaves, holds no record,
+    /// and is taken.
     pub fn journal_to(&self, dir: &str, durability: Durability) -> Result<(), Error> {
         let _writers = self.writers.lock().unwrap();
         if let Some(refusal) = self.sink_refusal() {
@@ -1118,21 +1170,50 @@ impl Collection {
         }
         let storage = FsStorage::at(Path::new(dir))?;
         refuse_foreign_target(&storage, dir)?;
+        refuse_journaled_target(&storage, dir)?;
         // The checkpoint the journal follows is a save, so the refusals of a
         // save that hold whatever the target are asked before the lock and
         // the journal are created.
         self.refuse_every_directory()?;
         let lock = crate::journal::lock_for_journal(&storage, dir)?;
         zeusdb_vector_core::kill_at(zeusdb_vector_core::KillPoint::LockHeld);
+        // Asked again under the lock, since another holder may have opened a
+        // journal there and let it go after the first asking, and the journal
+        // created below empties every segment it finds.
+        refuse_journaled_target(&storage, dir)?;
         info!(target: LOG_TARGET, operation = "journal_open",
             directory = dir,
             journal = %storage.journal_path().display(),
             "Opening a journal beside the directory and writing the checkpoint it replays onto"
         );
+        // Whether this call creates the journal's directory, asked under the
+        // lock, so a directory it removes again is one it created.
+        let created = !storage.journal_exists();
         let sink =
             crate::journal::JournalSink::create(&storage, self.collection_id(), durability, lock)?;
+        let lineage = self.identity();
         self.attach_sink_locked(Box::new(sink));
-        self.save_locked(dir)
+        let Err(error) = self.save_locked(dir) else {
+            return Ok(());
+        };
+        // The directory names the journal once the save has moved it into
+        // place: the lineage moves with a save that committed, and a move
+        // whose folder sync failed is in place too. A checkpoint that failed
+        // before that leaves no directory naming the journal, so the call is
+        // undone. The journal's directory goes where this call created it,
+        // which the system's removal of a directory refuses where it holds
+        // anything, and the lock goes last, with the sink, so no other holder
+        // meets that directory before it is gone.
+        let in_place =
+            self.identity() != lineage || matches!(error, Error::SaveMoveNotDurable { .. });
+        if !in_place {
+            let sink = self.detach_sink_locked();
+            if created {
+                let _ = std::fs::remove_dir(storage.journal_path());
+            }
+            drop(sink);
+        }
+        Err(error)
     }
 
     /// Save into the directory the journal sits beside and roll the journal

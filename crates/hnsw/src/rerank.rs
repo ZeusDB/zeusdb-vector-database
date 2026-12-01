@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
-use zeusdb_vector_core::{CodeKernel, PqMetric, PQ};
+use zeusdb_vector_core::{farthest_if_nan, CodeKernel, PqMetric, PQ};
 /// The three terms of the default rerank fetch.
 ///
 /// A rerank fetch has to be deep enough to contain the true neighbours in the
@@ -1199,7 +1199,9 @@ pub struct Named<'a> {
 ///
 /// `None` means the candidate holds neither a raw vector nor codes, which no
 /// record the id store resolves can be. The callers sort such a candidate
-/// last rather than letting an unscored one displace a scored one.
+/// last rather than letting an unscored one displace a scored one. A
+/// distance that is not a number is returned as infinity, the farthest, as
+/// a traversal orders it.
 pub fn rescore_candidate(
     plan: &RerankPlan,
     query: &[f32],
@@ -1209,11 +1211,11 @@ pub fn rescore_candidate(
     pq_codes: &HashMap<String, Vec<u8>>,
 ) -> Option<f32> {
     if let Some(stored) = vectors.get(record.slot) {
-        return Some((plan.distance)(query, stored));
+        return Some(farthest_if_nan((plan.distance)(query, stored)));
     }
     let reconstructed = pq?.reconstruct(pq_codes.get(record.name)?).ok()?;
     let reconstructed = prepare_reconstruction(plan.unit_reconstruction, reconstructed);
-    Some((plan.distance)(query, &reconstructed))
+    Some(farthest_if_nan((plan.distance)(query, &reconstructed)))
 }
 
 /// Order a rescored page and cut it to the requested size

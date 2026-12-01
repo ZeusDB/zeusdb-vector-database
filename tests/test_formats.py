@@ -28,6 +28,7 @@ their version message rather than a parse error.
 import gc
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -38,7 +39,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from helpers import checksum, reframe, repair_manifest, unframe
+from helpers import checksum, reframe, repair_manifest, reseal_dump, unframe
 from zeusdb_vector_database import VectorDatabase
 
 FIXTURES = Path(__file__).parent / "fixtures" / "formats"
@@ -674,6 +675,93 @@ def test_a_refused_write_into_another_directory_creates_nothing_there(tmp_path, 
 
 # r5's node in the three raw fixtures, which 0.13.0 kept with its vector when
 # it removed r5.
+def set_in_version_2_row(directory, node, values):
+    """The leading values of node `node`'s row in the version 2 dump of
+    `directory` set to `values`, each region and the header sealed again and
+    the manifest's record of the dump made to agree. The rows follow the 128
+    byte header and the identity region, whose length the header holds."""
+    path = directory / "hnsw_index.zdbgraph"
+    data = bytearray(path.read_bytes())
+    width = int.from_bytes(data[20:24], "little") * 4
+    start = 128 + int.from_bytes(data[48:56], "little") + node * width
+    for k, value in enumerate(values):
+        data[start + 4 * k:start + 4 * k + 4] = struct.pack("<f", value)
+    path.write_bytes(bytes(data))
+    reseal_dump(path)
+    repair_manifest(directory, "hnsw_index.zdbgraph")
+
+
+def overflowing_directory(tmp_path, space, values):
+    """A directory this build saves under `space`, of 200 records each
+    holding the field `all`, with the leading values of the rows of nodes 0
+    to 3 set to `values`."""
+    path = tmp_path / f"{space}.zdb"
+    rng = np.random.default_rng(238)
+    index = VectorDatabase().create("hnsw", dim=8, space=space, expected_size=250)
+    result = index.add({"ids": [f"r{i}" for i in range(200)],
+                        "embeddings": rng.standard_normal((200, 8)).astype(np.float32),
+                        "metadatas": [{"all": 1} for _ in range(200)]})
+    assert result.is_success(), result.errors
+    index.save(str(path))
+    del index
+    gc.collect()
+    for node in range(4):
+        set_in_version_2_row(path, node, values)
+    return path
+
+
+@pytest.mark.parametrize("through", ["graph", "exact scan"])
+@pytest.mark.parametrize("space, values, query", [
+    ("dot", [1e38, -1e38], [1e10, 1e10] + [0.0] * 6),
+    ("cosine", [3e38, -3e38] * 4, [1.0] * 8),
+], ids=["dot", "cosine"])
+def test_a_distance_that_is_not_a_number_orders_as_the_farthest(tmp_path, space, values, query,
+                                                                 through):
+    """A raw row whose inner product with a query passes what a float32
+    holds with both signs is at a distance that is not a number: under dot a
+    row past the bound, which opens the directory read only, and under cosine
+    a row that is not unit length, which opens it as it would. A search
+    through the graph and an exact scan each answer, with no such row ahead
+    of a row at a distance that is a number and each such row scored as
+    infinity, and the index answers the next call."""
+    path = overflowing_directory(tmp_path, space, values)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        index = VectorDatabase().load(str(path))
+    assert index.recovery["read_only"] is (space == "dot"), index.recovery
+    every = [f"r{i}" for i in range(200)]
+    overflowed = {record["id"] for record in index.get_records(every, return_vector=True)
+                  if any(abs(value) > 1e30 for value in record["vector"])}
+    assert len(overflowed) == 4, overflowed
+    kwargs = {} if through == "graph" else {"filter": {"all": 1}}
+    hits = index.search(query, top_k=200, **kwargs)
+    scores = [hit["score"] for hit in hits]
+    assert hits and not any(math.isnan(score) for score in scores), scores[:8]
+    assert scores == sorted(scores), scores[:8]
+    first = next((at for at, hit in enumerate(hits) if hit["id"] in overflowed), None)
+    if first is not None:
+        assert all(hit["score"] == math.inf for hit in hits[first:]), hits[first:first + 8]
+    assert len(index.search(query, top_k=3)) == 3
+
+
+def test_an_int8_index_whose_scales_take_a_dot_product_past_a_float32_opens_and_searches(tmp_path):
+    """The 4.0.0 scalar fixture under dot with every scale at 1e30, past the
+    largest one vectors within 2^62 fit, opens read only, as the load
+    documents for a scale past the bound, though a query and a row it
+    decodes can then give a dot product past what a float32 holds with both
+    signs, as the load's own timing of its graph does. A search answers with
+    no score that is not a number."""
+    path = opened_copy("v4.0.0-int8-dot", tmp_path)
+    for at in range(0, 32, 4):
+        set_float(path, "int8_scales.zdbint8", at, 1e30)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        index = VectorDatabase().load(str(path))
+    assert index.recovery["read_only"] is True, index.recovery
+    hits = index.search([1e10 if k % 2 == 0 else -1e10 for k in range(8)], top_k=10)
+    assert hits and not any(math.isnan(hit["score"]) for hit in hits), hits
+
+
 REMOVED_NODE = 5
 
 
@@ -963,3 +1051,273 @@ def test_the_count_refusal_of_a_short_pq_codes_bin_says_the_count_read_it(tmp_pa
                            "yields 998 records while config.json reports 999. "), text
     assert ("The graph came from the graph dump, and the records were counted from it and "
             "from the 998 codes pq_codes.bin holds.") in text, text
+
+
+# ============================================================================
+# A SAVED WEIGHTING HOLDING A KEY NO WEIGHTING READS
+# ============================================================================
+
+def a_text_directory(tmp_path):
+    """A directory this build saves, holding six records and a text space
+    named text under bm25."""
+    index = VectorDatabase().create("hnsw", dim=8, sparse={"name": "text", "tokenizer": "simple"})
+    index.add([{"id": f"r{i}", "vector": [float(i + j) for j in range(8)],
+                "text": f"word{i} common"} for i in range(6)])
+    path = tmp_path / "fresh" / "index.zdb"
+    path.parent.mkdir()
+    index.save(str(path))
+    del index
+    gc.collect()
+    return path
+
+
+@pytest.mark.parametrize("name", ["v2.0.0-text", "v4.0.0-journaled-text", "fresh"])
+def test_a_saved_weighting_is_read_whatever_keys_it_records(tmp_path, name):
+    """The refusal of a weighting's key that its weighting does not read
+    applies to a declaration read from a caller alone. A directory whose
+    config.json records such a key opens, whether an earlier release or this
+    build saved it: the weighting's own keys are read, the others ignored,
+    and a save writes the weighting it read."""
+    path = a_text_directory(tmp_path) if name == "fresh" else opened_copy(name, tmp_path)
+    config = json.loads((path / "config.json").read_text(encoding="utf-8"))
+    weighting = config["spaces"][0]["index"]["weighting"]
+    recorded = dict(weighting)
+    weighting["K1"] = 9.5
+    weighting["x"] = [2 ** 70]
+    (path / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8", newline="\n")
+    repair_manifest(path, "config.json")
+
+    index, messages = loaded_with_warnings(path)
+    assert index.recovery["read_only"] is False
+    assert messages == []
+    if name in NAMES:
+        holds(index, expected_of(name))
+    elif name in DIRECTORIES:
+        holds_recorded(index, expected_of(name))
+    else:
+        assert len(index) == 6
+    assert len(index.query(arms=[{"vector": [0.25] * index.dim}, {"text": "absent"}],
+                           top_k=5)) == 5
+    copy = tmp_path / "copy.zdb"
+    index.backup(str(copy))
+    saved = json.loads((copy / "config.json").read_text(encoding="utf-8"))
+    assert saved["spaces"][0]["index"]["weighting"] == recorded
+
+
+# ============================================================================
+# A SPARSE SPACE NAME THAT LEADS OUTSIDE ITS DIRECTORY
+# ============================================================================
+
+# What every write of a directory whose sparse space is named ../../escape is
+# refused with, and what such a directory opened read only names.
+LEADS_OUTSIDE = (
+    "This collection's sparse space is named '../../escape', which leads outside the directory a "
+    "save writes, so a save would write the space's files outside that directory, where they "
+    "could replace another index's files. Nothing is written for it. To keep its records, create "
+    "an index whose sparse space has a name of one folder and add them to it.")
+
+
+def named(path, name):
+    """The sparse space of the directory `path` renamed `name`, its files
+    moved where the system puts the folder of that name under spaces/, which
+    is made as a save makes it, and the manifest made to agree, as a release
+    that took the name saved it. The folder spaces stays, since Linux and
+    macOS resolve a part '..' of a path through the folder before it."""
+    config = json.loads((path / "config.json").read_text(encoding="utf-8"))
+    [space] = config["spaces"]
+    old = f"spaces/{space['name']}/"
+    space["name"] = name
+    (path / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8", newline="\n")
+    os.makedirs(path / "spaces" / name, exist_ok=True)
+    m = manifest(path)
+    for at, artefact in enumerate(m["files_included"]):
+        if artefact.startswith(old):
+            moved = f"spaces/{name}/{artefact[len(old):]}"
+            os.replace(path / artefact, os.path.normpath(path / moved))
+            m["files_included"][at] = moved
+            m["file_digests"][moved] = m["file_digests"].pop(artefact)
+    (path / old).rmdir()
+    (path / "manifest.json").write_text(json.dumps(m, indent=2), encoding="utf-8", newline="\n")
+    repair_manifest(path, "config.json")
+
+
+def every_file(folder):
+    """Every file under `folder`, the lock files among them, with its bytes."""
+    return sorted((p.relative_to(folder).as_posix(), p.read_bytes())
+                  for p in folder.rglob("*") if p.is_file())
+
+
+def damage_segment(path):
+    """Flip one byte a third of the way into the one segment of the journal
+    beside `path`, inside a record with whole records after it."""
+    journal = path.parent / (path.name + ".zdbjournal")
+    (segment,) = [p for p in journal.iterdir() if p.is_file()]
+    data = bytearray(segment.read_bytes())
+    data[128 + (len(data) - 128) // 3] ^= 0x40
+    segment.write_bytes(bytes(data))
+
+
+def a_journaled_text_directory(tmp_path):
+    """A journaled directory this build saves, holding a text space named
+    text, and four calls of three records each in its journal past its
+    checkpoint."""
+    index = VectorDatabase().create("hnsw", dim=8, expected_size=200,
+                                    sparse={"name": "text", "tokenizer": "simple"})
+    path = tmp_path / "journaled" / "index.zdb"
+    path.parent.mkdir()
+    index.journal_to(str(path))
+    for call in range(4):
+        index.add([{"id": f"r{call}-{i}", "vector": [float(call + i + j) for j in range(8)],
+                    "text": f"word{i} common"} for i in range(3)])
+    del index
+    gc.collect()
+    return path
+
+
+@pytest.mark.parametrize("space", ["../../escape", "..\\..\\escape"],
+                         ids=["slash", "backslash"])
+@pytest.mark.parametrize("name", ["v2.0.0-text", "fresh"])
+def test_a_directory_whose_sparse_space_name_leads_outside_it_opens_and_writes_nothing(
+        tmp_path, name, space):
+    """A directory saved under a sparse space name that leads outside it, as
+    a release that took the name saved one, opens and reads: every record, a
+    text arm, and a change taken. Every save, backup and
+    journal_to() of it, into its own path and into another, is refused with
+    RuntimeError before anything is written, so no file under the folder
+    changes, the lock files among them, and nothing is created. Both
+    separators lead outside on every system."""
+    path = a_text_directory(tmp_path) if name == "fresh" else opened_copy(name, tmp_path)
+    named(path, space)
+    index, messages = loaded_with_warnings(path)
+    assert index.recovery["read_only"] is False
+    assert messages == []
+    count = len(index)
+    assert len(index.query(arms=[{"vector": [0.25] * index.dim}, {"text": "absent"}],
+                           top_k=5)) == 5
+    added = index.add({"id": "new", "vector": [0.5] * index.dim, "text": "fresh words"})
+    assert added.is_success(), added.errors
+    assert len(index) == count + 1
+    words = LEADS_OUTSIDE.replace("'../../escape'", f"'{space}'")
+    before = every_file(tmp_path)
+    copy = tmp_path / "new" / "copy.zdb"
+    for write in (lambda: index.save(str(path)), lambda: index.save(str(copy)),
+                  lambda: index.backup(str(copy)), lambda: index.journal_to(str(copy))):
+        with pytest.raises(RuntimeError) as refusal:
+            write()
+        assert str(refusal.value) == words
+    assert index.journal_path is None
+    assert every_file(tmp_path) == before
+    assert not (tmp_path / "new").exists()
+
+
+@pytest.mark.parametrize("repair", [False, True], ids=["load", "repair"])
+def test_a_journaled_directory_whose_sparse_space_name_leads_outside_it_opens_read_only(
+        tmp_path, repair):
+    """A journaled directory below 5.0.0 whose sparse space name leads
+    outside it, whose load would upgrade it by a save, opens read only, and
+    so does a repair of it: its journal is replayed in memory, nothing is set
+    aside and nothing on disk changes, a RuntimeWarning gives the refusal's
+    words, and every change, checkpoint() and save is refused in them."""
+    path = opened_copy("v4.0.0-journaled-text", tmp_path)
+    named(path, "../../escape")
+    if repair:
+        damage_version_1_journal(path)
+    before = files_of(tmp_path)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        index = VectorDatabase().load(str(path), repair=repair)
+    assert index.recovery["read_only"] is True
+    assert index.recovery["read_only_reason"] == LEADS_OUTSIDE
+    [message] = [str(w.message) for w in caught if issubclass(w.category, RuntimeWarning)]
+    assert LEADS_OUTSIDE in message and "read only" in message, message
+    if repair:
+        assert index.recovery["repair"]["quarantine"] is None
+    else:
+        holds(index, expected_of("v4.0.0-journaled-text"))
+    refused = index.add({"id": "new", "vector": [0.5] * index.dim, "text": "fresh words"})
+    assert refused.total_errors == 1 and LEADS_OUTSIDE in refused.errors[0], refused.errors
+    copy = tmp_path / "copy.zdb"
+    first = index.list(number=1)[0][0]
+    for change in (lambda: index.remove_point(first),
+                   lambda: index.checkpoint(),
+                   lambda: index.save(str(path)),
+                   lambda: index.save(str(copy)),
+                   lambda: index.backup(str(copy))):
+        with pytest.raises(RuntimeError) as refusal:
+            change()
+        assert LEADS_OUTSIDE in str(refusal.value)
+    del index
+    gc.collect()
+    assert not copy.exists()
+    assert files_of(tmp_path) == before
+
+
+def test_a_journaled_directory_at_5_0_0_whose_sparse_space_name_leads_outside_it_opens(tmp_path):
+    """A journaled directory at 5.0.0 whose sparse space name leads outside
+    it opens with every record its journal holds and takes changes into its
+    journal, and checkpoint(), a save into its own path and a backup are
+    refused with RuntimeError before anything is written. The index holds
+    its directory's lock file for its life, so the files compared are every
+    other."""
+    path = a_journaled_text_directory(tmp_path)
+    named(path, "../../escape")
+    index, messages = loaded_with_warnings(path)
+    assert index.recovery["read_only"] is False
+    assert messages == []
+    assert len(index) == 12
+    added = index.add({"id": "new", "vector": [0.5] * index.dim, "text": "fresh words"})
+    assert added.is_success(), added.errors
+    before = files_of(tmp_path)
+    copy = tmp_path / "new" / "copy.zdb"
+    for write in (lambda: index.checkpoint(), lambda: index.save(str(path)),
+                  lambda: index.backup(str(copy))):
+        with pytest.raises(RuntimeError) as refusal:
+            write()
+        assert str(refusal.value) == LEADS_OUTSIDE
+    assert files_of(tmp_path) == before
+    assert not (tmp_path / "new").exists()
+
+
+def test_a_repair_at_5_0_0_whose_sparse_space_name_leads_outside_it_opens_read_only(tmp_path):
+    """A repair takes a checkpoint, which would put the space's files
+    outside the directory, so a repair of a directory at 5.0.0 whose sparse
+    space name leads outside it opens read only before anything is written:
+    nothing is set aside, nothing on disk changes, and every change,
+    checkpoint() and save is refused in the refusal's words."""
+    path = a_journaled_text_directory(tmp_path)
+    named(path, "../../escape")
+    damage_segment(path)
+    before = files_of(tmp_path)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        index = VectorDatabase().load(str(path), repair=True)
+    recovery = index.recovery
+    assert recovery["read_only"] is True
+    assert recovery["read_only_reason"] == LEADS_OUTSIDE
+    assert recovery["damage"] is not None and recovery["repair"]["quarantine"] is None
+    [message] = [str(w.message) for w in caught if issubclass(w.category, RuntimeWarning)]
+    assert LEADS_OUTSIDE in message, message
+    for change in (lambda: index.checkpoint(), lambda: index.save(str(path)),
+                   lambda: index.backup(str(tmp_path / "copy.zdb"))):
+        with pytest.raises(RuntimeError) as refusal:
+            change()
+        assert LEADS_OUTSIDE in str(refusal.value)
+    del index
+    gc.collect()
+    assert files_of(tmp_path) == before
+
+
+@pytest.mark.parametrize("space", ["../inside", "a/../../inside"])
+def test_a_directory_whose_sparse_space_name_stays_inside_it_saves(tmp_path, space):
+    """A directory saved under a sparse space name that is not one folder
+    name and stays inside the directory, as a release that took the name
+    saved one, opens and saves, its space's files where that name puts them
+    inside the copy."""
+    path = a_text_directory(tmp_path)
+    named(path, space)
+    index = VectorDatabase().load(str(path))
+    copy = tmp_path / "copy.zdb"
+    index.save(str(copy))
+    postings = Path(os.path.normpath(copy / f"spaces/{space}/postings.zdbsparse"))
+    assert postings.is_file() and copy in postings.parents
+    assert len(VectorDatabase().load(str(copy))) == 6

@@ -68,10 +68,14 @@ pub(crate) fn python_dict_to_value_map(
     let mut map = HashMap::new();
 
     for (key, value) in py_dict.iter() {
-        let string_key = key_of(&key, Rule::Metadata).map_err(Refused::into_error)?;
+        let string_key =
+            key_of(&key, Rule::Metadata).map_err(|refused| refused.into_error(Rule::Metadata))?;
         // The mapping itself is level one, so its values start at two.
-        let json_value = convert_value(&value, 2, Rule::Metadata)
-            .map_err(|refused| refused.under(Step::Key(string_key.clone())).into_error())?;
+        let json_value = convert_value(&value, 2, Rule::Metadata).map_err(|refused| {
+            refused
+                .under(Step::Key(string_key.clone()))
+                .into_error(Rule::Metadata)
+        })?;
         map.insert(string_key, json_value);
     }
 
@@ -92,24 +96,38 @@ pub(crate) fn python_dict_to_value_map(
 /// holds only rounded with `ValueError`. A `numpy` integer, float or bool and
 /// a `str` subclass are read by their value, which comes back exact.
 pub(crate) fn metadata_value(py_obj: &Bound<PyAny>) -> PyResult<Value> {
-    convert_value(py_obj, 2, Rule::Metadata).map_err(Refused::into_error)
+    convert_value(py_obj, 2, Rule::Metadata).map_err(|refused| refused.into_error(Rule::Metadata))
 }
 
-/// One field of a declaration as a `Value`, for the parser of the
-/// declaration to hold to its own rules.
+/// The value of a sparse space declaration at `place` as a `Value`, for the
+/// parser of the declaration to hold to its own rules. `place` names the
+/// keys from the declaration in, as a refusal names where a value sits.
 ///
 /// The order the arms are tried in is the behaviour. `bool` comes before the
 /// integer arm because Python's `bool` extracts as an integer, and the integer
 /// arm comes before the float arm so a whole number stays exact rather than
-/// becoming an f64. Anything that matches none of them keeps its `str()`,
-/// which the declaration's parser then refuses in its own words.
-pub(crate) fn python_object_to_value(py_obj: &Bound<PyAny>) -> PyResult<Value> {
-    convert_value(py_obj, 1, Rule::Declaration).map_err(Refused::into_error)
+/// becoming an f64. A value with a float value, as a `Decimal` or a `numpy`
+/// float has, is read by that value. A value the parser could read only as
+/// something it is not is refused here with `ValueError`, naming where it
+/// sits: an integer outside -2^63 to 2^63 - 1, a float that is not finite,
+/// and a value of a type none of the arms reads. A `str` holding a lone
+/// surrogate keeps its own characters, with what UTF-8 cannot encode
+/// replaced, for the parser to refuse.
+pub(crate) fn python_object_to_value(py_obj: &Bound<PyAny>, place: &[&str]) -> PyResult<Value> {
+    convert_value(py_obj, 1, Rule::Declaration).map_err(|refused| {
+        place
+            .iter()
+            .rev()
+            .fold(refused, |refused, key| {
+                refused.under(Step::Key(key.to_string()))
+            })
+            .into_error(Rule::Declaration)
+    })
 }
 
-/// Which values a conversion keeps: the metadata rule of [`metadata_value`],
-/// or a declaration's, which keeps every value as the arms of
-/// [`python_object_to_value`] read it.
+/// Which values a conversion keeps, and the words it refuses the rest in:
+/// the metadata rule of [`metadata_value`], or a declaration's, of
+/// [`python_object_to_value`].
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Rule {
     Metadata,
@@ -122,11 +140,16 @@ enum Step {
     Item(usize),
 }
 
-/// A value the metadata rule refuses, and why.
+/// A value a rule refuses, and why. The declaration rule gives `Type`,
+/// `NotFinite` and `OutOfRange` alone.
 enum Kind {
-    /// A type JSON does not hold, by its Python name.
+    /// A type the rule does not read, by its Python name: one JSON does not
+    /// hold under the metadata rule, and one none of the arms reads under a
+    /// declaration's.
     Type(String),
-    /// A float that is not finite, as Python writes it.
+    /// A float that is not finite, as Python writes the value under the
+    /// metadata rule, and as Python writes a float of its value under a
+    /// declaration's.
     NotFinite(String),
     /// An integer outside -2^63 to 2^63 - 1, as Python writes it, or by its
     /// count of bits where writing it raises `ValueError`, as Python's limit
@@ -151,7 +174,7 @@ enum Kind {
 }
 
 /// Why a conversion stopped: an error whose words are settled, or a value
-/// the metadata rule refuses, with the steps to it gathered on the way out.
+/// a rule refuses, with the steps to it gathered on the way out.
 enum Refused {
     Settled(PyErr),
     Value { kind: Kind, steps: Vec<Step> },
@@ -172,8 +195,9 @@ impl Refused {
         self
     }
 
-    /// The exception a caller reads, naming where the value sits.
-    fn into_error(self) -> PyErr {
+    /// The exception a caller reads, naming where the value sits, in the
+    /// words of `rule`.
+    fn into_error(self, rule: Rule) -> PyErr {
         let (kind, steps) = match self {
             Refused::Settled(error) => return error,
             Refused::Value { kind, steps } => (kind, steps),
@@ -192,6 +216,32 @@ impl Refused {
                 .join(", ")
         };
         match kind {
+            // A declaration's parser could read each of these only as
+            // something it is not, so the declaration refuses it in words of
+            // its own.
+            Kind::OutOfRange(value) if rule == Rule::Declaration => declaration_error(
+                &place,
+                &format!(
+                    "{}, outside the integers from -2^63 to 2^63 - 1 that a sparse space \
+                     declaration reads",
+                    value
+                ),
+            ),
+            Kind::NotFinite(value) if rule == Rule::Declaration => declaration_error(
+                &place,
+                &format!(
+                    "{}, a float that is not finite, which a sparse space declaration does not \
+                     read",
+                    value
+                ),
+            ),
+            Kind::Type(name) if rule == Rule::Declaration => declaration_error(
+                &place,
+                &format!(
+                    "of type {}, which a sparse space declaration does not read",
+                    name
+                ),
+            ),
             Kind::Type(name) => PyErr::new::<pyo3::exceptions::PyTypeError, _>(format!(
                 "the value at {} is of type {}, and a metadata value is None, a bool, an int, \
                  a float, a str, a list or a dict, so convert it to one of those.",
@@ -244,12 +294,22 @@ impl Refused {
     }
 }
 
-/// A value the metadata rule refuses, of `kind`, with no step taken yet.
+/// A value a rule refuses, of `kind`, with no step taken yet.
 fn refused(kind: Kind) -> Refused {
     Refused::Value {
         kind,
         steps: Vec::new(),
     }
+}
+
+/// A sparse space declaration's refusal of the value at `place`, which
+/// `what` describes.
+fn declaration_error(place: &str, what: &str) -> PyErr {
+    PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+        "The sparse space declaration could not be read: the value at {} is {}, so give a \
+         value that field takes.",
+        place, what
+    ))
 }
 
 /// A mapping's key as a `String` under `rule`. Under the metadata rule a key
@@ -288,14 +348,17 @@ fn is_other_float(py_obj: &Bound<PyAny>) -> PyResult<bool> {
     )
 }
 
-/// A float as a `Value` under `rule`. A float that is not finite is
-/// refused under the metadata rule, and kept as its text under a
-/// declaration's.
+/// A float as a `Value` under `rule`. A float that is not finite is refused
+/// under either rule, named as Python writes the value under the metadata
+/// rule, and as Python writes a float of its value under a declaration's,
+/// which reads any value with a float value by that value.
 fn float_value(py_obj: &Bound<PyAny>, f: f64, rule: Rule) -> Result<Value, Refused> {
     match serde_json::Number::from_f64(f) {
         Some(num) => Ok(Value::Number(num)),
         None if rule == Rule::Metadata => Err(refused(Kind::NotFinite(py_obj.str()?.to_string()))),
-        None => Ok(Value::String(f.to_string())),
+        None => Err(refused(Kind::NotFinite(
+            PyFloat::new(py_obj.py(), f).str()?.to_string(),
+        ))),
     }
 }
 
@@ -338,11 +401,9 @@ fn convert_value(py_obj: &Bound<PyAny>, depth: usize, rule: Rule) -> Result<Valu
     }
     match py_obj.extract::<i64>() {
         Ok(i) => return Ok(Value::Number(serde_json::Number::from(i))),
-        // An integer past 64 bits, which the metadata rule refuses.
-        Err(error)
-            if rule == Rule::Metadata
-                && error.is_instance_of::<pyo3::exceptions::PyOverflowError>(py_obj.py()) =>
-        {
+        // An integer outside -2^63 to 2^63 - 1, which each rule refuses: no
+        // metadata value holds one, and no field of a declaration takes one.
+        Err(error) if error.is_instance_of::<pyo3::exceptions::PyOverflowError>(py_obj.py()) => {
             return Err(refused(Kind::OutOfRange(integer_text(py_obj)?)));
         }
         Err(_) => {}
@@ -401,7 +462,13 @@ fn convert_value(py_obj: &Bound<PyAny>, depth: usize, rule: Rule) -> Result<Valu
             float_value(py_obj, f, rule)
         }
         Rule::Metadata => Err(refused(Kind::Type(py_obj.get_type().name()?.to_string()))),
-        Rule::Declaration => Ok(Value::String(py_obj.to_string())),
+        // A `str` reaches here where it holds a lone surrogate, and keeps its
+        // own characters, with what UTF-8 cannot encode replaced, for the
+        // parser to refuse. A value of any other type is one no arm reads.
+        Rule::Declaration => match py_obj.cast::<PyString>() {
+            Ok(text) => Ok(Value::String(text.to_string_lossy().into_owned())),
+            Err(_) => Err(refused(Kind::Type(py_obj.get_type().name()?.to_string()))),
+        },
     }
 }
 

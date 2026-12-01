@@ -89,7 +89,8 @@ const NO_READABLE_RECORD: &str =
 
 /// A journaled collection holds its directory for its life. A second
 /// collection in the same process is refused whatever it asks: a load, the
-/// checkpoint alone, a save into the directory and a journal opened there.
+/// checkpoint alone and a save into the directory by the lock, and a journal
+/// opened there, before the lock, by the journal beside the directory.
 /// Dropping the first lets the directory go.
 #[test]
 fn a_journaled_collection_holds_its_directory_against_a_second_handle() {
@@ -110,10 +111,11 @@ fn a_journaled_collection_holds_its_directory_against_a_second_handle() {
     let second = Collection::build(declaration(), None);
     add(&second, "b");
     locked(second.save(dir), "a save into the directory");
-    locked(
-        second.journal_to(dir, Durability::PerCall),
-        "a journal there",
-    );
+    let refused = second
+        .journal_to(dir, Durability::PerCall)
+        .expect_err("a journal there is refused")
+        .to_string();
+    assert!(refused.starts_with("A journal sits beside"), "{refused}");
     let holder = locked(Collection::load(dir), "a load");
     if cfg!(windows) {
         assert!(
@@ -138,7 +140,8 @@ fn a_journaled_collection_holds_its_directory_against_a_second_handle() {
 }
 
 /// Shared holders sit together and refuse an exclusive one: a load beside a
-/// shared holder opens, and a save beside it is refused until it lets go.
+/// shared holder opens, and a save and a journal beside it are refused until
+/// it lets go.
 #[test]
 fn shared_holders_sit_together_and_refuse_a_save() {
     let temp = TempDir::new("lock-tests");
@@ -158,6 +161,10 @@ fn shared_holders_sit_together_and_refuse_a_save() {
     locked(
         collection.save(path.to_str().unwrap()),
         "a save beside a shared holder",
+    );
+    locked(
+        collection.journal_to(path.to_str().unwrap(), Durability::PerCall),
+        "a journal beside a shared holder",
     );
     drop(shared);
     collection.save(path.to_str().unwrap()).unwrap();

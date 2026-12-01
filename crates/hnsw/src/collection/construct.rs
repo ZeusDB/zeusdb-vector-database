@@ -421,7 +421,8 @@ impl Declaration {
 
     /// Declare a sparse space beside the dense one.
     ///
-    /// The name is refused where it is empty or is the dense space's, and a
+    /// The name is refused where it is not one folder name every system
+    /// holds, by [`SpaceName::declared`], or is the dense space's, and a
     /// second sparse space is refused, since a collection holds one dense
     /// space and at most one sparse space.
     pub fn with_sparse(self, name: &str, config: SparseConfig) -> Result<Self, Error> {
@@ -451,7 +452,7 @@ impl Declaration {
         config: SparseConfig,
         tokenizer: Option<Arc<dyn Tokenizer>>,
     ) -> Result<Self, Error> {
-        let name = SpaceName::new(name)?;
+        let name = SpaceName::declared(name)?;
         if name.as_str() == DEFAULT_SPACE {
             return Err(Error::SpaceDeclaredTwice {
                 name: name.as_str().to_string(),
