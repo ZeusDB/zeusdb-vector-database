@@ -2133,7 +2133,10 @@ impl JournalWriter {
     /// no record under the name the new one takes gives way to it, and one
     /// whose removal fails for a reason other than a refusal of writes stays
     /// counted, with the writer taking nothing until the roll of a
-    /// checkpoint removes it. Stale segments stay until
+    /// checkpoint removes it. An active segment that will not open for
+    /// writing, for a reason other than a refusal of writes, stays as it is
+    /// and counted, with the writer taking nothing until the roll of a
+    /// checkpoint moves past it. Stale segments stay until
     /// [`JournalWriter::remove_stale`].
     pub fn resume(
         dir: Box<dyn JournalDir>,
@@ -2160,10 +2163,36 @@ impl JournalWriter {
         let active = match contents.active {
             Some(number) => {
                 let path = writer.dir.segment_path(number);
-                let file = writer
-                    .dir
-                    .open_segment(number)
-                    .map_err(failure(&path, "open"))?;
+                let file = match writer.dir.open_segment(number) {
+                    Ok(file) => file,
+                    // A segment that will not open for writing, for a reason
+                    // other than a refusal of writes, stays as it is and
+                    // counted, and the writer takes nothing until the roll
+                    // of a checkpoint moves past it. Nothing is written to
+                    // it, so every record it holds stays on the medium.
+                    Err(error) if !crate::storage::refuses_writes(&error) => {
+                        warn!(target: LOG_TARGET, operation = "journal_active_kept",
+                            journal = %writer.path.display(),
+                            segment = number,
+                            error = %error,
+                            "The active segment could not be opened for writing; it is kept and \
+                             counted, and the journal takes nothing more until checkpoint() \
+                             succeeds"
+                        );
+                        writer.poisoned = Some(active_not_opened(number, &error));
+                        writer.others = contents
+                            .segments
+                            .iter()
+                            .map(|segment| Other {
+                                number: segment.number,
+                                bytes: segment.bytes,
+                                stale: segment.stale,
+                            })
+                            .collect();
+                        return Ok(writer);
+                    }
+                    Err(error) => return Err(failure(&path, "open")(error)),
+                };
                 file.set_len(contents.good_bytes)
                     .and_then(|()| file.sync_all())
                     .and_then(|()| file.seek_end())
@@ -2965,6 +2994,16 @@ fn namesake_kept(number: u64, error: &std::io::Error) -> String {
     format!(
         "the empty segment numbered {number} could not give way to the checkpoint's ({error}), \
          so the journal takes nothing more until checkpoint() succeeds."
+    )
+}
+
+/// The reason a writer takes nothing more where the active segment numbered
+/// `number` could not be opened for writing, with the system's `error`. The
+/// resume gives it.
+fn active_not_opened(number: u64, error: &std::io::Error) -> String {
+    format!(
+        "the active segment numbered {number} could not be opened for writing ({error}), so \
+         the journal takes nothing more until checkpoint() succeeds."
     )
 }
 

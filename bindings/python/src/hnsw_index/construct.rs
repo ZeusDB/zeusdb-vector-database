@@ -13,7 +13,7 @@ use crate::conversion::python_object_to_value;
 use crate::tokenizer::tokenizer_from_python;
 use crate::PyEngineError;
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyDict, PyString};
 use serde_json::{json, Value};
 use tracing::{error, instrument};
 use zeusdb_vector_core::Error;
@@ -51,10 +51,13 @@ const DEFAULT_SPARSE_NAME: &str = "sparse";
 /// `dot` beside a tokenizer is what it says. A key that is not a field is
 /// refused by name. A weighting given as a bare string is read as
 /// `{"type": <string>}`, so `"bm25"` is the published defaults and
-/// `{"type": "bm25", "k1": 1.5, "b": 0.6}` sets them.
+/// `{"type": "bm25", "k1": 1.5, "b": 0.6}` sets them. A weighting given as a
+/// mapping that holds a key its `type` does not read is refused by name; see
+/// [`refuse_unread_weighting_keys`].
 ///
 /// `name` is the space's name, which is the directory its artefacts are
-/// saved under; it defaults to `sparse`. `tokenizer` is `"simple"` for the
+/// saved under; it defaults to `sparse`, and the declaration holds it to one
+/// folder name every system holds. `tokenizer` is `"simple"` for the
 /// built-in tokenizer or a callable of the caller's own, and its presence
 /// is what declares the text layer. A value of `None` under any key is the
 /// key left out.
@@ -63,23 +66,37 @@ fn declare_sparse(
     sparse: &Bound<PyDict>,
 ) -> Result<Declaration, PyEngineError> {
     for key in sparse.keys() {
-        let key = key.extract::<String>().map_err(|_| {
-            PyErr::new::<pyo3::exceptions::PyTypeError, _>(
-                "sparse declaration keys must be strings",
-            )
-        })?;
+        let key = match key.extract::<String>() {
+            Ok(key) => key,
+            // A `str` that does not extract holds a lone surrogate, which no
+            // field's name holds.
+            Err(_) if key.is_instance_of::<PyString>() => {
+                return Err(not_a_field(&key.repr()?.to_string()).into());
+            }
+            Err(_) => {
+                return Err(PyErr::new::<pyo3::exceptions::PyTypeError, _>(
+                    "sparse declaration keys must be strings",
+                )
+                .into());
+            }
+        };
         if !SPARSE_KEYS.contains(&key.as_str()) {
-            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
-                "sparse declares '{}', which is not a field of a sparse space. The fields are name, weighting, unlink, lazy_threshold_percent and tokenizer.",
-                key
-            ))
-            .into());
+            return Err(not_a_field(&format!("'{}'", key)).into());
         }
     }
     let present = |key: &str| -> PyResult<Option<Bound<PyAny>>> {
         Ok(sparse.get_item(key)?.filter(|value| !value.is_none()))
     };
     let name = match present("name")? {
+        // A `str` that does not extract holds a lone surrogate, which no
+        // folder's name holds.
+        Some(value) if value.is_instance_of::<PyString>() && value.extract::<String>().is_err() => {
+            return Err(Error::SpaceNameNotOneFolder {
+                name: value.repr()?.to_string(),
+                reason: "holds a lone surrogate".to_string(),
+            }
+            .into());
+        }
         Some(value) => value.extract::<String>().map_err(|_| {
             PyErr::new::<pyo3::exceptions::PyTypeError, _>(format!(
                 "sparse['name'] must be a str, got {}",
@@ -96,7 +113,12 @@ fn declare_sparse(
     let mut fields = serde_json::Map::new();
     for key in SPARSE_CONFIG_KEYS {
         if let Some(value) = present(key)? {
-            let mut value = python_object_to_value(&value)?;
+            if key == "weighting" {
+                if let Ok(weighting) = value.cast::<PyDict>() {
+                    refuse_unread_weighting_keys(weighting)?;
+                }
+            }
+            let mut value = python_object_to_value(&value, &[key])?;
             if key == "weighting" {
                 if let Value::String(rule) = &value {
                     value = json!({ "type": rule });
@@ -113,12 +135,7 @@ fn declare_sparse(
     if tokenizer.is_some() && !fields.contains_key("weighting") {
         fields.insert("weighting".to_string(), json!({ "type": "bm25" }));
     }
-    let config: SparseConfig = serde_json::from_value(Value::Object(fields)).map_err(|e| {
-        PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
-            "The sparse space declaration could not be read: {}",
-            e
-        ))
-    })?;
+    let config: SparseConfig = serde_json::from_value(Value::Object(fields)).map_err(unreadable)?;
     match tokenizer {
         None => Ok(declaration.with_sparse(&name, config)?),
         Some(argument) => {
@@ -126,6 +143,69 @@ fn declare_sparse(
             Ok(declaration.with_text(&name, config, tokenizer)?)
         }
     }
+}
+
+/// The refusal of a key of a sparse space declaration that is not a field,
+/// `written` as the refusal names it.
+fn not_a_field(written: &str) -> PyErr {
+    PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+        "sparse declares {}, which is not a field of a sparse space. The fields are name, weighting, unlink, lazy_threshold_percent and tokenizer.",
+        written
+    ))
+}
+
+/// The refusal of a declaration the parser of `SparseConfig` cannot read,
+/// in the parser's own words.
+fn unreadable(error: serde_json::Error) -> PyErr {
+    PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+        "The sparse space declaration could not be read: {}",
+        error
+    ))
+}
+
+/// Read the `type` of a weighting given as a mapping, and refuse by name the
+/// first key of the mapping that weighting does not read, before any other
+/// value of it is read, since the parser takes such a key and ignores it.
+///
+/// The keys a weighting reads are those the parser writes back for it at
+/// its defaults, so there is no second table of them here. A key that is
+/// not a `str` is refused as PyO3 refuses it. The `type` is read as every
+/// value of the declaration is, and one the parser cannot read is refused
+/// in the parser's own words.
+fn refuse_unread_weighting_keys(weighting: &Bound<PyDict>) -> Result<(), PyEngineError> {
+    let mut keys = Vec::new();
+    for key in weighting.keys() {
+        keys.push(key.extract::<String>()?);
+    }
+    let named = match weighting.get_item("type")? {
+        Some(rule) => json!({ "type": python_object_to_value(&rule, &["weighting", "type"])? }),
+        None => json!({}),
+    };
+    let rule = serde_json::from_value::<SparseConfig>(json!({ "weighting": named }))
+        .map_err(unreadable)?
+        .weighting;
+    // A weighting writes back as a mapping, and anything else leaves the
+    // parser to read the declaration whole.
+    let Ok(Value::Object(read)) = serde_json::to_value(rule) else {
+        return Ok(());
+    };
+    let Some(unread) = keys.iter().find(|key| !read.contains_key(key.as_str())) else {
+        return Ok(());
+    };
+    let mut reads = vec!["type"];
+    reads.extend(read.keys().map(String::as_str).filter(|key| *key != "type"));
+    let reads = match reads.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} and {}", rest.join(", "), last),
+        _ => "type alone".to_string(),
+    };
+    Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+        "sparse['weighting'] holds the key '{}', which weighting '{}' does not read. Weighting '{}' reads {}.",
+        unread,
+        rule.name(),
+        rule.name(),
+        reads
+    ))
+    .into())
 }
 
 /// Warn where `ef_construction` switches the neighbour selection heuristic off.

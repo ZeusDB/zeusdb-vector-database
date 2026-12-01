@@ -1502,7 +1502,8 @@ impl Arm {
 /// its bytes first, which is what a device that fills part way leaves.
 /// `dir_syncs` fails a sync of the directory's own entries, `full_syncs`
 /// a sync of a file's data and length together, which a segment's header
-/// takes, and `removes` the deletion of a segment.
+/// takes, `removes` the deletion of a segment, and `opens` the opening of a
+/// segment for writing.
 #[derive(Debug, Default)]
 struct Faults {
     writes: Arm,
@@ -1512,6 +1513,7 @@ struct Faults {
     dir_syncs: Arm,
     full_syncs: Arm,
     removes: Arm,
+    opens: Arm,
     /// The segment the last sync reached, by its number.
     last_synced: AtomicUsize,
 }
@@ -1554,6 +1556,9 @@ impl JournalDir for FaultyDir {
         }))
     }
     fn open_segment(&self, number: u64) -> std::io::Result<Box<dyn JournalFile>> {
+        if self.faults.opens.trips() {
+            return Err(injected());
+        }
         Ok(Box::new(FaultyFile {
             inner: self.inner.open_segment(number)?,
             faults: self.faults.clone(),
@@ -1870,6 +1875,71 @@ fn an_empty_segment_a_resume_cannot_remove_gives_way_at_the_next_roll() {
         append_refusal(&storage, &reason)
     );
     the_next_roll_lands(writer, &storage, base(LIVE + 3, reached), problems);
+}
+
+/// A resume whose active segment will not open for writing, for a reason
+/// other than a refusal of writes, as another handle that denies others
+/// writing gives on Windows, is taken: the segment stays as it was, in the
+/// journal and counted in `segments` and `journal_bytes`, the writer takes
+/// nothing, and the roll of the next checkpoint lands. The active segment
+/// holds no record in one case, so the roll takes its name, and records in
+/// the other.
+#[test]
+fn an_active_segment_a_resume_cannot_open_stays_and_the_next_roll_lands() {
+    for records in [0usize, 2] {
+        let (_tmp, storage) = journal_storage();
+        let mut writer = started(storage.journal_dir());
+        writer.append(OperationKind::Insert, b"one").unwrap();
+        writer.commit(CommitMode::Sync).unwrap();
+        let reached = writer.sequence_reached();
+        let follows = base(LIVE + 1, reached);
+        writer.roll_to(follows).unwrap();
+        for _ in 0..records {
+            writer.append(OperationKind::Insert, b"more").unwrap();
+        }
+        if records > 0 {
+            writer.commit(CommitMode::Sync).unwrap();
+        }
+        drop(writer);
+        let loaded = load(&storage);
+        let contents = loaded
+            .read(&Expected {
+                collection_id: COLLECTION,
+                base: follows,
+            })
+            .unwrap();
+        let number = contents
+            .active
+            .expect("the active segment names the checkpoint");
+        let before = storage.journal_dir().read_segment(number).unwrap();
+        let (dir, faults) = faulty(&storage);
+        faults.opens.arm(0, 1);
+        let mut writer = match JournalWriter::resume(dir, COLLECTION, follows, &contents) {
+            Ok(writer) => writer,
+            Err(failure) => panic!(
+                "records {records}: the resume is refused: {}",
+                message(failure.error)
+            ),
+        };
+        assert_eq!(
+            storage.journal_dir().read_segment(number).unwrap(),
+            before,
+            "records {records}: the segment stands as it was"
+        );
+        let mut problems = Vec::new();
+        counts_every_segment(&writer, &storage, &mut problems);
+        let reason = format!(
+            "the active segment numbered {number} could not be opened for writing (injected: \
+             the device refused it), so the journal takes nothing more until checkpoint() \
+             succeeds."
+        );
+        assert_eq!(
+            refused_append(&mut writer, "the append after the resume"),
+            append_refusal(&storage, &reason)
+        );
+        let next = base(LIVE + 2, writer.sequence_reached());
+        the_next_roll_lands(writer, &storage, next, problems);
+    }
 }
 
 /// A segment the roll of a checkpoint creates whose header does not reach

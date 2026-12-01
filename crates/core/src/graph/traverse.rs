@@ -16,6 +16,7 @@
 
 use super::dump::NB_LAYER_MAX;
 use super::{Distance, GraphHit};
+use crate::distance::farthest_if_nan;
 use std::collections::BinaryHeap;
 
 /// Layers every graph carries, which is the vendored crate's fixed count.
@@ -71,7 +72,8 @@ pub(super) trait Topology {
 /// The ordering is the vendored `PointWithOrder` ordering exactly, being the
 /// distance alone with the same panic on a NaN, so `std::BinaryHeap` evolves
 /// through the identical sequence of comparisons and equal distances resolve
-/// identically. The node index takes no part in the order.
+/// identically. The node index takes no part in the order. No NaN reaches a
+/// heap, since every distance a traversal pushes passes [`farthest_if_nan`].
 #[derive(Clone, Copy, Debug)]
 pub(super) struct OrderedNode {
     pub(super) dist_to_ref: f32,
@@ -97,9 +99,9 @@ impl Ord for OrderedNode {
         if !self.dist_to_ref.is_nan() && !other.dist_to_ref.is_nan() {
             self.dist_to_ref.partial_cmp(&other.dist_to_ref).unwrap()
         } else {
-            // The vendored ordering's exact behaviour, message included, so a
-            // non-finite distance that reaches a heap fails the same way on
-            // both structures.
+            // The vendored ordering's exact behaviour, message included. No
+            // NaN reaches a heap, since every distance a traversal pushes
+            // passes `farthest_if_nan`, so this holds that rule.
             panic!("got a NaN in a distance");
         }
     }
@@ -275,11 +277,13 @@ where
 /// its result heap holds `ef` entries or no candidate is left. See
 /// [`search_layer`].
 ///
-/// A non-finite query is rejected by every ZeusDB entry point before the seam.
-/// One that reaches the traversal anyway behaves as it does on the vendored
-/// path: a NaN distance panics with the vendored message the moment it enters a
-/// heap comparison, and an infinite distance traverses normally and scores the
-/// page it returns.
+/// A distance that is not a number orders as the farthest. The entry's
+/// distance and every distance the traversal keeps pass [`farthest_if_nan`]
+/// before a heap compares them, so such a distance is positive infinity there
+/// and on the page, and a search whose every distance is a number compares and
+/// returns what the vendored one does. An infinite distance traverses normally
+/// and scores the page it returns. A non-finite query is refused by every
+/// ZeusDB entry point before the seam.
 pub(super) fn search<G, F, const UNTIL_FULL: bool>(
     graph: &G,
     data: &[G::Elem],
@@ -293,7 +297,7 @@ where
 {
     let dist_f = graph.distance();
     let entry = graph.entry();
-    let mut dist_to_entry = dist_f.eval(data, graph.vector(entry));
+    let mut dist_to_entry = farthest_if_nan(dist_f.eval(data, graph.vector(entry)));
     let mut pivot = entry;
     let mut new_pivot = None;
 
@@ -397,7 +401,7 @@ where
         return return_points;
     }
 
-    let dist_to_entry_point = dist_f.eval(point, graph.vector(entry));
+    let dist_to_entry_point = farthest_if_nan(dist_f.eval(point, graph.vector(entry)));
     let mut visited = Visited::new(graph.nb_points());
     visited.test_and_set(entry);
 
@@ -431,9 +435,8 @@ where
         // bit.
         //
         // **What the assertions really catch is a NaN**, because every
-        // comparison against a NaN is false, and that is kept exactly. A NaN
-        // query still stops here rather than reaching the heap, which is what
-        // `an_infinite_query_still_answers_and_a_nan_query_stops` asserts.
+        // comparison against a NaN is false. Every distance a heap holds
+        // passed `farthest_if_nan`, so they hold that no NaN reached one.
         assert!(!c.dist_to_ref.is_nan());
         let f_dist_to_ref = match return_points.peek() {
             Some(f) => {
@@ -459,6 +462,9 @@ where
                 };
                 let e_dist_to_p = dist_f.eval(point, graph.vector(e));
                 if e_dist_to_p < f_dist_to_p || return_points.len() < ef {
+                    // A distance that is not a number is kept as the farthest.
+                    // One the traversal does not keep is not tested.
+                    let e_dist_to_p = farthest_if_nan(e_dist_to_p);
                     candidate_points.push(OrderedNode {
                         dist_to_ref: -e_dist_to_p,
                         node: e,

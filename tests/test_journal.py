@@ -14,6 +14,7 @@ holds the directory's lock for its life, so a test lets go of one before it
 loads the directory again.
 """
 
+import contextlib
 import gc
 import json
 import os
@@ -131,6 +132,27 @@ def test_journal_to_writes_the_checkpoint_and_the_sibling(tmp_path):
     with pytest.raises(RuntimeError, match="journaled once"):
         index.journal_to(str(tmp_path / "second.zdb"))
     assert not (tmp_path / "second.zdb").exists()
+
+
+def test_a_journal_to_beside_a_journal_that_holds_records_is_refused_and_writes_nothing(tmp_path):
+    """A journal_to() into a directory whose journal holds records, here
+    another index's past its checkpoint, raises RuntimeError and writes
+    nothing, the lock file among it. The index stays unjournaled and takes
+    changes, and the directory loads with every record its journal holds."""
+    path = tmp_path / "theirs.zdb"
+    theirs = build(10)
+    theirs.journal_to(str(path))
+    add(theirs, 10, 15)
+    del theirs
+    gc.collect()
+    before = {p: p.read_bytes() for p in sorted(tmp_path.rglob("*")) if p.is_file()}
+    ours = build(3)
+    with pytest.raises(RuntimeError, match="A journal sits beside"):
+        ours.journal_to(str(path))
+    assert {p: p.read_bytes() for p in sorted(tmp_path.rglob("*")) if p.is_file()} == before
+    assert ours.journal_path is None
+    add(ours, 3, 5)
+    assert len(VectorDatabase().load(str(path))) == 15
 
 
 def test_a_journaled_index_reopens_with_what_the_journal_holds(tmp_path):
@@ -770,3 +792,107 @@ def test_a_load_while_another_handle_holds_the_empty_segment_opens_with_it_count
     del loaded
     gc.collect()
     assert len(VectorDatabase().load(str(path))) == 60
+
+
+@pytest.mark.skipif(os.name != "nt", reason="an open file stops its deletion on Windows alone")
+def test_a_journal_to_whose_save_fails_before_its_directory_is_in_place_journals_nothing(tmp_path):
+    """A journal_to() whose save fails before its directory is in place, here
+    at a staging directory an interrupted save left that another handle holds
+    a file open in, raises and leaves the index as it was: no journal, every
+    change taken, the lock let go and the journal's directory it created
+    removed. Once the handle is closed, journal_to() journals it. The
+    engine's Rust tests hold the same on every system."""
+    path = tmp_path / "undone.zdb"
+    index = build(20)
+    staging = tmp_path / "undone.zdb.zdbtmp"
+    staging.mkdir()
+    held = staging / "held.bin"
+    held.write_bytes(b"x")
+    with open(held, "rb"):
+        with pytest.raises(RuntimeError, match="a staging directory an interrupted save left"):
+            index.journal_to(str(path))
+        assert index.journal_path is None
+        assert not journal_of(path).exists()
+        add(index, 20, 30)
+    index.journal_to(str(path))
+    add(index, 30, 40)
+    del index
+    gc.collect()
+    assert len(VectorDatabase().load(str(path))) == 40
+
+
+@contextlib.contextmanager
+def shared_for_reading(path):
+    """A handle on `path` that lets others read it and nothing more, as a
+    backup tool or a scanner may hold a file, held for the block."""
+    import ctypes
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.restype = wintypes.HANDLE
+    kernel.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                                   wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD,
+                                   wintypes.HANDLE]
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    generic_read, share_read, open_existing = 0x80000000, 0x1, 3
+    handle = kernel.CreateFileW(str(path), generic_read, share_read, None, open_existing, 0, None)
+    assert handle not in (None, wintypes.HANDLE(-1).value), ctypes.get_last_error()
+    try:
+        yield
+    finally:
+        kernel.CloseHandle(handle)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="a handle that denies others writing is Windows' alone")
+@pytest.mark.parametrize("appended", [0, 3], ids=["empty", "holding-records"])
+def test_a_load_while_another_handle_shares_reading_alone_on_the_active_segment_opens(tmp_path,
+                                                                                     appended):
+    """A load of a journaled directory while another handle holds its active
+    segment, letting others read it and nothing more, opens with every
+    record. The segment stays as it is, counted in journal_segments, and the
+    journal takes nothing until a checkpoint moves past it. With no record
+    after the last checkpoint, a checkpoint while the handle is held raises,
+    since the segment it rolls onto takes the held one's name; with records,
+    it moves past the segment while the handle is held. Neither loses a
+    record, as a load while the handle is still held shows, and the first
+    checkpoint after the handle closes leaves one segment and every record.
+    The journal's Rust tests hold the same on every system, and hold that
+    such a checkpoint holds every record before it removes a segment."""
+    path = tmp_path / "shared.zdb"
+    index = build(10)
+    index.journal_to(str(path))
+    add(index, 10, 20)
+    index.checkpoint()
+    if appended:
+        add(index, 20, 20 + appended)
+    del index
+    gc.collect()
+    [segment] = sorted(journal_of(path).glob("*.zdbseg"))
+    before = segment.read_bytes()
+    held = 20 + appended
+    with shared_for_reading(segment):
+        loaded = VectorDatabase().load(str(path))
+        assert len(loaded) == held
+        assert loaded.get_stats()["journal_segments"] == "1"
+        refused = loaded.add({"ids": ["late"], "embeddings": np.zeros((1, DIM), dtype=np.float32)})
+        assert refused.total_errors == 1, refused.errors
+        assert "could not be opened for writing" in refused.errors[0], refused.errors
+        if appended:
+            loaded.checkpoint()
+            add(loaded, 100, 102)
+            held += 2
+        else:
+            with pytest.raises(RuntimeError, match="could not give way"):
+                loaded.checkpoint()
+        assert segment.read_bytes() == before
+        del loaded
+        gc.collect()
+        loaded = VectorDatabase().load(str(path))
+        assert len(loaded) == held
+    loaded.checkpoint()
+    assert loaded.get_stats()["journal_segments"] == "1"
+    remaining = sorted(journal_of(path).glob("*.zdbseg"))
+    assert len(remaining) == 1 and remaining[0].read_bytes() != before, remaining
+    add(loaded, 200, 202)
+    del loaded
+    gc.collect()
+    assert len(VectorDatabase().load(str(path))) == held + 2

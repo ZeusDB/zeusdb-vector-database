@@ -1,9 +1,15 @@
 """Index construction, parameter validation and index type discovery."""
 
 import contextlib
+import json
+import sys
 import warnings
+from collections import UserString
+from decimal import Decimal
+from fractions import Fraction
 from importlib.metadata import version
 
+import numpy as np
 import pytest
 
 import zeusdb_vector_database
@@ -799,6 +805,428 @@ def test_an_argument_of_the_wrong_type_raises_type_error(kwargs, words):
     with pytest.raises(TypeError) as refusal:
         VectorDatabase().create("hnsw", dim=8, **kwargs)
     assert str(refusal.value) == words
+
+
+# ------------------------------------------------------------
+# An integer Python cannot write is named by its count of bits
+# ------------------------------------------------------------
+HUGE = 10 ** 5000
+
+
+def _pq(**keys):
+    return {"type": "pq", "subvectors": 2, **keys}
+
+
+@pytest.mark.parametrize("kwargs, refused, words", [
+    ({"indexed_fields": [HUGE]}, TypeError,
+     "indexed_fields must hold field names as strings, but it holds a name of type int."),
+    ({"quantization_config": {HUGE: 1, "type": "pq"}}, TypeError,
+     "quantization_config must have str keys, but it holds a key of type int."),
+    ({"quantization_config": {"type": HUGE}}, ValueError,
+     "Unsupported quantization type: an integer of 16610 bits. Supported types: 'pq' and "
+     "'int8'."),
+    ({"quantization_config": _pq(subvectors=-HUGE)}, ValueError,
+     "subvectors must be a positive integer, got an integer of 16610 bits"),
+    ({"quantization_config": _pq(subvectors=HUGE)}, ValueError,
+     "subvectors (an integer of 16610 bits) must divide dimension (8) evenly. Consider using "
+     "subvectors: 1, 2, 4, 8"),
+    ({"quantization_config": _pq(bits=HUGE)}, ValueError,
+     "bits must be an integer between 1 and 8, got an integer of 16610 bits"),
+    ({"quantization_config": _pq(training_size=-HUGE)}, ValueError,
+     "training_size must be at least 1000 for stable k-means clustering, got an integer of 16610 "
+     "bits"),
+    ({"quantization_config": _pq(max_training_vectors=-HUGE)}, ValueError,
+     "max_training_vectors (an integer of 16610 bits) must be >= training_size (10000)"),
+    ({"quantization_config": _pq(training_size=HUGE, max_training_vectors=2000)}, ValueError,
+     "max_training_vectors (2000) must be >= training_size (an integer of 16610 bits)"),
+    ({"quantization_config": _pq(storage_mode=HUGE)}, ValueError,
+     "Invalid storage_mode: an integer of 16610 bits. Supported modes: quantized_only, "
+     "quantized_with_raw"),
+    ({"quantization_config": {"type": "int8", "scale": HUGE}}, ValueError,
+     "scale must be 'per_dimension', got an integer of 16610 bits. A scalar quantized index "
+     "holds one scale a dimension, fitted as the largest magnitude seen in that dimension over "
+     "the training sample divided by 127."),
+    ({"quantization_config": {"type": "int8", "training_size": -HUGE}}, ValueError,
+     "training_size must be at least 1000, got an integer of 16610 bits"),
+    ({"quantization_config": {"type": "int8", "max_training_vectors": -HUGE}}, ValueError,
+     "max_training_vectors (an integer of 16610 bits) must be >= training_size (10000)"),
+    ({"quantization_config": {"type": "int8", "storage_mode": HUGE}}, ValueError,
+     "Invalid storage_mode: an integer of 16610 bits. Under type 'int8' the one mode is "
+     "quantized_only"),
+    ({"sparse": {"lazy_threshold_percent": HUGE}}, ValueError,
+     "The sparse space declaration could not be read: the value at key "
+     "'lazy_threshold_percent' is an integer of 16610 bits, outside the integers from -2^63 to "
+     "2^63 - 1 that a sparse space declaration reads, so give a value that field takes."),
+    ({"sparse": {"unlink": HUGE}}, ValueError,
+     "The sparse space declaration could not be read: the value at key 'unlink' is an integer "
+     "of 16610 bits, outside the integers from -2^63 to 2^63 - 1 that a sparse space "
+     "declaration reads, so give a value that field takes."),
+], ids=["field-name", "config-key", "config-type", "pq-subvectors-negative", "pq-subvectors",
+        "pq-bits", "pq-training-size", "pq-max-training-vectors", "pq-training-size-past-max",
+        "pq-storage-mode", "int8-scale", "int8-training-size", "int8-max-training-vectors",
+        "int8-storage-mode", "sparse-lazy-threshold-percent", "sparse-unlink"])
+def test_an_integer_python_cannot_write_is_named_by_its_count_of_bits(kwargs, refused, words):
+    """A refusal of create() that names an integer the caller passed names it
+    as Python writes it, or by its count of bits where Python's limit on the
+    digits of an integer string stops it writing it, and a key or a field
+    name of that kind by its type, so the words are the package's whatever
+    the size, and nothing is left as an exception the interpreter could not
+    raise."""
+    unraisable = []
+    hook = sys.unraisablehook
+    sys.unraisablehook = unraisable.append
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            with pytest.raises(refused) as refusal:
+                VectorDatabase().create("hnsw", dim=8, **kwargs)
+    finally:
+        sys.unraisablehook = hook
+    assert str(refusal.value) == words
+    assert unraisable == []
+
+
+@pytest.mark.parametrize("config, words", [
+    ({"type": 2 ** 70},
+     "Unsupported quantization type: '1180591620717411303424'. Supported types: 'pq' and 'int8'."),
+    (_pq(storage_mode="Raw"),
+     "Invalid storage_mode: 'raw'. Supported modes: quantized_only, quantized_with_raw"),
+    ({"type": "int8", "scale": 2 ** 70},
+     "scale must be 'per_dimension', got '1180591620717411303424'. A scalar quantized index "
+     "holds one scale a dimension, fitted as the largest magnitude seen in that dimension over "
+     "the training sample divided by 127."),
+    ({"type": "int8", "storage_mode": "Sideways"},
+     "Invalid storage_mode: 'sideways'. Under type 'int8' the one mode is quantized_only"),
+], ids=["config-type", "pq-storage-mode", "int8-scale", "int8-storage-mode"])
+def test_a_setting_python_can_write_keeps_its_quotes(config, words):
+    """The refusals of a quantization type, a storage mode and a scale quote
+    a value Python can write, lower cased as the setting is read, and name an
+    integer Python cannot write by its count of bits with no quotes."""
+    with pytest.raises(ValueError) as refusal:
+        VectorDatabase().create("hnsw", dim=8, quantization_config=config)
+    assert str(refusal.value) == words
+
+
+@pytest.mark.parametrize("config", [_pq(training_size=HUGE), {"type": "int8", "training_size": HUGE}],
+                         ids=["pq", "int8"])
+def test_a_warning_names_an_integer_python_cannot_write_by_its_count_of_bits(config):
+    """The warning that the declared size never reaches training_size names a
+    training_size Python cannot write by its count of bits, and the engine
+    then refuses that value with OverflowError, as create() documents for a
+    value past 64 bits."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(OverflowError):
+            VectorDatabase().create("hnsw", dim=8, expected_size=10000, quantization_config=config)
+    [message] = [str(w.message) for w in caught if "training_size=" in str(w.message)]
+    assert message.startswith("expected_size=10000 is below training_size=an integer of 16610 "
+                              "bits, so training will never trigger"), message
+
+
+# ------------------------------------------------------------
+# A sparse declaration reads each value as itself or refuses it
+# ------------------------------------------------------------
+UNREADABLE = "The sparse space declaration could not be read: "
+LAZY = "key 'lazy_threshold_percent'"
+UNLINK = "key 'unlink'"
+WEIGHTING = "key 'weighting'"
+K1 = "key 'weighting', key 'k1'"
+B = "key 'weighting', key 'b'"
+BM25 = {"type": "bm25"}
+
+
+def _outside(place, value):
+    return (f"{UNREADABLE}the value at {place} is {value}, outside the integers from -2^63 to "
+            f"2^63 - 1 that a sparse space declaration reads, so give a value that field takes.")
+
+
+def _not_finite(place, value):
+    return (f"{UNREADABLE}the value at {place} is {value}, a float that is not finite, which a "
+            f"sparse space declaration does not read, so give a value that field takes.")
+
+
+def _of_type(place, name):
+    return (f"{UNREADABLE}the value at {place} is of type {name}, which a sparse space "
+            f"declaration does not read, so give a value that field takes.")
+
+
+class _Named:
+    """An object whose text names what the unlink field takes."""
+
+    def __str__(self):
+        return "eager"
+
+
+class _Unwritable:
+    """An object whose text Python cannot write."""
+
+    def __str__(self):
+        raise ValueError("no words")
+
+
+class _Shown(str):
+    """A str whose str() gives other text than its own characters."""
+
+    def __new__(cls, value, shown):
+        made = super().__new__(cls, value)
+        made.shown = shown
+        return made
+
+    def __str__(self):
+        return self.shown
+
+
+@pytest.mark.parametrize("sparse, words", [
+    ({"lazy_threshold_percent": 2 ** 1100}, _outside(LAZY, 2 ** 1100)),
+    ({"lazy_threshold_percent": -(2 ** 1100)}, _outside(LAZY, -(2 ** 1100))),
+    ({"lazy_threshold_percent": HUGE}, _outside(LAZY, "an integer of 16610 bits")),
+    ({"weighting": {**BM25, "k1": 2 ** 1100}}, _outside(K1, 2 ** 1100)),
+    ({"weighting": {**BM25, "k1": [2 ** 1100]}}, _outside(K1 + ", item 0", 2 ** 1100)),
+    ({"unlink": 2 ** 1100}, _outside(UNLINK, 2 ** 1100)),
+    ({"unlink": HUGE}, _outside(UNLINK, "an integer of 16610 bits")),
+    ({"lazy_threshold_percent": 2 ** 63}, _outside(LAZY, 2 ** 63)),
+    ({"lazy_threshold_percent": 2 ** 70}, _outside(LAZY, 2 ** 70)),
+    ({"lazy_threshold_percent": 2 ** 1023}, _outside(LAZY, 2 ** 1023)),
+    ({"lazy_threshold_percent": -(2 ** 63) - 1}, _outside(LAZY, -(2 ** 63) - 1)),
+    ({"lazy_threshold_percent": np.uint64(2 ** 63)}, _outside(LAZY, 2 ** 63)),
+    ({"weighting": {**BM25, "k1": 2 ** 63}}, _outside(K1, 2 ** 63)),
+    ({"weighting": {**BM25, "k1": 2 ** 200}}, _outside(K1, 2 ** 200)),
+    ({"weighting": {**BM25, "b": 2 ** 63}}, _outside(B, 2 ** 63)),
+    ({"unlink": 2 ** 70}, _outside(UNLINK, 2 ** 70)),
+    ({"lazy_threshold_percent": float("inf")}, _not_finite(LAZY, "inf")),
+    ({"weighting": {**BM25, "k1": float("inf")}}, _not_finite(K1, "inf")),
+    ({"weighting": {**BM25, "k1": float("nan")}}, _not_finite(K1, "nan")),
+    ({"weighting": {**BM25, "b": -float("inf")}}, _not_finite(B, "-inf")),
+    ({"unlink": float("nan")}, _not_finite(UNLINK, "nan")),
+    ({"weighting": float("nan")}, _not_finite(WEIGHTING, "nan")),
+    ({"lazy_threshold_percent": (1, 2)}, _of_type(LAZY, "tuple")),
+    ({"lazy_threshold_percent": {1, 2}}, _of_type(LAZY, "set")),
+    ({"lazy_threshold_percent": b"10"}, _of_type(LAZY, "bytes")),
+    ({"lazy_threshold_percent": 1 + 2j}, _of_type(LAZY, "complex")),
+    ({"lazy_threshold_percent": _Unwritable()}, _of_type(LAZY, "_Unwritable")),
+    ({"weighting": {**BM25, "k1": (1.5,)}}, _of_type(K1, "tuple")),
+    ({"unlink": b"lazy"}, _of_type(UNLINK, "bytes")),
+    ({"unlink": ("lazy",)}, _of_type(UNLINK, "tuple")),
+    ({"unlink": _Named()}, _of_type(UNLINK, "_Named")),
+    ({"unlink": UserString("eager")}, _of_type(UNLINK, "UserString")),
+    ({"weighting": UserString("bm25")}, _of_type(WEIGHTING, "UserString")),
+    ({"weighting": {"type": UserString("bm25")}},
+     _of_type(WEIGHTING + ", key 'type'", "UserString")),
+    ({"weighting": ("bm25",)}, _of_type(WEIGHTING, "tuple")),
+    ({"unlink": _Shown("lazy\ud800", "eager")},
+     UNREADABLE + "unknown variant `lazy���`, expected one of `strand`, `lazy`, "
+     "`eager`"),
+    ({"weighting": _Shown("x\ud800", "bm25")},
+     UNREADABLE + "unknown variant `x���`, expected `dot` or `bm25`"),
+    ({"weighting": {"type": _Shown("x\ud800", "bm25")}},
+     UNREADABLE + "unknown variant `x���`, expected `dot` or `bm25`"),
+    ({"lazy_threshold_percent": _Shown("\ud800", "10")},
+     UNREADABLE + 'invalid type: string "���", expected u32'),
+    ({"\ud800": 1},
+     "sparse declares '\\ud800', which is not a field of a sparse space. The fields are name, "
+     "weighting, unlink, lazy_threshold_percent and tokenizer."),
+], ids=["lazy-past-a-float64", "lazy-negative-past-a-float64", "lazy-python-cannot-write",
+        "k1-past-a-float64", "k1-list-past-a-float64", "unlink-past-a-float64",
+        "unlink-python-cannot-write", "lazy-2-63", "lazy-2-70", "lazy-2-1023", "lazy-below-range",
+        "lazy-numpy-uint64", "k1-2-63", "k1-2-200", "b-2-63", "unlink-2-70", "lazy-inf",
+        "k1-inf", "k1-nan", "b-negative-inf", "unlink-nan", "weighting-nan", "lazy-tuple",
+        "lazy-set", "lazy-bytes", "lazy-complex", "lazy-unwritable", "k1-tuple", "unlink-bytes",
+        "unlink-tuple", "unlink-object", "unlink-userstring", "weighting-userstring",
+        "type-userstring", "weighting-tuple", "unlink-shown-str", "weighting-shown-str",
+        "type-shown-str", "lazy-shown-str", "key-surrogate"])
+def test_a_sparse_declaration_names_a_value_it_cannot_read_where_it_sits(sparse, words):
+    """In unlink, lazy_threshold_percent and weighting, a sparse declaration
+    refuses with ValueError, in words of its own naming where the value sits,
+    an integer outside -2^63 to 2^63 - 1, by its digits or by its count of
+    bits where Python cannot write it, a float that is not finite and a value
+    of a type it does not read, and reads a str value holding a lone
+    surrogate by its own characters whatever text its class gives. A key of
+    the declaration itself holding one is a key that is not a field. Nothing
+    is left as an exception the interpreter could not raise."""
+    unraisable = []
+    hook = sys.unraisablehook
+    sys.unraisablehook = unraisable.append
+    try:
+        with pytest.raises(ValueError) as refusal:
+            VectorDatabase().create("hnsw", dim=8, sparse=sparse)
+    finally:
+        sys.unraisablehook = hook
+    assert str(refusal.value) == words
+    assert unraisable == []
+
+
+@pytest.mark.parametrize("sparse, refused, words", [
+    ({"lazy_threshold_percent": UserString("10")}, ValueError,
+     UNREADABLE + "invalid type: floating point `10.0`, expected u32"),
+    ({"lazy_threshold_percent": 2 ** 63 - 1}, ValueError,
+     UNREADABLE + "invalid value: integer `9223372036854775807`, expected u32"),
+    ({"lazy_threshold_percent": -(2 ** 63)}, ValueError,
+     UNREADABLE + "invalid value: integer `-9223372036854775808`, expected u32"),
+    ({"unlink": "lazy\ud800"}, ValueError,
+     UNREADABLE + "unknown variant `lazy���`, expected one of `strand`, `lazy`, "
+     "`eager`"),
+    ({"weighting": {**BM25, 5: 1}}, TypeError, "'int' object is not an instance of 'str'"),
+], ids=["lazy-userstring-float", "lazy-largest", "lazy-smallest", "unlink-surrogate",
+        "weighting-int-key"])
+def test_a_sparse_declaration_leaves_a_value_it_can_hold_to_the_parser(sparse, refused, words):
+    """The controls of the rule above: a value with a float value is read by
+    that value, and an integer within -2^63 to 2^63 - 1 and a str value
+    holding a lone surrogate are left to the parser, which refuses each in
+    its own words. A key of the weighting that is not a str is refused as
+    PyO3 refuses it."""
+    with pytest.raises(refused) as refusal:
+        VectorDatabase().create("hnsw", dim=8, sparse=sparse)
+    assert str(refusal.value) == words
+
+
+def test_a_weighting_parameter_with_a_float_value_is_read_by_that_value(tmp_path):
+    """A Decimal and a Fraction given as weighting parameters are read by
+    their float values."""
+    index = VectorDatabase().create("hnsw", dim=8, sparse={
+        "weighting": {"type": "bm25", "k1": Decimal("1.5"), "b": Fraction(1, 2)}})
+    path = tmp_path / "decimal.zdb"
+    index.save(str(path))
+    config = json.loads((path / "config.json").read_text(encoding="utf-8"))
+    assert config["spaces"][0]["index"]["weighting"] == {"type": "bm25", "k1": 1.5, "b": 0.5}
+
+
+def _unread(key, rule, reads):
+    return (f"sparse['weighting'] holds the key '{key}', which weighting '{rule}' does not "
+            f"read. Weighting '{rule}' reads {reads}.")
+
+
+BM25_READS = "type, b and k1"
+
+
+@pytest.mark.parametrize("weighting, words", [
+    ({"type": "bm25", "K1": 1.5}, _unread("K1", "bm25", BM25_READS)),
+    ({"type": "dot", "k1": 1.5}, _unread("k1", "dot", "type alone")),
+    ({"type": "bm25", "K1": None}, _unread("K1", "bm25", BM25_READS)),
+    ({"type": "bm25", "k1": 1.5, "x": 2 ** 70}, _unread("x", "bm25", BM25_READS)),
+    ({"type": "bm25", "x": HUGE}, _unread("x", "bm25", BM25_READS)),
+    ({"x": float("inf"), "type": "dot"}, _unread("x", "dot", "type alone")),
+    ({"type": "bm25", "x": [2 ** 70], "y": 1}, _unread("x", "bm25", BM25_READS)),
+], ids=["misspelled-k1", "dot-k1", "misspelled-k1-none", "integer-past-the-range",
+        "integer-python-cannot-write", "before-its-value-is-read", "first-unread-key"])
+def test_a_sparse_declaration_refuses_a_weighting_key_its_weighting_does_not_read(weighting,
+                                                                                  words):
+    """A key of a weighting given as a mapping that the weighting its type
+    names does not read is refused by name with ValueError, naming the keys
+    that weighting reads, before any other value of the mapping is read. The
+    keys a weighting reads are those it writes back."""
+    unraisable = []
+    hook = sys.unraisablehook
+    sys.unraisablehook = unraisable.append
+    try:
+        with pytest.raises(ValueError) as refusal:
+            VectorDatabase().create("hnsw", dim=8, sparse={"weighting": weighting})
+    finally:
+        sys.unraisablehook = hook
+    assert str(refusal.value) == words
+    assert unraisable == []
+
+
+@pytest.mark.parametrize("weighting, words", [
+    ({"type": "bm26", "K1": (1,)}, UNREADABLE + "unknown variant `bm26`, expected `dot` or `bm25`"),
+    ({"K1": 1.5}, UNREADABLE + "missing field `type`"),
+], ids=["unknown-type", "no-type"])
+def test_a_weighting_whose_type_the_parser_refuses_is_refused_in_its_words(weighting, words):
+    """A weighting whose type the parser cannot read is refused in the
+    parser's own words, and no key of it is named."""
+    with pytest.raises(ValueError) as refusal:
+        VectorDatabase().create("hnsw", dim=8, sparse={"weighting": weighting})
+    assert str(refusal.value) == words
+
+
+def test_a_weighting_takes_the_keys_it_writes_back(tmp_path):
+    """type, k1 and b of bm25, and type alone of dot, are read and written
+    back."""
+    for weighting in [{"type": "bm25", "k1": 1.5, "b": 0.6}, {"type": "dot"}]:
+        index = VectorDatabase().create("hnsw", dim=8, sparse={"weighting": weighting})
+        path = tmp_path / f"{weighting['type']}.zdb"
+        index.save(str(path))
+        config = json.loads((path / "config.json").read_text(encoding="utf-8"))
+        assert config["spaces"][0]["index"]["weighting"] == weighting
+
+
+# ------------------------------------------------------------
+# A sparse space's name is one folder name every system holds
+# ------------------------------------------------------------
+def _not_one_folder(name, reason):
+    return (f"The sparse space's name {name} {reason}, and a space's name is the folder its "
+            f"files are saved in, so give one folder name every system holds: not '.' or '..', "
+            f"with no '/', '\\', ':', '*', '?', '\"', '<', '>' or '|', no character below U+0020 "
+            f"or lone surrogate, no dot or space at its end, at most 255 bytes in UTF-8, and not "
+            f"a name Windows keeps for a device, such as 'nul' or 'con'.")
+
+
+DEVICE = "is a name Windows keeps for a device"
+
+
+@pytest.mark.parametrize("name, reason", [
+    (".", "is '.'"), ("..", "is '..'"), ("a/b", "holds '/'"), ("../../escape", "holds '/'"),
+    ("a\\b", "holds '\\'"), ("..\\..\\escape", "holds '\\'"), ("a:b", "holds ':'"),
+    ("a*b", "holds '*'"), ("a?b", "holds '?'"), ('a"b', "holds '\"'"), ("a<b", "holds '<'"),
+    ("a>b", "holds '>'"), ("a|b", "holds '|'"), ("a\x00b", "holds a character below U+0020"),
+    ("a\x1fb", "holds a character below U+0020"), ("a.", "ends in a dot"),
+    ("a ", "ends in a space"), ("x" * 256, "is 256 bytes long"),
+    ("é" * 128, "is 256 bytes long"), ("nul", DEVICE), ("NUL", DEVICE), ("con", DEVICE),
+    ("prn.txt", DEVICE), ("aux .gz", DEVICE), ("com0", DEVICE), ("COM9", DEVICE),
+    ("lpt1", DEVICE), ("lpt³", DEVICE),
+], ids=["dot", "dot-dot", "slash", "leads-outside", "backslash", "leads-outside-backslash",
+        "colon", "star", "question", "quote", "less", "greater", "bar", "nul-character",
+        "control-character", "ends-in-a-dot", "ends-in-a-space", "256-bytes",
+        "256-bytes-of-two-byte-characters", "nul", "nul-upper", "con", "prn-extension",
+        "aux-space-extension", "com0", "com9", "lpt1", "lpt-superscript"])
+def test_a_sparse_space_name_that_is_not_one_folder_name_is_refused(name, reason):
+    """create() refuses with ValueError, before anything is built, a sparse
+    space name that is not one folder name every system holds, naming the
+    first rule it breaks, since the space's files are saved in the folder
+    its name names, and a name such as '../../x' would lead a save
+    outside its directory."""
+    with pytest.raises(ValueError) as refusal:
+        VectorDatabase().create("hnsw", dim=8, sparse={"name": name})
+    assert str(refusal.value) == _not_one_folder(f"'{name}'", reason)
+
+
+def test_a_sparse_space_name_holding_a_lone_surrogate_is_refused_under_the_same_rule():
+    """A str holding a lone surrogate, which no folder's name holds, is
+    refused under the rule of a space's name, named as Python writes it."""
+    with pytest.raises(ValueError) as refusal:
+        VectorDatabase().create("hnsw", dim=8, sparse={"name": "x\ud800"})
+    assert str(refusal.value) == _not_one_folder("'x\\ud800'", "holds a lone surrogate")
+
+
+@pytest.mark.parametrize("name", ["terms", "térmes", "a.b", "a b", ".x", "nulx", "con_x",
+                                  "com10", "-"])
+def test_a_sparse_space_name_every_system_holds_saves_and_loads(tmp_path, name):
+    """A name of one folder every system holds is taken: the space saves
+    under spaces/<name>/, and the directory loads and answers a sparse
+    query."""
+    index = VectorDatabase().create("hnsw", dim=8, sparse={"name": name})
+    index.add([{"id": f"r{i}", "vector": [float(i + j) for j in range(8)],
+                "sparse": {"dims": [i % 3, 7], "values": [1.0, 2.0]}} for i in range(5)])
+    path = tmp_path / "named.zdb"
+    index.save(str(path))
+    assert (path / "spaces" / name / "postings.zdbsparse").is_file()
+    loaded = VectorDatabase().load(str(path))
+    assert len(loaded) == 5
+    assert len(loaded.query(arms=[{"sparse": {"dims": [7], "values": [1.0]}}], top_k=10)) == 5
+
+
+def test_a_sparse_space_name_of_255_bytes_is_taken(tmp_path):
+    """The longest name every system holds, 255 bytes in UTF-8, is taken,
+    and a space under it saves and loads. It runs on Linux, macOS and
+    Windows in CI, so it holds the bound on each, and the engine alone reads
+    the long path."""
+    for number, name in enumerate(["x" * 255, "é" * 127 + "x"]):
+        index = VectorDatabase().create("hnsw", dim=8, sparse={"name": name})
+        index.add({"id": "r0", "vector": [0.5] * 8, "sparse": {"dims": [1], "values": [1.0]}})
+        path = tmp_path / f"long{number}.zdb"
+        index.save(str(path))
+        loaded = VectorDatabase().load(str(path))
+        assert len(loaded) == 1
+        assert len(loaded.query(arms=[{"sparse": {"dims": [1], "values": [1.0]}}], top_k=1)) == 1
 
 
 # ------------------------------------------------------------

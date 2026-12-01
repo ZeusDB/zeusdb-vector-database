@@ -132,6 +132,7 @@ use super::dump::{EachLists, ListWalk, LoadedEdge, PointId};
 use super::store::VectorStore;
 use super::traverse::{self, Topology, LAYERS};
 use super::{Distance, GraphHit, Held, Path};
+use crate::distance::farthest_if_nan;
 use crate::error::Error;
 use crate::space::Position;
 
@@ -1952,7 +1953,9 @@ where
     /// point, since the kernel is symmetric. The entry goes after every entry
     /// at that distance or nearer, which is where a stable sort put it as the
     /// last element of its input, so two targets at an equal distance keep the
-    /// order they were filed in. A NaN panics as the sort's comparator did.
+    /// order they were filed in. `dist` is a number, since the traversal kept
+    /// it, and a distance to an entry that is not a number orders that entry
+    /// as the farthest, as a traversal orders it.
     ///
     /// This runs once per reverse link per layer, which is the hottest list
     /// operation in the insert. Every distance it evaluates comes from the
@@ -1977,8 +1980,7 @@ where
         let dist_f = path.scorer(&self.dist_f);
         let ordered = &self.neighbours_at(node, layer)[..len - 1];
         let place = ordered.partition_point(|&target| {
-            let d = dist_f.eval(owner, store.get(target));
-            assert!(!d.is_nan(), "got a NaN in a distance");
+            let d = farthest_if_nan(dist_f.eval(owner, store.get(target)));
             d <= dist
         });
         let targets = match slab {

@@ -400,6 +400,15 @@ pub trait OperationSink: Send + std::fmt::Debug {
         false
     }
 
+    /// The name of the sparse space that makes this sink's collection read
+    /// only, where the name leads outside the directory and the load would
+    /// have written it. The collection then refuses every mutation, a
+    /// checkpoint, a journal, a save into any directory and a backup into
+    /// another with [`Error::SpaceNameLeadsOutside`].
+    fn read_only_space_name(&self) -> Option<&str> {
+        None
+    }
+
     /// The interval policy's thread, for the tests that hold it to its
     /// lifetime and its cost. Compiled away outside them.
     #[cfg(test)]
@@ -417,6 +426,7 @@ pub(crate) struct Refusing {
     features: Option<Vec<String>>,
     generation: Option<u64>,
     bound: bool,
+    space_name: Option<String>,
 }
 
 impl Refusing {
@@ -429,18 +439,23 @@ impl Refusing {
             features: sink.read_only_features().map(<[String]>::to_vec),
             generation: sink.read_only_generation(),
             bound: sink.read_only_bound(),
+            space_name: sink.read_only_space_name().map(str::to_string),
         })
     }
 
     /// The refusal: the generation's words for a generation, the reason's
-    /// own words for a value past the bound, [`Error::FeatureReadOnly`] for
-    /// features and [`Error::CollectionReadOnly`] for a medium.
+    /// own words for a value past the bound, [`Error::SpaceNameLeadsOutside`]
+    /// for a sparse space's name, [`Error::FeatureReadOnly`] for features and
+    /// [`Error::CollectionReadOnly`] for a medium.
     pub(crate) fn error(&self) -> Error {
         if let Some(generation) = self.generation {
             return Error::Engine(generation_exhausted(generation));
         }
         if self.bound {
             return Error::Engine(self.reason.clone());
+        }
+        if let Some(name) = &self.space_name {
+            return Error::SpaceNameLeadsOutside { name: name.clone() };
         }
         match &self.features {
             Some(features) => Error::FeatureReadOnly {
@@ -1631,6 +1646,16 @@ impl Collection {
         })
     }
 
+    /// The sparse space's name where it leads outside the directory a save
+    /// writes, by [`SpaceName::leads_outside`]. A name a declaration takes
+    /// never does, so a collection holds one only where its directory
+    /// recorded it.
+    pub(crate) fn space_name_leading_outside(&self) -> Option<String> {
+        self.sparse_named()
+            .filter(|(name, _)| name.leads_outside())
+            .map(|(name, _)| name.as_str().to_string())
+    }
+
     /// `error` with the sparse space named in it, where it is a refusal the
     /// sparse index gave with the space left for its caller to name.
     pub(crate) fn sparse_refusal_named(&self, error: Error) -> Error {
@@ -2023,6 +2048,12 @@ impl Collection {
     /// records. Under `writers`, as [`Collection::attach_sink`] is.
     pub fn detach_sink(&self) -> Option<Box<dyn OperationSink>> {
         let _writers = self.writers.lock().unwrap();
+        self.detach_sink_locked()
+    }
+
+    /// [`Collection::detach_sink`] with `writers` already held, for a caller
+    /// that undoes a sink it attached under the same hold.
+    pub(crate) fn detach_sink_locked(&self) -> Option<Box<dyn OperationSink>> {
         let mut slot = self.sink.lock().unwrap();
         slot.fault = None;
         slot.attached.take()

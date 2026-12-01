@@ -4642,6 +4642,24 @@ impl Opened<'_> {
             let cause = ReadOnlyCause::Bound(past);
             return Ok(read_only(index, self.path, cause, reached, recovery));
         }
+        // A repair checkpoints where it cut, and where an unfinished repair
+        // names the directory's own snapshot, since that one's checkpoint
+        // never landed.
+        let repaired = plan.is_some()
+            || unfinished
+                .iter()
+                .any(|(_, snapshot)| *snapshot == self.snapshot);
+        // A collection whose sparse space's name leads outside the directory
+        // opens read only where the load takes a checkpoint, for a repair or
+        // for an abort, before anything is written, since the checkpoint
+        // would put that space's files outside the directory.
+        if repaired || contents.aborts > 0 {
+            if let Some(name) = index.space_name_leading_outside() {
+                recovery.repair = plan.as_ref().map(|plan| plan.report(None));
+                let cause = ReadOnlyCause::SpaceName(name);
+                return Ok(read_only(index, self.path, cause, reached, recovery));
+            }
+        }
         // The stale segments this load deletes and the records it takes rest
         // on the directory it read, which a save in an earlier process may
         // have moved into place without its sync landing, so the directory
@@ -4703,13 +4721,6 @@ impl Opened<'_> {
             Err(failure) => return Err(failure.error),
         };
         let mut sink = JournalSink::from_writer(writer, self.durability, self.lock.guard)?;
-        // A repair checkpoints where it cut, and where an unfinished repair
-        // names the directory's own snapshot, since that one's checkpoint
-        // never landed.
-        let repaired = plan.is_some()
-            || unfinished
-                .iter()
-                .any(|(_, snapshot)| *snapshot == self.snapshot);
         if !repaired {
             sink.remove_stale()?;
             crate::journal::remove_covered_legacy(
@@ -4975,6 +4986,14 @@ impl Opened<'_> {
         if let Some(past) = self.past_bound(&index, &file_name_of(wal)) {
             recovery.repair = plan.as_ref().map(|plan| plan.report(None));
             let cause = ReadOnlyCause::Bound(past);
+            return Ok(read_only(index, self.path, cause, reached, recovery));
+        }
+        // A collection whose sparse space's name leads outside the directory
+        // opens read only here too, before the upgrade writes it, since the
+        // upgrade's save would put that space's files outside the directory.
+        if let Some(name) = index.space_name_leading_outside() {
+            recovery.repair = plan.as_ref().map(|plan| plan.report(None));
+            let cause = ReadOnlyCause::SpaceName(name);
             return Ok(read_only(index, self.path, cause, reached, recovery));
         }
         zeusdb_vector_core::kill_at(zeusdb_vector_core::KillPoint::UpgradeAfterReplay);
@@ -5326,9 +5345,10 @@ fn file_name_of(path: &Path) -> String {
 /// The collection a load hands back read only, where the medium refused its
 /// first write, the directory holds features this build does not know and
 /// its manifest marks `read_only`, the directory records the largest
-/// generation, or the collection holds a value past the bound on a vector's
-/// norm or on a sparse value: every record replayed, nothing on the medium
-/// changed, and a sink
+/// generation, the collection holds a value past the bound on a vector's
+/// norm or on a sparse value, or its sparse space's name leads outside the
+/// directory where the load would have written it: every record replayed,
+/// nothing on the medium changed, and a sink
 /// attached that refuses every mutation. `reached` is the last sequence the
 /// replay reached, which a save into another directory records.
 fn read_only(
@@ -5348,7 +5368,7 @@ fn read_only(
             recovery.notes.push(Note::ReadOnlyGeneration(*generation))
         }
         ReadOnlyCause::Bound(_) => recovery.notes.push(Note::ReadOnlyBound),
-        ReadOnlyCause::Medium(_) => {}
+        ReadOnlyCause::Medium(_) | ReadOnlyCause::SpaceName(_) => {}
     }
     index.attach_sink(Box::new(ReadOnlySink::new(
         std::path::PathBuf::from(path),

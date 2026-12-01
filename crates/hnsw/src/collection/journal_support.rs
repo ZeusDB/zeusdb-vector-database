@@ -600,7 +600,13 @@ impl Arm {
 /// permission. `dir_syncs` fails a sync of the journal directory's own
 /// entries, `quarantine_syncs` a sync of a quarantine folder's, and
 /// `in_place_denied` the sync of the directory in place with the system's
-/// refusal of a missing permission, and `removes` the removal of a segment.
+/// refusal of a missing permission, `removes` the removal of a segment, and
+/// `opens` the opening of a segment for writing. `held` names a segment
+/// another handle holds, letting others read it and nothing more, so its
+/// opening for writing and its removal fail, as that handle makes them fail
+/// on Windows. `copy_before_removal` names where the next removal of a
+/// segment, whether it lands or not, first copies the directory the journal
+/// sits beside, for a test that reads what that directory held then.
 #[derive(Debug, Default)]
 pub(super) struct Faults {
     pub(super) writes: Arm,
@@ -613,8 +619,33 @@ pub(super) struct Faults {
     pub(super) quarantine_syncs: Arm,
     pub(super) in_place_denied: Arm,
     pub(super) removes: Arm,
+    pub(super) opens: Arm,
+    pub(super) held: Mutex<Option<u64>>,
+    pub(super) copy_before_removal: Mutex<Option<PathBuf>>,
     /// Every sync the interval thread made through this directory.
     pub(super) thread_syncs: ThreadSyncs,
+}
+
+impl Faults {
+    /// Whether another handle holds the segment `number`.
+    fn holds(&self, number: u64) -> bool {
+        *self.held.lock().unwrap_or_else(PoisonError::into_inner) == Some(number)
+    }
+
+    /// Copy the directory the journal at `journal` sits beside to where
+    /// `copy_before_removal` names, where it names a place, which this takes.
+    fn copy_if_asked(&self, journal: &Path) {
+        let asked = self
+            .copy_before_removal
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(to) = asked {
+            let directory = crate::journal::directory_of(journal)
+                .expect("a journal's name carries the suffix of the directory it sits beside");
+            copy_tree(&directory, &to);
+        }
+    }
 }
 
 fn injected() -> io::Error {
@@ -788,6 +819,9 @@ impl JournalDir for FaultyDir {
         }))
     }
     fn open_segment(&self, number: u64) -> io::Result<Box<dyn JournalFile>> {
+        if self.faults.opens.trips() || self.faults.holds(number) {
+            return Err(injected());
+        }
         Ok(Box::new(FaultyFile {
             inner: self.inner.open_segment(number)?,
             faults: self.faults.clone(),
@@ -795,7 +829,8 @@ impl JournalDir for FaultyDir {
         }))
     }
     fn remove_segment(&self, number: u64) -> io::Result<()> {
-        if self.faults.removes.trips() {
+        self.faults.copy_if_asked(self.inner.path());
+        if self.faults.removes.trips() || self.faults.holds(number) {
             return Err(injected());
         }
         self.inner.remove_segment(number)

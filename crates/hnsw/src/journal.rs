@@ -93,7 +93,11 @@
 //! changes nothing on the medium. Its collection carries a [`ReadOnlySink`],
 //! which refuses every mutation with [`Error::CollectionReadOnly`], and saves
 //! into another directory alone. Any other failure, and any failure after
-//! the load changed something, refuses the load.
+//! the load changed something, refuses the load, but for the journal's last
+//! segment opened for writing, which another handle that lets others only
+//! read it stops on Windows. A failure of another kind there keeps that
+//! segment as it is and counted, and the load opens with the journal taking
+//! nothing until a checkpoint moves past it.
 //!
 //! A directory holding a feature this build does not know, which its
 //! manifest marks `read_only`, opens the same way whatever the medium, journaled
@@ -677,6 +681,10 @@ pub(crate) enum ReadOnlyCause {
     /// vector's norm or the bound on a sparse value allows, which this build
     /// writes nowhere.
     Bound(PastBound),
+    /// The directory's sparse space carries this name, which leads outside
+    /// the directory, and the load would have written the directory, to
+    /// upgrade it or for a checkpoint a repair or an abort takes.
+    SpaceName(String),
 }
 
 /// A finite value a directory holds past what the bound on a vector's norm,
@@ -727,6 +735,9 @@ impl ReadOnlyCause {
             ReadOnlyCause::Generation(generation) => {
                 crate::collection::generation_exhausted(*generation)
             }
+            ReadOnlyCause::SpaceName(name) => {
+                Error::SpaceNameLeadsOutside { name: name.clone() }.to_string()
+            }
         }
     }
 }
@@ -743,15 +754,17 @@ fn quoted(names: &[String]) -> String {
 
 /// The sink a collection read only carries, read from a medium it cannot
 /// write, from a directory holding features this build does not know,
-/// marked `read_only`, from a directory at the largest generation, or from a
+/// marked `read_only`, from a directory at the largest generation, from a
 /// directory holding a value past the bound on a vector's norm or on a
-/// sparse value.
+/// sparse value, or from a directory whose sparse space's name leads outside
+/// it, where the load would have written it.
 ///
 /// It takes no record, so every mutation is refused before it runs: with
 /// [`Error::CollectionReadOnly`] for a medium, naming the directory and the
 /// system's refusal, with [`Error::FeatureReadOnly`] for features, naming the
-/// directory and the features, and in the cause's own words for a
-/// generation or a value past the bound. It names no journal, so the
+/// directory and the features, with [`Error::SpaceNameLeadsOutside`] for a
+/// space's name, and in the cause's own words for a generation or a value
+/// past the bound. It names no journal, so the
 /// collection reports none, and the sequence it reports is the last one the
 /// load replayed, which a save into another directory records as the
 /// sequence its state holds.
@@ -762,17 +775,19 @@ pub(crate) struct ReadOnlySink {
     features: Option<Vec<String>>,
     generation: Option<u64>,
     bound: bool,
+    space_name: Option<String>,
     sequence: u64,
 }
 
 impl ReadOnlySink {
     pub(crate) fn new(directory: PathBuf, cause: ReadOnlyCause, sequence: u64) -> Self {
         let reason = cause.reason();
-        let (features, generation, bound) = match cause {
-            ReadOnlyCause::Medium(_) => (None, None, false),
-            ReadOnlyCause::Features(features) => (Some(features), None, false),
-            ReadOnlyCause::Generation(generation) => (None, Some(generation), false),
-            ReadOnlyCause::Bound(_) => (None, None, true),
+        let (features, generation, bound, space_name) = match cause {
+            ReadOnlyCause::Medium(_) => (None, None, false, None),
+            ReadOnlyCause::Features(features) => (Some(features), None, false, None),
+            ReadOnlyCause::Generation(generation) => (None, Some(generation), false, None),
+            ReadOnlyCause::Bound(_) => (None, None, true, None),
+            ReadOnlyCause::SpaceName(name) => (None, None, false, Some(name)),
         };
         ReadOnlySink {
             directory,
@@ -780,6 +795,7 @@ impl ReadOnlySink {
             features,
             generation,
             bound,
+            space_name,
             sequence,
         }
     }
@@ -787,6 +803,9 @@ impl ReadOnlySink {
     fn refusal(&self) -> Error {
         if self.generation.is_some() || self.bound {
             return Error::Engine(self.reason.clone());
+        }
+        if let Some(name) = &self.space_name {
+            return Error::SpaceNameLeadsOutside { name: name.clone() };
         }
         match &self.features {
             Some(features) => Error::FeatureReadOnly {
@@ -833,6 +852,10 @@ impl OperationSink for ReadOnlySink {
 
     fn read_only_bound(&self) -> bool {
         self.bound
+    }
+
+    fn read_only_space_name(&self) -> Option<&str> {
+        self.space_name.as_deref()
     }
 }
 
@@ -1018,8 +1041,9 @@ pub struct Recovery {
     /// Why the collection is read only, where the medium refused the load's
     /// first write, the directory holds features this build does not know
     /// and its manifest marks `read_only`, the directory records the largest
-    /// generation, or it holds a value past the bound on a vector's norm or
-    /// on a sparse value.
+    /// generation, it holds a value past the bound on a vector's norm or on
+    /// a sparse value, or its sparse space's name leads outside it where the
+    /// load would have written it.
     pub read_only: Option<String>,
     /// What the load records about the directory beyond these counts, in
     /// the order it met each: the values it replaced, then the features, the

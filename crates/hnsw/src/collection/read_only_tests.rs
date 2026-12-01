@@ -421,10 +421,12 @@ impl Storage for Fails {
 }
 
 /// R4. A failure of another kind at the load's first write refuses the
-/// load rather than opening it read only, at the upgrade's probe and at the
-/// journal's last segment. A refusal of writes at a write after the first
-/// refuses the load too, since a medium that refuses part way must not
-/// leave half an upgrade read as a whole one.
+/// load rather than opening it read only, at the upgrade's probe. At the
+/// journal's last segment opened for writing it opens the load with that
+/// segment kept and counted, and the journal takes nothing until a
+/// checkpoint moves past it. A refusal of writes at a write after the first
+/// refuses the load, since a medium that refuses part way must not leave
+/// half an upgrade read as a whole one.
 #[test]
 fn a_failure_that_is_not_a_refusal_of_writes_refuses_the_load() {
     let refused = |name: &str, at: FailAt| {
@@ -456,7 +458,8 @@ fn a_failure_that_is_not_a_refusal_of_writes_refuses_the_load() {
         FailAt::CreateJournal(io::ErrorKind::PermissionDenied),
     );
 
-    // A 5.0.0 directory whose last segment will not open for another reason.
+    // A 5.0.0 directory whose last segment will not open for another reason
+    // opens, and its journal takes nothing until a checkpoint.
     let temp = TempDir::new("read-only-tests");
     let path = copy_fixture(FIXTURES[0], &temp.0);
     let (upgraded, _) =
@@ -466,12 +469,20 @@ fn a_failure_that_is_not_a_refusal_of_writes_refuses_the_load() {
         inner: FsStorage::at(&path).unwrap(),
         at: FailAt::OpenSegment(io::ErrorKind::Other),
     };
-    match load_through(&storage, &path, replay()) {
-        Err(Error::JournalIoFailed { error, .. }) => {
-            assert!(error.contains("the device refused it"), "{error}")
-        }
-        other => panic!("expected the load refused, got {:?}", other.map(|_| ())),
-    }
+    let (kept, report) = load_through(&storage, &path, replay())
+        .unwrap_or_else(|error| panic!("expected the load to open, got {error}"));
+    assert!(
+        report.read_only.is_none(),
+        "a failure of another kind at the last segment is not read only"
+    );
+    let refused = kept.add_records(vec![record(0, kept.dim())], vec![], false);
+    assert_eq!(refused.total_errors, 1, "the journal takes nothing");
+    assert!(
+        refused.errors[0].contains("the device refused it"),
+        "{:?}",
+        refused.errors
+    );
+    drop(kept);
     for kind in KINDS {
         let storage = Fails {
             inner: FsStorage::at(&path).unwrap(),

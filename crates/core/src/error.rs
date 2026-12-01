@@ -772,6 +772,27 @@ pub enum Error {
         cut_sequence: u64,
         cut_at: u64,
     },
+
+    // ------------------------------------------------------------------
+    // The target of a journal. Appended after every variant above, and
+    // none wider than the widest above.
+    // ------------------------------------------------------------------
+    /// A journal was asked of a directory with a journal beside it that
+    /// holds a segment, or with a journal of format version 1 beside it
+    JournalTargetJournaled { path: String, journal: String },
+
+    // ------------------------------------------------------------------
+    // The name of a space. Appended after every variant above, and none
+    // wider than the widest above.
+    // ------------------------------------------------------------------
+    /// A space's name a caller declares that is not one folder name every
+    /// system holds, written as the refusal names it, in quotes, and the
+    /// rule it breaks, which reads after the name
+    SpaceNameNotOneFolder { name: String, reason: String },
+    /// A write of a directory asked of a collection whose sparse space's
+    /// name leads outside the directory a save writes, or a change asked of
+    /// one a load opened read only for that name
+    SpaceNameLeadsOutside { name: String },
 }
 
 impl Error {
@@ -838,6 +859,7 @@ impl Error {
             | SubvectorsInvalidInFile { .. }
             | QuantizationFieldInvalidInFile { .. }
             | SpaceNameEmpty
+            | SpaceNameNotOneFolder { .. }
             | SpaceDeclaredTwice { .. }
             | SpacesTooMany { .. }
             | NoSparseSpace
@@ -946,6 +968,8 @@ impl Error {
             | LockFileReadOnly { .. }
             | BackupIntoOwnDirectory { .. }
             | BackupTargetJournaled { .. }
+            | JournalTargetJournaled { .. }
+            | SpaceNameLeadsOutside { .. }
             | TargetNotAnIndex { .. }
             | GraphDumpInvalid { .. }
             | ManifestFieldInvalid { .. }
@@ -2155,6 +2179,32 @@ impl fmt::Display for Error {
                  whole, which would leave that journal's records with no directory to replay \
                  onto, so nothing was written. Back up into another path.",
                 path, journal
+            ),
+            JournalTargetJournaled { path, journal } => write!(
+                f,
+                "A journal sits beside {} at {}. journal_to() replaces the directory at its \
+                 path whole and opens a journal of its own beside it, which would lose that \
+                 journal's records, so both are left as they were. Load the directory to carry \
+                 its journal on, or journal into another path.",
+                path, journal
+            ),
+            SpaceNameNotOneFolder { name, reason } => write!(
+                f,
+                "The sparse space's name {} {}, and a space's name is the folder its files are \
+                 saved in, so give one folder name every system holds: not '.' or '..', with no \
+                 '/', '\\', ':', '*', '?', '\"', '<', '>' or '|', no character below U+0020 or \
+                 lone surrogate, no dot or space at its end, at most 255 bytes in UTF-8, and \
+                 not a name Windows keeps for a device, such as 'nul' or 'con'.",
+                name, reason
+            ),
+            SpaceNameLeadsOutside { name } => write!(
+                f,
+                "This collection's sparse space is named '{}', which leads outside the directory \
+                 a save writes, so a save would write the space's files outside that directory, \
+                 where they could replace another index's files. Nothing is written for it. To \
+                 keep its records, create an index whose sparse space has a name of one folder \
+                 and add them to it.",
+                name
             ),
             TargetNotAnIndex { path, holds } => write!(
                 f,

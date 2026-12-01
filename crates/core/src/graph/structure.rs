@@ -473,12 +473,11 @@ fn a_complete_graph_returns_an_exact_page_on_every_metric() {
 /// What a non-finite query does if one ever reaches the traversal.
 ///
 /// Every ZeusDB entry point rejects it first, so this documents the behaviour
-/// rather than supporting it. An infinite query traverses and returns a page,
-/// and a NaN query panics at the candidate assertion rather than at the heap
-/// ordering, because the first heap holds one element and a one element heap
-/// never compares, so `NaN <= 0.` fails first.
+/// rather than supporting it. An infinite query traverses and returns a page.
+/// So does a NaN query, since every distance it gives is not a number and
+/// orders as the farthest, so every score on its page is infinity.
 #[test]
-fn a_non_finite_query_traverses_or_panics_at_the_candidate_assertion() {
+fn a_non_finite_query_traverses_and_returns_a_page() {
     let data = sample_vectors(400, 8, 0x77_09);
     let (graph, store) = build(&data, 16, 48, L2Dist {});
 
@@ -491,20 +490,58 @@ fn a_non_finite_query_traverses_or_panics_at_the_candidate_assertion() {
     );
 
     let nan = vec![f32::NAN; 8];
-    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        graph.search(&store, &nan, 10, 20, None::<&BoxedFilter>)
-    }));
-    match panicked {
-        Err(any) => {
-            let text = any
-                .downcast_ref::<&str>()
-                .map(|s| s.to_string())
-                .or_else(|| any.downcast_ref::<String>().cloned())
-                .unwrap_or_default();
-            assert_eq!(text, "assertion failed: !c.dist_to_ref.is_nan()");
-        }
-        Ok(_) => panic!("a NaN query should panic on the traversal"),
+    let page = graph.search(&store, &nan, 10, 20, None::<&BoxedFilter>);
+    assert_eq!(page.len(), 10, "a NaN query returns a page");
+    assert!(
+        page.iter().all(|hit| hit.distance == f32::INFINITY),
+        "every score of a NaN query is infinity"
+    );
+}
+
+/// A row whose inner product with a query passes what a float32 holds with
+/// both signs is at a distance that is not a number, which orders as the
+/// farthest. The graph is built over such rows and others, and a search
+/// answers with no such row ahead of a row at a distance that is a number,
+/// every score a number or infinity. A row of 1e38 and -1e38 and a query of
+/// 1e10 give the two infinities in two lanes of the dot kernel.
+#[test]
+fn a_distance_that_is_not_a_number_orders_as_the_farthest() {
+    let mut data = sample_vectors(400, 8, 0x0238_b001);
+    for row in data.iter_mut().take(4) {
+        row[0] = 1e38;
+        row[1] = -1e38;
     }
+    let (graph, store) = build(&data, 16, 48, DotDist {});
+    let mut query = vec![0.0f32; 8];
+    query[0] = 1e10;
+    query[1] = 1e10;
+    for ef in [10, 48, 400] {
+        let page = graph.search(&store, &query, 10, ef, None::<&BoxedFilter>);
+        assert!(!page.is_empty(), "ef {ef}: the search answers");
+        assert!(
+            page.iter().all(|hit| !hit.distance.is_nan()),
+            "ef {ef}: no score on the page is NaN"
+        );
+        assert!(
+            page.windows(2)
+                .all(|pair| pair[0].distance <= pair[1].distance),
+            "ef {ef}: the page is ordered"
+        );
+        let first_overflowed = page.iter().position(|hit| hit.position < 4);
+        if let Some(at) = first_overflowed {
+            assert!(
+                page[at..].iter().all(|hit| hit.distance == f32::INFINITY),
+                "ef {ef}: a row past what a float32 holds ranks after every number"
+            );
+        }
+    }
+    let every = graph.search(&store, &query, 400, 400, None::<&BoxedFilter>);
+    assert!(
+        every
+            .iter()
+            .all(|hit| hit.position >= 4 || hit.distance == f32::INFINITY),
+        "a row whose distance is not a number scores as infinity"
+    );
 }
 
 // ============================================================================

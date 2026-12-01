@@ -26,8 +26,8 @@ use zeusdb_vector_sparse::SparseConfig;
 use zeusdb_vector_text::Tokenizer;
 
 use super::journal_support::{
-    copy_journaled, expected_of, manifest, sink_over, Faults, FaultyStorage, Segments, TempDir,
-    SYNC_LIMIT,
+    copy_journaled, expected_of, files_under, manifest, resized, rewrite_manifest, sink_over,
+    Faults, FaultyStorage, Segments, TempDir, SYNC_LIMIT,
 };
 use super::{Added, Collection, Declaration, ParsedRecord, SparseHalf};
 use crate::journal::{journal_path, CheckpointTaken, Durability};
@@ -102,6 +102,109 @@ fn journal_holds(path: &Path) -> (usize, usize, usize) {
     let segments = Segments::of(path);
     let contents = segments.read(&expected_of(path)).unwrap();
     (contents.committed(), contents.withdrawn(), contents.aborts)
+}
+
+/// A journal holding an abort, beside a directory whose sparse space's name
+/// leads outside it, opens read only, since the load would checkpoint past
+/// the abort and the checkpoint would put the space's files outside the
+/// directory. The load writes nothing but its lock file, and the collection
+/// refuses a checkpoint and every change in the refusal's words.
+#[test]
+fn a_load_that_would_checkpoint_past_an_abort_opens_read_only_where_the_space_name_leads_outside() {
+    let temp = TempDir::new("abort-outside");
+    let path = temp.at("fault.zdb");
+    let declaration = declaration()
+        .with_sparse("terms", SparseConfig::default())
+        .unwrap();
+    let collection = Collection::build(declaration, None);
+    let storage = FaultyStorage::at(&path);
+    let faults = storage.faults.clone();
+    let sink = sink_over(
+        &storage,
+        &path,
+        collection.collection_id(),
+        Durability::PerCall,
+    );
+    collection.attach_sink(Box::new(sink));
+    collection.save(path.to_str().unwrap()).unwrap();
+    add(&collection, 0..4);
+    faults.syncs.arm(0, 1);
+    assert_eq!(try_add(&collection, 4..8).total_errors, 4);
+    assert_eq!(
+        journal_holds(&path),
+        (4, 4, 1),
+        "four committed, four withdrawn"
+    );
+    let copy = copy_journaled(&path, "outside.zdb");
+    drop(collection);
+
+    // The space renamed to lead outside the directory, its file moved where
+    // a save of that name puts it, and the manifest made to agree.
+    let config = copy.join("config.json");
+    let mut declared: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+    declared["spaces"][0]["name"] = json!("../../escape");
+    std::fs::write(&config, serde_json::to_string_pretty(&declared).unwrap()).unwrap();
+    let from = "spaces/terms/postings.zdbsparse";
+    let to = "spaces/../../escape/postings.zdbsparse";
+    // The folder spaces stays, as a save of that name leaves it, since Linux
+    // and macOS resolve a part `..` of a path through the folder before it.
+    std::fs::create_dir_all(temp.at("escape")).unwrap();
+    std::fs::rename(
+        copy.join(from),
+        temp.at("escape").join("postings.zdbsparse"),
+    )
+    .unwrap();
+    std::fs::remove_dir(copy.join("spaces").join("terms")).unwrap();
+    let bytes = std::fs::read(&config).unwrap();
+    rewrite_manifest(&copy, |manifest| {
+        for entry in manifest["files_included"].as_array_mut().unwrap() {
+            if entry == from {
+                *entry = json!(to);
+            }
+        }
+        let digests = manifest["file_digests"].as_object_mut().unwrap();
+        let moved = digests.remove(from).unwrap();
+        digests.insert(to.to_string(), moved);
+        digests["config.json"]["bytes"] = json!(bytes.len());
+        digests["config.json"]["checksum"] =
+            json!(format!("{:016x}", zeusdb_vector_core::checksum_of(&bytes)));
+        resized(manifest);
+    });
+    let unlocked = |files: Vec<(std::path::PathBuf, Vec<u8>)>| {
+        files
+            .into_iter()
+            .filter(|(file, _)| file.extension().is_none_or(|suffix| suffix != "zdblock"))
+            .collect::<Vec<_>>()
+    };
+    let before = unlocked(files_under(&[&temp.0]));
+
+    let (loaded, report) = recover(&copy, Durability::NoSync);
+    let reason = report.read_only.clone().unwrap_or_default();
+    assert!(
+        reason.contains("is named '../../escape', which leads outside the directory a save writes"),
+        "the load opens read only for the name, got {:?}",
+        report.read_only
+    );
+    assert_eq!(
+        report.checkpoint_taken, None,
+        "the load takes no checkpoint"
+    );
+    assert_eq!((report.replayed, report.withdrawn), (4, 4));
+    assert_eq!(loaded.len(), 4);
+    match loaded.checkpoint() {
+        Err(error) if error.to_string() == reason => {}
+        other => panic!("expected the name's refusal, got {other:?}"),
+    }
+    let refused = try_add(&loaded, 10..11);
+    assert_eq!(refused.total_errors, 1);
+    assert!(refused.errors[0].contains(&reason), "{}", refused.errors[0]);
+    drop(loaded);
+    assert_eq!(
+        unlocked(files_under(&[&temp.0])),
+        before,
+        "nothing but the lock file was written"
+    );
 }
 
 // ============================================================================

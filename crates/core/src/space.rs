@@ -166,6 +166,9 @@ impl<'a> PositionWalk<'a> {
 pub struct SpaceName(String);
 
 impl SpaceName {
+    /// A name a directory records, held to being not empty alone, so a load
+    /// reads a space whatever folder its name names. A caller's declaration
+    /// is held to [`SpaceName::declared`].
     pub fn new(name: &str) -> Result<Self, Error> {
         if name.is_empty() {
             return Err(Error::SpaceNameEmpty);
@@ -173,9 +176,108 @@ impl SpaceName {
         Ok(SpaceName(name.to_string()))
     }
 
+    /// A name a caller declares, held to one folder name every system holds,
+    /// since a space's artefacts are saved in the folder its name names: not
+    /// empty, not `.` or `..`, with none of the characters of
+    /// `FOLDER_NAME_REFUSES` and no character below U+0020, no dot or space at
+    /// its end, at most `FOLDER_NAME_MAX_BYTES` bytes, and not a name Windows
+    /// keeps for a device. A refusal names the first rule the name breaks, in
+    /// that order.
+    pub fn declared(name: &str) -> Result<Self, Error> {
+        let space = SpaceName::new(name)?;
+        let refused = |reason: String| Error::SpaceNameNotOneFolder {
+            name: format!("'{}'", name),
+            reason,
+        };
+        if name == "." || name == ".." {
+            return Err(refused(format!("is '{}'", name)));
+        }
+        if let Some(held) = name.chars().find(|c| FOLDER_NAME_REFUSES.contains(c)) {
+            return Err(refused(format!("holds '{}'", held)));
+        }
+        if name.chars().any(|c| c < ' ') {
+            return Err(refused("holds a character below U+0020".to_string()));
+        }
+        if name.ends_with('.') {
+            return Err(refused("ends in a dot".to_string()));
+        }
+        if name.ends_with(' ') {
+            return Err(refused("ends in a space".to_string()));
+        }
+        if name.len() > FOLDER_NAME_MAX_BYTES {
+            return Err(refused(format!("is {} bytes long", name.len())));
+        }
+        if keeps_for_a_device(name) {
+            return Err(refused("is a name Windows keeps for a device".to_string()));
+        }
+        Ok(space)
+    }
+
+    /// Whether the folder this name names under `spaces/` lies outside the
+    /// directory, being where the name's parts, split at `/` and at `\`,
+    /// climb past the directory by `..`. A name [`SpaceName::declared`] takes
+    /// never does. Both separators count on every system, since Windows
+    /// reads `\` as one in a directory copied there.
+    pub fn leads_outside(&self) -> bool {
+        // The folder `spaces` is one level below the directory.
+        let mut depth: usize = 1;
+        for part in self.0.split(['/', '\\']) {
+            match part {
+                "" | "." => {}
+                ".." => match depth.checked_sub(1) {
+                    Some(up) => depth = up,
+                    None => return true,
+                },
+                _ => depth += 1,
+            }
+        }
+        false
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+/// The characters Windows refuses in a file or folder name, the two
+/// separators among them.
+const FOLDER_NAME_REFUSES: [char; 9] = ['/', '\\', ':', '*', '?', '"', '<', '>', '|'];
+
+/// The longest folder name every system holds, in UTF-8 bytes.
+const FOLDER_NAME_MAX_BYTES: usize = 255;
+
+/// Whether `name` is one Windows keeps for a device, alone or before an
+/// extension: the part before its first dot, without the spaces at its end,
+/// compared without regard to case.
+fn keeps_for_a_device(name: &str) -> bool {
+    let base = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    if matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+        return true;
+    }
+    ["COM", "LPT"].iter().any(|port| {
+        base.strip_prefix(port).is_some_and(|number| {
+            matches!(
+                number,
+                "0" | "1"
+                    | "2"
+                    | "3"
+                    | "4"
+                    | "5"
+                    | "6"
+                    | "7"
+                    | "8"
+                    | "9"
+                    | "\u{b9}"
+                    | "\u{b2}"
+                    | "\u{b3}"
+            )
+        })
+    })
 }
 
 impl fmt::Display for SpaceName {
