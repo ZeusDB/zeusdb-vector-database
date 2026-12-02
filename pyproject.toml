@@ -75,9 +75,10 @@ testpaths = ["tests"]
 # the other. Four is the vCPU count GitHub publishes for the standard
 # ubuntu runner, which is what the gate runs on.
 #
-# It lives here rather than in a workflow because three call sites run this
-# suite, ci.yml, lock-order.yml and the gate in CLAUDE.md, and one setting
-# reaches all three without any of them repeating a flag.
+# It lives here rather than in a workflow because four call sites run this
+# suite, ci.yml, lock-order.yml, publish-pypi.yml and the gate in
+# CLAUDE.md, and one setting reaches all four without any of them repeating
+# a flag.
 #
 # `--dist loadfile` keeps every test from one file on one worker. The
 # alternative distributes test by test, which rebuilds each module scoped
@@ -86,7 +87,12 @@ testpaths = ["tests"]
 #
 # Pass `-n 0` to run in one process, which is what a debugger and a live `-s`
 # want.
-addopts = "-n 4 --dist loadfile"
+#
+# `-ra` ends a run with a summary line for each test that failed, raised an
+# error or carries an xfail mark, and a line for each place and reason of a
+# skip, with the count of tests it skipped, so a test that is skipped by
+# mistake shows in the run's log.
+addopts = "-n 4 --dist loadfile -ra"
 
 [project.urls]
 "Repository" = "https://github.com/zeusdb/zeusdb-vector-database"

@@ -15,6 +15,7 @@ Cargo.lock      text eol=lf
 *.yml           text eol=lf
 *.yaml          text eol=lf
 *.sh            text eol=lf
+.github/requirements/*.txt text eol=lf
 
 # Python
 *.py            text eol=lf

@@ -54,6 +54,12 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  # cargo-deny, and the SHA-256 GitHub publishes for its
+  # x86_64-unknown-linux-musl archive at that version.
+  PINNED_CARGO_DENY_VERSION: "0.21.0"
+  PINNED_CARGO_DENY_SHA256_LINUX: a2170b854ff697e79e39c4c538981c9c1bdd803addbae6719a4cb66b4585a903
+
 jobs:
   cargo-deny:
     name: cargo-deny
@@ -71,16 +77,27 @@ jobs:
       # A prebuilt binary from cargo-deny's own GitHub releases, onto
       # $CARGO_HOME/bin. The two run steps below need to redirect SARIF to a
       # file and to handle each exit code separately.
-      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
-        with:
-          tool: cargo-deny
+      - name: Install cargo-deny
+        # sha256sum checks the archive against the SHA-256 in env before tar
+        # reads it, and tar unpacks the binary alone.
+        run: |
+          set -euo pipefail
+          name="cargo-deny-${PINNED_CARGO_DENY_VERSION}-x86_64-unknown-linux-musl"
+          archive="$RUNNER_TEMP/$name.tar.gz"
+          curl --proto '=https' --tlsv1.2 --silent --show-error --fail --location \
+            --output "$archive" \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/${PINNED_CARGO_DENY_VERSION}/$name.tar.gz"
+          echo "${PINNED_CARGO_DENY_SHA256_LINUX}  $archive" | sha256sum --check --strict
+          bin="${CARGO_HOME:-$HOME/.cargo}/bin"
+          tar -xzf "$archive" -C "$bin" --strip-components=1 "$name/cargo-deny"
+          "$bin/cargo-deny" --version
 
       - name: Scan for advisories
         continue-on-error: true
-        # --format sarif makes cargo-deny exit 0 on a finding, verified against
-        # 0.20.2. continue-on-error is here so that a future version changing
-        # that does not alter the outcome. The next step catches the case this
-        # hides, being cargo-deny not running at all.
+        # --format sarif makes the pinned cargo-deny exit 0 on a finding.
+        # continue-on-error is here so that a version exiting otherwise does
+        # not alter the outcome. The next step catches the case this hides,
+        # being cargo-deny not running at all.
         #
         # --locked, as every other cargo step in this project passes it, so the
         # scan reads the tree a release would build.
