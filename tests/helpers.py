@@ -487,3 +487,54 @@ def layouts(rows):
     for name, array in held.items():
         assert np.array_equal(array, rows), name
     return held
+
+
+# The dtypes of an array that holds no real numbers, one of each kind add(),
+# search(), query() and explain() refuse where they read a vector or sparse
+# weights: complex of either width, boolean, object, string and date.
+NOT_REAL = ["complex64", "complex128", "bool", "object", "<U3", "datetime64[D]"]
+
+
+def not_real(dtype):
+    """Four values as a one dimensional array of `dtype`, one of NOT_REAL,
+    the first of them a complex value with an imaginary part where `dtype` is
+    complex."""
+    import numpy as np
+    if dtype == "bool":
+        return np.array([True, False, True, True])
+    if dtype == "object":
+        return np.array([0.1, 0.2, 0.3, 0.4], dtype=object)
+    if dtype == "<U3":
+        return np.array(["0.1", "0.2", "0.3", "0.4"], dtype=dtype)
+    if dtype == "datetime64[D]":
+        return np.arange(1, 5).astype(dtype)
+    return np.array([0.1 + 1j, 0.2, 0.3, 0.4], dtype=dtype)
+
+
+# The NumPy complex types, each a subclass of numpy.complexfloating, whose
+# values Python's float protocol reads by their real part where it refuses a
+# Python complex.
+NUMPY_COMPLEX = ["complex64", "complex128", "clongdouble"]
+
+
+def refusal(call):
+    """The class and the words of the exception `call` raises, which must
+    raise one and give no warning."""
+    import warnings
+    import pytest
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(Exception) as raised:
+            call()
+    assert caught == [], [str(warning.message) for warning in caught]
+    return type(raised.value), str(raised.value)
+
+
+def as_python_complex_is(words, value):
+    """`words`, a refusal of a Python complex, as it reads for `value`, a
+    NumPy complex value: naming its type by its module and its qualified name
+    where Python's float protocol names a type, and by its name where a
+    sparse declaration names one."""
+    kind = type(value)
+    return (words.replace("not complex", f"not {kind.__module__}.{kind.__qualname__}")
+            .replace("of type complex,", f"of type {kind.__name__},"))

@@ -54,7 +54,7 @@ mod query;
 
 use crate::conversion::{
     batch_hits_to_python, count, count_if_given, hits_to_python, python_dict_to_value_map,
-    value_map_to_python,
+    value_map_to_python, Real32,
 };
 use crate::durability::parse_durability;
 use crate::PyEngineError;
@@ -72,11 +72,7 @@ use zeusdb_vector_hnsw::{
     QueryHits, Recovery, SparseHalf,
 };
 
-/// `skip_from_py_object` because nothing extracts an `AddResult`. It is the
-/// return type of `add` and appears in no argument position, in this crate or
-/// in the Python layer. PyO3 0.29 derives `FromPyObject` for a `#[pyclass]`
-/// that is `Clone` and warns that the derive becomes opt-in, so the choice has
-/// to be stated. Opting in would generate an extraction path no caller reaches.
+/// The result of one call of `add`.
 ///
 /// It lives in the binding rather than beside the operation that produces it,
 /// because it is a Python class: its five attributes and three methods are
@@ -84,7 +80,7 @@ use zeusdb_vector_hnsw::{
 /// index returns is [`Added`], the same five values as owned Rust, and the
 /// conversion below is the whole of the difference.
 #[derive(Debug, Clone)]
-#[pyclass(skip_from_py_object)]
+#[pyclass]
 pub struct AddResult {
     #[pyo3(get)]
     pub total_inserted: usize,
@@ -623,6 +619,11 @@ impl HNSWIndex {
     /// or underflows a float32 is normalized in float64 and stored at unit
     /// length.
     ///
+    /// A record whose vector or sparse weights are an array of a dtype other
+    /// than an integer or floating one, such as a complex, boolean or object
+    /// array, is counted and named the same way, before any of its values is
+    /// read.
+    ///
     /// Every shape reads a record's metadata entry the same way. A dict is
     /// the record's metadata, a string is kept under `text`, any other value
     /// is kept under `value`, and `None` is no metadata. A value is None, a
@@ -813,10 +814,13 @@ impl HNSWIndex {
     /// or a batch, as a list of lists or a two dimensional array. An empty
     /// list, tuple or one dimensional array raises `ValueError` as an empty
     /// search vector, and a two dimensional array with no rows as an empty
-    /// batch. Under `l2`, `dot` or `l1` a query whose Euclidean norm passes
-    /// 2^62 raises `ValueError` naming its norm and the bound, alone or in a
-    /// batch. `top_k`, `ef_search` and `rerank` are Python integers, and a
-    /// negative one raises `ValueError` naming it.
+    /// batch. An array of a dtype other than an integer or floating one,
+    /// such as a complex, boolean or object array, raises `TypeError` as the
+    /// query, as the batch or as a vector of a batch, before any of its
+    /// values is read. Under `l2`, `dot` or `l1` a query whose Euclidean norm
+    /// passes 2^62 raises `ValueError` naming its norm and the bound, alone
+    /// or in a batch. `top_k`, `ef_search` and `rerank` are Python integers,
+    /// and a negative one raises `ValueError` naming it.
     // The argument list is the Python signature, so it is not free to be
     // bundled the way the internal batch paths bundle theirs.
     #[allow(clippy::too_many_arguments)]
@@ -868,7 +872,7 @@ impl HNSWIndex {
             //
             // # Why `cast` runs before `extract`
             //
-            // `extract::<Vec<Vec<f32>>>` succeeds on a 2-D NumPy array, because an
+            // `extract::<Vec<Vec<Real32>>>` succeeds on a 2-D NumPy array, because an
             // array satisfies the sequence protocol and each row satisfies it in
             // turn. Tried first, it therefore consumed exactly the input the
             // zero-copy arm below it was written for, and that arm was unreachable
@@ -926,7 +930,12 @@ impl HNSWIndex {
                     "Starting NumPy batch search"
                 );
                 Queries::Batch(batch)
-            } else if let Ok(list_vec) = vector.extract::<Vec<Vec<f32>>>() {
+            } else if let Some(refused) = input::unreal_query(&vector) {
+                // An array of a dtype that does not hold real numbers, as the
+                // query, the batch or a vector of a batch, is refused before
+                // any value is read; see `input::unreal_query`.
+                return Err(refused.into());
+            } else if let Ok(list_vec) = vector.extract::<Vec<Vec<Real32>>>().map(Real32::rows) {
                 // Format: List of vectors [[0.1, 0.2], [0.3, 0.4]]
 
                 // An empty list, tuple or one dimensional array extracts as a
@@ -992,7 +1001,7 @@ impl HNSWIndex {
                         .map(|&value| value as f32)
                         .collect()
                 } else {
-                    vector.extract::<Vec<f32>>()?
+                    Real32::values(vector.extract::<Vec<Real32>>()?)
                 };
 
                 // The width and value checks, then the processing every stored
@@ -1106,7 +1115,12 @@ impl HNSWIndex {
     /// the page.
     ///
     /// `top_k`, `fetch` and an arm's `ef_search` and `rerank` are Python
-    /// integers, and a negative one raises `ValueError` naming it.
+    /// integers, and a negative one raises `ValueError` naming it. A dense
+    /// arm's vector given as an array of a dtype other than an integer or
+    /// floating one, such as a complex, boolean or object array, raises
+    /// `TypeError`, and a sparse arm's weights given as one raise
+    /// `ValueError`, as a malformed sparse vector does, each before any of
+    /// its values is read.
     #[pyo3(signature = (arms, filter=None, top_k=10, fetch=None, fusion=None))]
     #[instrument(level = "debug", skip(self, py, arms, filter, fusion), fields(
         top_k = top_k,

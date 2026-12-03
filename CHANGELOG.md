@@ -53,6 +53,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **A directory an earlier release saved under a space name that leads outside it opens and reads as before.** Every save, checkpoint, `journal_to()` and `backup()` of it is refused before it writes anything, and a load that would write it opens it read only.
 
+- **`search()`, `query()`, `explain()` and `add()` refuse an array of a dtype other than an integer or floating one as a vector or as sparse weights, before they read any of its values**, where they read a complex array by its real parts, with NumPy's `ComplexWarning` for each value, and a boolean array, or an object array of numbers, as numbers. `search()` and a dense arm raise `TypeError`, a sparse arm raises `ValueError`, and `add()` names the record in `errors`. A NumPy complex number given as an item of a list, a tuple or another sequence read as a vector or as sparse weights, as the `k` of a fusion, or as a value of a sparse declaration of `create()`, such as BM25's `k1` and `b`, is refused as a Python `complex` is refused there, where it was read by its real part.
+
+### Internal
+
+- **The `pyo3` crate moves to 0.30.1 and the `numpy` crate to 0.30.0.** The move changes no exception class, message or result and no saved byte. A function of the extension, such as `init_logging`, has the module as its `__self__`, and Python's garbage collector tracks each `HNSWIndex` and `AddResult`.
+
 ## [0.14.0] - 2026-11-28
 
 ### Added
