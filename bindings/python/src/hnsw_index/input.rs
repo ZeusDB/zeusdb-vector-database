@@ -44,7 +44,7 @@
 //! found before the record takes a generated id.
 
 use super::HNSWIndex;
-use crate::conversion::{metadata_value, python_dict_to_value_map};
+use crate::conversion::{metadata_value, python_dict_to_value_map, Real, Real32};
 use crate::PyEngineError;
 use numpy::{
     PyArray, PyArray1, PyArray2, PyArrayDescrMethods, PyArrayMethods, PyReadonlyArray2,
@@ -173,9 +173,19 @@ pub(super) fn extract_sparse_vector(value: &Bound<PyAny>) -> Result<SparseVector
             })
         })
         .collect::<Result<Vec<u32>, String>>()?;
-    let given: Vec<f64> = values
+    // Weights given as an array of a dtype that does not hold real numbers
+    // are refused before any is read; see `unreal_dtype`.
+    if let Some(dtype) = unreal_dtype(&values) {
+        return Err(format!(
+            "'sparse' values must be a list of numbers or a one dimensional array of an \
+             integer or floating dtype, got an array of dtype {}",
+            dtype
+        ));
+    }
+    let given: Vec<Real> = values
         .extract()
         .map_err(|_| "'sparse' values must be a list of numbers".to_string())?;
+    let given = Real::values(given);
     let values = narrowed_finite(&given).map_err(|(index, given, held)| {
         format!(
             "'sparse' value at index {} is {:e}, which a float32 holds as {}",
@@ -356,6 +366,83 @@ fn in_native_order<'py>(array: &Bound<'py, PyUntypedArray>) -> PyResult<Bound<'p
     let native = dtype.call_method1(pyo3::intern!(py, "newbyteorder"), ("=",))?;
     py.import(pyo3::intern!(py, "numpy"))?
         .call_method1(pyo3::intern!(py, "ascontiguousarray"), (array, native))
+}
+
+/// The dtype of `value`, as NumPy writes it, where `value` is an array whose
+/// dtype does not hold real numbers, and `None` where it is no array or its
+/// dtype does.
+///
+/// The dtypes that hold real numbers are the signed and the unsigned integer
+/// dtypes and the floating point dtypes, of any width and in either byte
+/// order. An array of any other dtype, complex, boolean, object, bytes,
+/// string, date, time span, structured or one another library defines, is
+/// refused wherever `add`, `search`, `query` and `explain` read a vector or
+/// sparse weights, before any of its values is read. An array these read
+/// other than in place is read value by value through Python's float
+/// protocol, which reads a NumPy complex value by its real part.
+pub(super) fn unreal_dtype(value: &Bound<PyAny>) -> Option<String> {
+    let dtype = value.cast::<PyUntypedArray>().ok()?.dtype();
+    match dtype.kind() {
+        b'i' | b'u' | b'f' => None,
+        _ => Some(dtype.to_string()),
+    }
+}
+
+/// The refusal of `vector`, the query `search` takes, where it is an array
+/// whose dtype does not hold real numbers, or a list or a tuple of vectors
+/// one of which is such an array, named by its position; see
+/// [`unreal_dtype`].
+pub(super) fn unreal_query(vector: &Bound<PyAny>) -> Option<PyErr> {
+    if let Some(dtype) = unreal_dtype(vector) {
+        return Some(PyErr::new::<pyo3::exceptions::PyTypeError, _>(format!(
+            "search expected 'vector' to be an array of an integer or floating dtype, got an \
+             array of dtype {}",
+            dtype
+        )));
+    }
+    let row = if let Ok(list) = vector.cast::<PyList>() {
+        unreal_row(list.iter())
+    } else if let Ok(tuple) = vector.cast::<PyTuple>() {
+        unreal_row(tuple.iter())
+    } else {
+        None
+    };
+    row.map(|(position, dtype)| {
+        PyErr::new::<pyo3::exceptions::PyTypeError, _>(format!(
+            "search expected vector {} of the batch to be an array of an integer or floating \
+             dtype, got an array of dtype {}",
+            position, dtype
+        ))
+    })
+}
+
+/// The position and the dtype of the first of `items`, the items of a list
+/// or a tuple, that is an array of one or more dimensions whose dtype does
+/// not hold real numbers, where the first item is a list, a tuple or an array
+/// of one or more dimensions, so that the items are the vectors of a batch.
+/// Where the first item is none of these, the items are the values of one
+/// vector, each read as a number, and none is read as a vector.
+fn unreal_row<'py>(items: impl Iterator<Item = Bound<'py, PyAny>>) -> Option<(usize, String)> {
+    let mut items = items.peekable();
+    if !items.peek().is_some_and(stands_as_a_row) {
+        return None;
+    }
+    items.enumerate().find_map(|(position, item)| {
+        if !stands_as_a_row(&item) {
+            return None;
+        }
+        unreal_dtype(&item).map(|dtype| (position, dtype))
+    })
+}
+
+/// Whether `item` of a list or a tuple can be one vector of a batch: a list,
+/// a tuple or an array of one or more dimensions.
+fn stands_as_a_row(item: &Bound<PyAny>) -> bool {
+    item.is_instance_of::<PyList>()
+        || item.is_instance_of::<PyTuple>()
+        || item
+            .cast::<PyUntypedArray>()
+            .is_ok_and(|array| array.ndim() > 0)
 }
 
 /// Every value of `values` narrowed to `f32`, the rounding `extract::<f32>`
@@ -1201,13 +1288,25 @@ impl HNSWIndex {
         } else if let Ok(list) = data.cast::<PyList>() {
             list.iter()
                 .map(|item| {
-                    item.extract::<f32>()
+                    item.extract::<Real32>()
+                        .map(|Real32(value)| value)
                         .map_err(|e| format!("List item error: {}", e))
                 })
                 .collect::<Result<Vec<f32>, String>>()?
         } else {
-            data.extract::<Vec<f32>>()
-                .map_err(|e| format!("Vector extraction error: {}", e))?
+            // An array of a dtype that does not hold real numbers is refused
+            // before any value is read; see `unreal_dtype`.
+            if let Some(dtype) = unreal_dtype(data) {
+                return Err(format!(
+                    "TypeError: the vector is an array of dtype {}, and a vector holds real \
+                     numbers, so convert it to an array of an integer or floating dtype.",
+                    dtype
+                ));
+            }
+            Real32::values(
+                data.extract::<Vec<Real32>>()
+                    .map_err(|e| format!("Vector extraction error: {}", e))?,
+            )
         };
 
         if vector.is_empty() {

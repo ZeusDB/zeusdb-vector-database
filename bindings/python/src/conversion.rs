@@ -10,7 +10,8 @@
 
 use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyFloat, PyList, PyString};
+use pyo3::sync::PyOnceLock;
+use pyo3::types::{PyDict, PyFloat, PyInt, PyList, PyString, PyType};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use zeusdb_vector_core::Error;
@@ -33,6 +34,82 @@ pub(crate) fn count_if_given(
     name: &'static str,
 ) -> Result<Option<usize>, Error> {
     value.map(|value| count(value, name)).transpose()
+}
+
+/// A number a caller gives where the binding reads one through Python's
+/// float protocol, read as `f64` extraction reads it, with a NumPy complex
+/// number refused as that protocol refuses Python's own `complex`; see
+/// [`refuse_numpy_complex`].
+pub(crate) struct Real(pub(crate) f64);
+
+impl Real {
+    /// The numbers of `read`.
+    pub(crate) fn values(read: Vec<Real>) -> Vec<f64> {
+        read.into_iter().map(|Real(value)| value).collect()
+    }
+}
+
+impl<'a, 'py> FromPyObject<'a, 'py> for Real {
+    type Error = PyErr;
+
+    fn extract(obj: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        refuse_numpy_complex(&obj)?;
+        f64::extract(obj).map(Real)
+    }
+}
+
+/// [`Real`] narrowed to `f32`, as `f32` extraction narrows the `f64` it
+/// reads.
+pub(crate) struct Real32(pub(crate) f32);
+
+impl Real32 {
+    /// The numbers of `read`.
+    pub(crate) fn values(read: Vec<Real32>) -> Vec<f32> {
+        read.into_iter().map(|Real32(value)| value).collect()
+    }
+
+    /// The numbers of each vector of `read`.
+    pub(crate) fn rows(read: Vec<Vec<Real32>>) -> Vec<Vec<f32>> {
+        read.into_iter().map(Real32::values).collect()
+    }
+}
+
+impl<'a, 'py> FromPyObject<'a, 'py> for Real32 {
+    type Error = PyErr;
+
+    fn extract(obj: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        refuse_numpy_complex(&obj)?;
+        f32::extract(obj).map(Real32)
+    }
+}
+
+/// The refusal of `value` where it is a NumPy complex number, an instance of
+/// `numpy.complexfloating`, in the words Python's float protocol refuses its
+/// own `complex` in, naming the value's type by its module and its qualified
+/// name, which for NumPy's types is the name that protocol gives, such as
+/// `must be real number, not numpy.complex128`.
+///
+/// That protocol, `PyFloat_AsDouble`, refuses a Python `complex` and reads a
+/// NumPy complex number by its real part with NumPy's `ComplexWarning`. A
+/// place that reads a number through [`Real`] or [`Real32`] therefore
+/// refuses a NumPy complex number where it refuses a Python `complex`, in
+/// the same words with the NumPy type's name. A Python `float` or `int` is
+/// passed on after the test of its exact type, and any other value after the
+/// test of its type against `numpy.complexfloating`.
+fn refuse_numpy_complex(value: &Bound<PyAny>) -> PyResult<()> {
+    if value.is_exact_instance_of::<PyFloat>() || value.is_exact_instance_of::<PyInt>() {
+        return Ok(());
+    }
+    static COMPLEX: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+    let complex = COMPLEX.import(value.py(), "numpy", "complexfloating")?;
+    let kind = value.get_type();
+    if kind.is_subclass(complex.as_any())? {
+        return Err(PyErr::new::<pyo3::exceptions::PyTypeError, _>(format!(
+            "must be real number, not {}",
+            kind.fully_qualified_name()?
+        )));
+    }
+    Ok(())
 }
 
 /// How deeply a Python object may nest on the way in.
@@ -107,11 +184,13 @@ pub(crate) fn metadata_value(py_obj: &Bound<PyAny>) -> PyResult<Value> {
 /// integer arm because Python's `bool` extracts as an integer, and the integer
 /// arm comes before the float arm so a whole number stays exact rather than
 /// becoming an f64. A value with a float value, as a `Decimal` or a `numpy`
-/// float has, is read by that value. A value the parser could read only as
-/// something it is not is refused here with `ValueError`, naming where it
-/// sits: an integer outside -2^63 to 2^63 - 1, a float that is not finite,
-/// and a value of a type none of the arms reads. A `str` holding a lone
-/// surrogate keeps its own characters, with what UTF-8 cannot encode
+/// float has, is read by that value through [`Real`], and a NumPy complex
+/// number, whose float value is its real part, is a value of a type none of
+/// the arms reads, as a Python `complex` is. A value the parser could read
+/// only as something it is not is refused here with `ValueError`, naming
+/// where it sits: an integer outside -2^63 to 2^63 - 1, a float that is not
+/// finite, and a value of a type none of the arms reads. A `str` holding a
+/// lone surrogate keeps its own characters, with what UTF-8 cannot encode
 /// replaced, for the parser to refuse.
 pub(crate) fn python_object_to_value(py_obj: &Bound<PyAny>, place: &[&str]) -> PyResult<Value> {
     convert_value(py_obj, 1, Rule::Declaration).map_err(|refused| {
@@ -415,7 +494,7 @@ fn convert_value(py_obj: &Bound<PyAny>, depth: usize, rule: Rule) -> Result<Valu
             }
         }
         Rule::Declaration => {
-            if let Ok(f) = py_obj.extract::<f64>() {
+            if let Ok(Real(f)) = py_obj.extract::<Real>() {
                 return float_value(py_obj, f, rule);
             }
         }

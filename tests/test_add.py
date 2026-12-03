@@ -6,11 +6,13 @@ import fractions
 import gc
 import math
 import numbers
+import warnings
 
 import numpy as np
 import pytest
 from zeusdb_vector_database import VectorDatabase
-from helpers import assert_vectors_close, layouts, vector_layouts
+from helpers import (NOT_REAL, NUMPY_COMPLEX, as_python_complex_is, assert_vectors_close,
+                     layouts, not_real, vector_layouts)
 
 # ------------------------------------------------------------
 # Test 3: Format 1 - Single Object
@@ -1244,6 +1246,117 @@ def test_a_one_dimensional_array_is_read_by_its_values_whatever_its_layout(dtype
             assert added.is_success(), (name, shape, added.errors)
             [stored] = index.get_records(added.ids, return_vector=True)
             assert stored["vector"] == values, (name, shape)
+
+
+# ------------------------------------------------------------
+# A record whose array holds no real numbers is refused
+# ------------------------------------------------------------
+def add_in_shape(index, shape, vector, good):
+    """Add `vector` as the record of id `x` in the shape named, between two
+    records of `good` where the shape holds more than one record."""
+    if shape == "single object":
+        return index.add({"id": "x", "values": vector})
+    if shape == "list of records":
+        return index.add([{"id": "a", "values": good}, {"id": "x", "vector": vector},
+                          {"id": "b", "values": good}])
+    if shape == "list batch":
+        return index.add({"ids": ["a", "x", "b"], "vectors": [good, vector, good]})
+    if shape == "bare":
+        return index.add(vector)
+    return index.add([good, vector, good])
+
+
+@pytest.mark.parametrize("dtype", NOT_REAL)
+def test_a_record_whose_vector_or_sparse_weights_hold_no_real_numbers_is_refused(dtype):
+    """add() names in errors a record whose vector or sparse weights are an
+    array of a dtype other than an integer or floating one, in every shape
+    that takes one vector, before it reads any of its values, and inserts the
+    records around it."""
+    good = [0.1, 0.2, 0.3, 0.4]
+    vector = not_real(dtype)
+    words = (f"TypeError: the vector is an array of dtype {vector.dtype}, and a vector "
+             f"holds real numbers, so convert it to an array of an integer or floating dtype.")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        for shape, label, inserted in (("single object", "Vector x", 0),
+                                       ("list of records", "Vector x", 2),
+                                       ("list batch", "Vector x", 2),
+                                       ("bare", "Single vector error", 0),
+                                       ("list of vectors", "Item 1", 2)):
+            index = VectorDatabase().create("hnsw", dim=4, space="l2", expected_size=10)
+            added = add_in_shape(index, shape, vector, good)
+            assert added.errors == [f"{label}: {words}"], shape
+            assert added.total_inserted == len(index) == inserted, shape
+        index = VectorDatabase().create("hnsw", dim=4, space="l2", expected_size=10,
+                                        sparse={"name": "terms"})
+        added = index.add([{"id": "a", "values": good, "sparse": {"dims": [1], "values": [1.0]}},
+                           {"id": "x", "values": good,
+                            "sparse": {"dims": [1, 2, 3, 4], "values": vector}}])
+        assert added.errors == [
+            f"Vector x: 'sparse' values must be a list of numbers or a one dimensional array "
+            f"of an integer or floating dtype, got an array of dtype {vector.dtype}"]
+        assert added.ids == ["a"]
+    assert caught == []
+
+
+@pytest.mark.parametrize("dtype", ["int8", "int64", "uint64", "float16"])
+def test_a_record_whose_vector_is_an_array_of_any_integer_or_floating_dtype_is_stored(dtype):
+    """add() stores a record whose vector is an array of an integer or
+    floating dtype of any width as its values, in every shape that takes one
+    vector, and takes such an array as sparse weights."""
+    values = [1.0, 2.0, 3.0, 4.0]
+    for shape in ("single object", "list of records", "list batch", "bare", "list of vectors"):
+        index = VectorDatabase().create("hnsw", dim=4, space="l2", expected_size=10)
+        added = add_in_shape(index, shape, np.array(values).astype(dtype), values)
+        assert added.is_success(), (shape, added.errors)
+        for stored in index.get_records(added.ids, return_vector=True):
+            assert stored["vector"] == values, shape
+    index = VectorDatabase().create("hnsw", dim=4, space="l2", expected_size=10,
+                                    sparse={"name": "terms"})
+    added = index.add([{"id": "x", "values": values,
+                        "sparse": {"dims": [1, 2], "values": np.array([1, 2]).astype(dtype)}}])
+    assert added.is_success(), added.errors
+
+
+# ------------------------------------------------------------
+# A NumPy complex value in a record is refused as a Python complex is
+# ------------------------------------------------------------
+@pytest.mark.parametrize("numpy_complex", NUMPY_COMPLEX)
+def test_a_numpy_complex_value_in_a_record_is_refused_as_a_python_complex_is(numpy_complex):
+    """add() names in errors a record whose vector or sparse weights hold a
+    NumPy complex value as an item of a list or a tuple, in every shape, in
+    the words it names a record holding a Python complex in, naming the NumPy
+    type, and inserts the records around it."""
+    good = [0.1, 0.2, 0.3, 0.4]
+    given = getattr(np, numpy_complex)(1.5 + 1j)
+
+    def outcomes(value):
+        """What add() gives each shape with `value` as the first item of a
+        record's vector, as a list where the shape takes one and as a tuple,
+        and as the first item of a record's sparse weights."""
+        found = []
+        for vector in ([value, 0.2, 0.3, 0.4], (value, 0.2, 0.3, 0.4)):
+            for shape in ("single object", "list of records", "list batch", "bare",
+                          "list of vectors"):
+                if shape == "bare" and isinstance(vector, list):
+                    continue
+                index = VectorDatabase().create("hnsw", dim=4, space="l2", expected_size=10)
+                added = add_in_shape(index, shape, vector, good)
+                found.append((shape, added.errors, len(index)))
+        index = VectorDatabase().create("hnsw", dim=4, space="l2", expected_size=10,
+                                        sparse={"name": "terms"})
+        added = index.add([{"id": "a", "values": good, "sparse": {"dims": [1], "values": [1.0]}},
+                           {"id": "x", "values": good,
+                            "sparse": {"dims": [1, 2], "values": [value, 1.0]}}])
+        found.append(("sparse weights", added.errors, len(index)))
+        return found
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        python, numpy_given = outcomes(1.5 + 1j), outcomes(given)
+    assert numpy_given == [(shape, [as_python_complex_is(error, given) for error in errors], count)
+                           for shape, errors, count in python]
+    assert caught == []
 
 
 # ------------------------------------------------------------

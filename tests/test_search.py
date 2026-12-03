@@ -1,12 +1,15 @@
 """Single vector and batch search, ranking, distance metrics and search edge cases."""
 
+import collections
 import json
 
 import pytest
 import struct
+import warnings
 
 import numpy as np
-from helpers import artefact_digest, layouts, vector_layouts
+from helpers import (NOT_REAL, NUMPY_COMPLEX, artefact_digest, as_python_complex_is, layouts,
+                     not_real, refusal, vector_layouts)
 from zeusdb_vector_database import VectorDatabase
 
 # ------------------------------------------------------------
@@ -1425,6 +1428,129 @@ def test_a_one_dimensional_dense_arm_is_read_by_its_values_whatever_its_layout(d
     for name, vector in vector_layouts(rows[1].astype(dtype)).items():
         assert index.query(arms=[{"vector": vector}], top_k=1) == listed, name
         assert index.explain([{"vector": vector}], top_k=1)["arms"], name
+
+
+# ------------------------------------------------------------
+# An array whose dtype holds no real numbers is refused as a query
+# ------------------------------------------------------------
+@pytest.mark.parametrize("dtype", NOT_REAL)
+def test_an_array_whose_dtype_holds_no_real_numbers_is_refused_as_a_query(dtype):
+    """search(), query() and explain() refuse an array of a dtype other than
+    an integer or floating one, as the query, as a batch, as a vector of a
+    batch, as a dense arm's vector and as a sparse arm's weights, before they
+    read any of its values, so no query runs on the real parts of a complex
+    array."""
+    rows = np.arange(12, dtype=np.float32).reshape(3, 4) + 1
+    index = VectorDatabase().create("hnsw", dim=4, space="l2", expected_size=10,
+                                    sparse={"name": "terms"})
+    assert index.add({"ids": ["a", "b", "c"], "embeddings": rows}).is_success()
+    vector = not_real(dtype)
+    given = f"an array of dtype {vector.dtype}"
+    wanted = "an array of an integer or floating dtype"
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        for query, words in (
+                (vector, f"search expected 'vector' to be {wanted}, got {given}"),
+                (np.stack([vector, vector]), f"search expected 'vector' to be {wanted}, got {given}"),
+                ([rows[0], vector], f"search expected vector 1 of the batch to be {wanted}, got {given}")):
+            with pytest.raises(TypeError) as raised:
+                index.search(query, top_k=1)
+            assert str(raised.value) == words
+        for call in (index.query, index.explain):
+            with pytest.raises(TypeError) as raised:
+                call([{"vector": vector}], top_k=1)
+            assert str(raised.value) == (
+                f"arms[0]['vector'] must be a list of numbers or a one dimensional array of "
+                f"an integer or floating dtype, got {given}")
+            with pytest.raises(ValueError) as raised:
+                call([{"sparse": {"dims": [1, 2, 3, 4], "values": vector}}], top_k=1)
+            assert str(raised.value) == (
+                f"arms[0] 'sparse' values must be a list of numbers or a one dimensional "
+                f"array of an integer or floating dtype, got {given}")
+    assert caught == []
+
+
+@pytest.mark.parametrize("dtype", ["int8", "int64", "uint64", "float16"])
+def test_an_array_of_any_integer_or_floating_dtype_is_read_as_a_query(dtype):
+    """search(), query() and explain() read an array of an integer or
+    floating dtype of any width by its values, as the query, as a batch and
+    as a vector of a batch, and find what the same values as a list find."""
+    rows = np.arange(12, dtype=np.float32).reshape(3, 4) + 1
+    index = VectorDatabase().create("hnsw", dim=4, space="l2", expected_size=10)
+    assert index.add({"ids": ["a", "b", "c"], "embeddings": rows}).is_success()
+    query = rows[1].astype(dtype)
+    page = index.search(query, top_k=1)
+    assert [(hit["id"], hit["score"]) for hit in page] == [("b", 0.0)]
+    for batch in (np.stack([rows[0].astype(dtype), query]), [rows[0], query]):
+        pages = index.search(batch, top_k=1)
+        assert [(page[0]["id"], page[0]["score"]) for page in pages] == [("a", 0.0), ("b", 0.0)]
+    listed = index.query(arms=[{"vector": rows[1].tolist()}], top_k=1)
+    assert index.query(arms=[{"vector": query}], top_k=1) == listed
+    assert index.explain([{"vector": query}], top_k=1)["arms"]
+
+
+# ------------------------------------------------------------
+# A NumPy complex value is refused where a Python complex is
+# ------------------------------------------------------------
+@pytest.mark.parametrize("numpy_complex", NUMPY_COMPLEX)
+def test_a_numpy_complex_value_is_refused_where_a_python_complex_is(numpy_complex):
+    """search(), query() and explain() refuse a NumPy complex value as an
+    item of a list, a tuple or another sequence read as a vector or as sparse
+    weights, and as fusion's k, in each place where they refuse a Python
+    complex, with the same class and words naming the NumPy type, so no
+    query runs on its real part."""
+    rows = np.arange(12, dtype=np.float32).reshape(3, 4) + 1
+    index = VectorDatabase().create("hnsw", dim=4, space="l2", expected_size=10,
+                                    sparse={"name": "terms"})
+    assert index.add({"ids": ["a", "b", "c"], "embeddings": rows}).is_success()
+    given = getattr(np, numpy_complex)(1.5 + 1j)
+    arms = [{"vector": [0.1, 0.2, 0.3, 0.4]}, {"sparse": {"dims": [1], "values": [1.0]}}]
+    calls = (
+        lambda value: index.search([value, 0.2, 0.3, 0.4], top_k=1),
+        lambda value: index.search((value, 0.2, 0.3, 0.4), top_k=1),
+        lambda value: index.search(collections.deque([value, 0.2, 0.3, 0.4]), top_k=1),
+        lambda value: index.search([[value, 0.2, 0.3, 0.4], [0.1, 0.2, 0.3, 0.4]], top_k=1),
+        lambda value: index.query([{"vector": [value, 0.2, 0.3, 0.4]}], top_k=1),
+        lambda value: index.explain([{"vector": [value, 0.2, 0.3, 0.4]}], top_k=1),
+        lambda value: index.query([{"sparse": {"dims": [1, 2], "values": [value, 1.0]}}], top_k=1),
+        lambda value: index.explain([{"sparse": {"dims": [1, 2], "values": [value, 1.0]}}], top_k=1),
+        lambda value: index.query(arms, top_k=1, fusion={"type": "rrf", "k": value}),
+        lambda value: index.explain(arms, top_k=1, fusion={"type": "rrf", "k": value}),
+    )
+    for call in calls:
+        cls, words = refusal(lambda: call(1.5 + 1j))
+        assert refusal(lambda: call(given)) == (cls, as_python_complex_is(words, given))
+
+
+def test_a_numpy_bool_value_is_read_where_a_python_bool_is():
+    """search(), query() and add() read a NumPy bool value as an item of a
+    vector or of sparse weights, and as fusion's k, as they read a Python
+    bool, and a sparse declaration refuses one as it refuses a Python bool."""
+    rows = np.arange(12, dtype=np.float32).reshape(3, 4) + 1
+    index = VectorDatabase().create("hnsw", dim=4, space="l2", expected_size=10,
+                                    sparse={"name": "terms"})
+    assert index.add([{"id": name, "values": row.tolist(), "sparse": {"dims": [1, 2], "values": [1.0, 2.0]}}
+                      for name, row in zip("abc", rows)]).is_success()
+    arms = [{"vector": [0.1, 0.2, 0.3, 0.4]}, {"sparse": {"dims": [1], "values": [1.0]}}]
+    calls = (
+        lambda value: index.search([value, 0.2, 0.3, 0.4], top_k=2),
+        lambda value: index.query([{"vector": [value, 0.2, 0.3, 0.4]}], top_k=2),
+        lambda value: index.query([{"sparse": {"dims": [1, 2], "values": [value, 1.0]}}], top_k=2),
+        lambda value: index.query(arms, top_k=2, fusion={"type": "rrf", "k": value}),
+    )
+    for call in calls:
+        assert call(np.True_) == call(True)
+    stored = []
+    for value in (np.True_, True):
+        held = VectorDatabase().create("hnsw", dim=4, space="l2", expected_size=10)
+        assert held.add({"id": "x", "values": [value, 0.2, 0.3, 0.4]}).is_success()
+        stored.append(held.get_records("x", return_vector=True)[0]["vector"])
+    assert stored[0] == stored[1]
+
+    def declared(value):
+        return lambda: VectorDatabase().create(
+            "hnsw", dim=4, sparse={"name": "terms", "weighting": {"type": "bm25", "k1": value}})
+    assert refusal(declared(np.True_)) == refusal(declared(True))
 
 
 # ------------------------------------------------------------

@@ -10,7 +10,9 @@
 
 use super::input::extract_sparse_vector;
 use super::HNSWIndex;
-use crate::conversion::{count_if_given, python_dict_to_value_map, value_map_to_python};
+use crate::conversion::{
+    count_if_given, python_dict_to_value_map, value_map_to_python, Real, Real32,
+};
 use crate::PyEngineError;
 use numpy::{PyArray1, PyArrayMethods};
 use pyo3::prelude::*;
@@ -293,13 +295,25 @@ fn dense_vector(value: &Bound<PyAny>, position: usize) -> Result<Vec<f32>, PyEng
             .map(|&component| component as f32)
             .collect());
     }
-    value.extract::<Vec<f32>>().map_err(|_| {
-        type_error(format!(
-            "arms[{}]['vector'] must be a list of numbers or a one dimensional array, got {}",
-            position,
-            type_name(value)
-        ))
-    })
+    // An array of a dtype that does not hold real numbers is refused before
+    // any value is read; see `input::unreal_dtype`.
+    if let Some(dtype) = super::input::unreal_dtype(value) {
+        return Err(type_error(format!(
+            "arms[{}]['vector'] must be a list of numbers or a one dimensional array of an \
+             integer or floating dtype, got an array of dtype {}",
+            position, dtype
+        )));
+    }
+    value
+        .extract::<Vec<Real32>>()
+        .map(Real32::values)
+        .map_err(|_| {
+            type_error(format!(
+                "arms[{}]['vector'] must be a list of numbers or a one dimensional array, got {}",
+                position,
+                type_name(value)
+            ))
+        })
 }
 
 /// The corpus a term's rarity is measured over: the admitted records, which
@@ -349,7 +363,7 @@ fn parse_fusion(value: Option<&Bound<PyAny>>) -> Result<Fusion, PyEngineError> {
             .extract::<String>()
             .map_err(|_| type_error("fusion['type'] must be a str".to_string()))?;
         let k = present(dict, "k")?
-            .map(|k| k.extract::<f64>())
+            .map(|k| k.extract::<Real>().map(|Real(k)| k))
             .transpose()
             .map_err(|_| type_error("fusion['k'] must be a number".to_string()))?
             .map(|k| {
