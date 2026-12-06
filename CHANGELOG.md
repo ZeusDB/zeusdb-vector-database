@@ -59,6 +59,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **The `pyo3` crate moves to 0.30.1 and the `numpy` crate to 0.30.0.** The move changes no exception class, message or result and no saved byte. A function of the extension, such as `init_logging`, has the module as its `__self__`, and Python's garbage collector tracks each `HNSWIndex` and `AddResult`.
 
+- **The release builds the wheels and the source distribution with maturin 1.16.0.** The file name and the `WHEEL` file of each manylinux wheel list its two platform tags in sorted order, `manylinux2014` before `manylinux_2_17`, and they are the same two tags.
+
 ## [0.14.0] - 2026-11-28
 
 ### Added

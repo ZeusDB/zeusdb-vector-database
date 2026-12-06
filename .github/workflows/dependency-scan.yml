@@ -57,8 +57,8 @@ permissions:
 env:
   # cargo-deny, and the SHA-256 GitHub publishes for its
   # x86_64-unknown-linux-musl archive at that version.
-  PINNED_CARGO_DENY_VERSION: "0.21.0"
-  PINNED_CARGO_DENY_SHA256_LINUX: a2170b854ff697e79e39c4c538981c9c1bdd803addbae6719a4cb66b4585a903
+  PINNED_CARGO_DENY_VERSION: "0.22.3"
+  PINNED_CARGO_DENY_SHA256_LINUX: f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
 
 jobs:
   cargo-deny:
@@ -94,10 +94,10 @@ jobs:
 
       - name: Scan for advisories
         continue-on-error: true
-        # --format sarif makes the pinned cargo-deny exit 0 on a finding.
-        # continue-on-error is here so that a version exiting otherwise does
-        # not alter the outcome. The next step catches the case this hides,
-        # being cargo-deny not running at all.
+        # cargo-deny exits non-zero on a finding under --format sarif, as it
+        # does under every other format. continue-on-error keeps that exit
+        # from failing the job, so the steps below still run. The next step
+        # catches the case this hides, being cargo-deny not running at all.
         #
         # --locked, as every other cargo step in this project passes it, so the
         # scan reads the tree a release would build.
@@ -145,8 +145,8 @@ jobs:
 
       - name: Check licences, bans and sources
         # Last, so the report above reaches the Security tab whatever this does.
-        # Human format on purpose, because --format sarif exits 0 on a finding
-        # and this pass has to fail on one.
+        # Human format on purpose, since this pass reports to the job's log
+        # and not to code scanning. Its errors fail the step, and so the job.
         run: |
           cargo deny \
             --all-features \
