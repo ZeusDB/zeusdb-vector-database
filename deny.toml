@@ -32,6 +32,9 @@ version = 2
 # A yanked release is a finding. A yanked version stays downloadable and
 # --locked still resolves it.
 yanked = "deny"
+# An unmaintained crate is a finding wherever it stands in the tree, and
+# not only where a workspace crate depends on it directly.
+unmaintained = "all"
 
 # An entry here removes the finding from the SARIF report altogether rather
 # than downgrading it, so an entry states why it is ignored and what would
