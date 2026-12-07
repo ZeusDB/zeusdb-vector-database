@@ -128,8 +128,8 @@ def test_metadata_is_compact_and_names_the_records_holding_a_field(tmp_path):
 
 def test_quantization_json_carries_no_derived_fields(tmp_path):
     """quantization.json carries no memory_stats and no pq_config, and the
-    manifest no compression_info. A file still holding the two is read with
-    both ignored."""
+    manifest no compression_info. A file holding the two is read with both
+    ignored."""
     index = build(1100, PQ_ONLY)
     path = tmp_path / "pq.zdb"
     index.save(str(path))

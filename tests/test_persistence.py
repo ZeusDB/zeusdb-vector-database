@@ -57,8 +57,7 @@ def test_persistence_quantized_index(tmp_path):
     add_res = index.add({"vectors": vectors.tolist(), "ids": ids})
     assert add_res.is_success()
     # Both hold once training has run: the quantizer is trained and the graph
-    # has been rebuilt onto the codes. This was a disjunction, which pinned
-    # neither state.
+    # has been rebuilt onto the codes.
     assert index.can_use_quantization()
     assert index.is_quantized()
 
@@ -68,7 +67,7 @@ def test_persistence_quantized_index(tmp_path):
 
     loaded = vdb.load(str(save_dir))
     # A quantized index loads back quantized rather than in a state that merely
-    # could be. Same disjunction, same reason for collapsing it.
+    # could be.
     assert loaded.can_use_quantization()
     assert loaded.is_quantized()
     assert loaded.get_storage_mode() == "quantized_active"
@@ -79,7 +78,7 @@ def test_persistence_quantized_index(tmp_path):
     assert len(results) == 5
 
 # ------------------------------------------------------------
-# Shared fixtures for the ported persistence coverage
+# Shared fixtures for the persistence coverage
 # ------------------------------------------------------------
 # A local Generator keeps the draws reproducible without touching the global
 # numpy random state, so these tests cannot perturb any other test.
@@ -97,9 +96,10 @@ def _normalize(vector):
 def _pq_config(storage_mode):
     # dim 8 over 4 subvectors is 8x compression, below the 50x threshold in
     # _check_memory_usage, so no compression warning is emitted. The
-    # quantized_with_raw mode warns unconditionally and that is asserted where
-    # it is used. quantized_only warns that it cannot repay its fixed cost at
-    # these sizes, which is true and is asserted in test_quantization_training.py.
+    # quantized_with_raw mode warns unless expected_size is declared below
+    # training_size, and that is asserted where it is used. quantized_only warns
+    # that it cannot repay its fixed cost at these sizes, which is true and is
+    # asserted in test_quantization_training.py.
     return {
         "type": "pq",
         "subvectors": 4,
@@ -239,8 +239,8 @@ def test_persistence_empty_index(tmp_path):
     index.save(str(save_dir))
     assert save_dir.is_dir()
 
-    # An empty index writes no vectors.bin and no graph, because there is
-    # nothing to write. The three remaining files are still produced.
+    # An empty index writes no graph, because there is nothing to write. The
+    # three remaining files are still produced.
     written = sorted(p.name for p in save_dir.glob("*"))
     assert written == ["config.json", "manifest.json", "mappings.bin", "metadata.json"]
 
@@ -402,10 +402,8 @@ def test_persistence_manifest_and_file_inventory(tmp_path):
     index.save(str(save_dir))
 
     on_disk = sorted(p.name for p in save_dir.glob("*"))
-    # One graph file rather than the two the vendored writer used to leave. The
-    # split existed so the points could be memory mapped, which this build never
-    # asks for, and it meant the topology and the points could disagree. The
-    # graph file holds each record's vector, so no vectors.bin is written.
+    # One graph file, which holds each record's vector, so no vectors.bin is
+    # written.
     assert on_disk == [
         "config.json",
         "hnsw_index.zdbgraph",
@@ -472,16 +470,15 @@ def test_persistence_quantized_with_raw_round_trip(tmp_path):
     """The codebook, the codes and the quantized graph all come back.
 
     The loaded index holds its trained codebook and every stored code, and its
-    graph is rebuilt from those codes rather than from the raw vectors, so
-    is_quantized() is true and the mode reads quantized_active exactly as it
-    did before the save. rebuild_with_quantization() is no longer needed after
-    a load, and calling it anyway is asserted to be a safe no-op.
+    graph is restored from the graph dump, whose rows are those codes rather
+    than the raw vectors, so is_quantized() is true and the mode reads
+    quantized_active exactly as it did before the save.
+    rebuild_with_quantization() is not needed after a load, and calling it
+    anyway is asserted to leave the index quantized with every code kept.
     """
     vdb = VectorDatabase()
-    # The warning used to quote the compression ratio as a memory multiplier,
-    # and this asserted the 8.0x it printed. The ratio between the two storage
-    # modes is a different quantity that depends on the record count, so the
-    # warning no longer quotes one. It now opens by naming what the mode is for.
+    # The warning opens by naming what the mode is for. It quotes no ratio
+    # between the two storage modes, which depends on the record count.
     with pytest.warns(UserWarning,
                       match=r"storage_mode='quantized_with_raw' is the accuracy "
                             r"mode rather than the memory mode"):
@@ -538,8 +535,9 @@ def test_persistence_quantized_with_raw_round_trip(tmp_path):
     assert set(after_by_id) == {"v_0", "v_1050"}
     for vec_id in ("v_0", "v_1050"):
         assert after_by_id[vec_id]["metadata"] == before_by_id[vec_id]["metadata"]
-        # The reconstruction a loaded index returns is the reconstruction the
-        # live index returned, since the codes are restored as written.
+        # The vector a loaded index returns is the raw vector the live index
+        # returned, since this mode keeps every raw vector and vectors.bin
+        # restores it as written.
         assert np.allclose(after_by_id[vec_id]["vector"],
                            before_by_id[vec_id]["vector"], atol=1e-6)
 
@@ -549,7 +547,7 @@ def test_persistence_quantized_with_raw_round_trip(tmp_path):
     assert 0 < len(hits) <= 5
     assert any(h["id"] == "v_0" for h in hits)
 
-    # rebuild_with_quantization is redundant after a load now, and calling it
+    # rebuild_with_quantization is redundant after a load, and calling it
     # anyway must leave the index quantized with nothing lost.
     assert loaded.rebuild_with_quantization() is True
     assert loaded.is_quantized()
@@ -562,11 +560,10 @@ def test_persistence_quantized_with_raw_round_trip(tmp_path):
 def test_persistence_untrained_pq_index(tmp_path):
     """A PQ index saved mid collection resumes where it left off.
 
-    The collected ids are applied after the graph step rather than before it,
-    because the fallback rebuild re-adds every record through add(overwrite=true)
-    and the removal half of that strips each id from the collection. The reloaded
-    index also gets a PQ instance even though nothing is trained yet, without
-    which the training trigger could never fire again.
+    The collected ids are applied after the graph step, and the threshold flag
+    of an untrained index is recomputed from them. The reloaded index also
+    gets a PQ instance even though nothing is trained yet, without which the
+    training trigger could never fire again.
     """
     vdb = VectorDatabase()
     index = vdb.create("hnsw", dim=8,
@@ -590,7 +587,8 @@ def test_persistence_untrained_pq_index(tmp_path):
     save_dir = tmp_path / "untrained.zdb"
     index.save(str(save_dir))
 
-    # No centroids and no codes exist yet, so neither file is written.
+    # No centroids exist yet, so no pq_centroids.bin is written, and a save at
+    # 5.0.0 writes no pq_codes.bin.
     on_disk = {p.name for p in save_dir.glob("*")}
     assert "quantization.json" in on_disk
     assert "pq_centroids.bin" not in on_disk
@@ -634,7 +632,7 @@ def test_persistence_untrained_pq_index(tmp_path):
     assert reloaded_info["is_trained"] is False
 
     # Adding the 200 vectors that complete the collection completes training,
-    # and the index reaches the quantized state it could never reach before.
+    # and the index reaches the quantized state.
     assert loaded.add({"ids": [f"w_{i}" for i in range(200)],
                        "embeddings": _sample_vectors(200, 8, seed=99)}).is_success()
     assert loaded.get_training_progress() == 100.0
@@ -679,7 +677,7 @@ def test_persistence_quantized_only_round_trip(quantized_only_saved):
 
     loaded = vdb.load(str(save_dir))
 
-    # Nothing is lost, and the count now agrees with what is stored.
+    # Nothing is lost, and the count agrees with what is stored.
     assert loaded.get_vector_count() == QO_COUNT
     records = loaded.get_records(ids, return_vector=True)
     assert len(records) == QO_COUNT
@@ -697,15 +695,14 @@ def test_persistence_quantized_only_round_trip(quantized_only_saved):
     assert {rid for rid, _ in loaded.list(number=QO_COUNT + 10)} == set(ids)
     assert all(loaded.contains(record_id) for record_id in ids)
 
-    # Per record metadata comes back for the reconstructed records too, which
-    # is where it used to be dropped.
+    # Per record metadata comes back for the reconstructed records too.
     by_id = {r["id"]: r for r in records}
     assert by_id["v_0"]["metadata"] == {"i": 0}
     assert by_id["v_1005"]["metadata"] == {"i": 1005}
     assert by_id["v_1009"]["metadata"] == {"i": 1009}
 
-    # The codebook is restored and the graph is rebuilt from the stored codes,
-    # so quantized search comes back with it.
+    # The codebook is restored and the graph over the stored codes is restored
+    # from the dump, so quantized search comes back with it.
     assert loaded.can_use_quantization()
     assert loaded.is_quantized()
     assert loaded.get_storage_mode() == "quantized_active"
@@ -714,7 +711,7 @@ def test_persistence_quantized_only_round_trip(quantized_only_saved):
     hits = loaded.search(quantized_only_saved["vectors"][1005].tolist(), top_k=5)
     assert any(h["id"] == "v_1005" for h in hits)
 
-    # rebuild_with_quantization is redundant after a load now, and calling it
+    # rebuild_with_quantization is redundant after a load, and calling it
     # anyway must not drop the records that exist only as codes.
     assert loaded.rebuild_with_quantization() is True
     assert loaded.is_quantized()
@@ -735,11 +732,9 @@ def test_persistence_quantized_only_round_trip(quantized_only_saved):
 def test_persistence_vector_count_matches_reality(tmp_path, quantized_only_saved):
     """vector_count is checked against the index that was actually built.
 
-    It is stored in config.json and used to be restored verbatim, so it could
-    report records the directory no longer contained. The count is now derived
-    from the restored data and asserted against the saved value, and a
-    disagreement fails the load rather than producing an index that misreports
-    what it holds.
+    It is stored in config.json, the count derived from the restored data is
+    asserted against the saved value, and a disagreement fails the load rather
+    than producing an index that misreports what it holds.
     """
     vdb = VectorDatabase()
 
@@ -799,10 +794,8 @@ def test_persistence_vector_count_matches_reality(tmp_path, quantized_only_saved
 def test_persistence_rejects_unusable_codebook(tmp_path, quantized_only_saved):
     """A trained index needs its codebook, and a wrong one is worse than none.
 
-    Directories written by 0.3.0 through 0.4.1 contain an all-zero codebook if
-    they were ever saved a second time, because those versions never read
-    pq_centroids.bin back and re-saved the zeros a fresh PQ starts with. Every
-    code in such a directory decodes to the zero vector, so it is refused.
+    A pq_centroids.bin holding an all-zero codebook decodes every code in the
+    directory to the zero vector, so it is refused.
     """
     vdb = VectorDatabase()
 
@@ -816,8 +809,8 @@ def test_persistence_rejects_unusable_codebook(tmp_path, quantized_only_saved):
                        match=r"pq_centroids.bin holds the trained PQ codebook"):
         vdb.load(str(missing))
 
-    # An all-zero codebook of the right shape is the signature of the second
-    # save, and it is what those directories hold today.
+    # An all-zero codebook of the right shape passes the shape check and is
+    # refused as all-zero.
     zeroed = tmp_path / "zero_codebook.zdb"
     shutil.copytree(quantized_only_saved["path"], zeroed)
     zero_bytes = _zero_codebook_bytes(subvectors=4, centroids=256, sub_dim=2)
@@ -843,18 +836,17 @@ def test_persistence_rejects_unusable_codebook(tmp_path, quantized_only_saved):
         vdb.load(str(wrong))
 
 # ------------------------------------------------------------
-# Test 80: Persistence: a directory written in the previous format
+# Test 80: Persistence: a directory written at format 1.0.0
 # ------------------------------------------------------------
 def test_persistence_reads_previous_format(tmp_path, quantized_only_saved):
-    """Format 1.0.0, written by 0.3.0 through 0.4.1, still opens.
+    """A directory at format 1.0.0 opens.
 
-    The fixture is built by saving with this build and then reversing the save
-    side changes since: each code goes into pq_codes.bin and the graph dump is
-    written at version 1, the binary artefacts go into bincode's wire rather
-    than the frame, the index level metadata field leaves config.json, and the
-    manifest declares the format version. Those releases also wrote the
-    training records to vectors.bin for a trained quantized_only index; that
-    file's handling is covered by
+    The fixture is built by saving with this build and then rewriting the
+    directory: each code goes into pq_codes.bin and the graph dump is written
+    at version 1, the binary artefacts go into bincode's wire rather than the
+    frame, the index level metadata field leaves config.json, and the
+    manifest declares the format version. A trained quantized_only directory
+    that carries its training records in vectors.bin is covered by
     test_persistence_drops_raw_vectors_from_an_old_quantized_only_directory,
     which loads a directory that carries one.
     """
@@ -879,8 +871,7 @@ def test_persistence_reads_previous_format(tmp_path, quantized_only_saved):
 
     loaded = vdb.load(str(legacy))
 
-    # Every record comes back, including the ten that the release which wrote
-    # this directory dropped on its own load.
+    # Every record comes back, the ten added after training among them.
     assert loaded.get_vector_count() == QO_COUNT
     assert len(loaded.get_records(quantized_only_saved["ids"])) == QO_COUNT
     assert loaded.can_use_quantization()
@@ -908,20 +899,19 @@ def test_persistence_reads_previous_format(tmp_path, quantized_only_saved):
 def test_persistence_drops_raw_vectors_from_an_old_quantized_only_directory(tmp_path):
     """A directory that carries vectors.bin loads, and the raw vectors go.
 
-    Releases up to 0.4.1 kept the training records at full width under
-    quantized_only and wrote them to vectors.bin, so their directories carry
-    raw vectors this build no longer keeps. The loader drops every raw vector
-    whose record has stored codes, which in an intact directory is all of
-    them, so an old directory sheds its training records on load exactly as a
-    live index sheds them at training. Nothing is lost: the codes are the
-    record, and the count check still passes because the union of raws and
-    codes is unchanged.
+    A trained quantized_only directory that carries vectors.bin holds raw
+    vectors the mode does not keep. The loader drops every raw vector whose
+    record has stored codes, which in an intact directory is all of them, so
+    such a directory sheds its training records on load exactly as a live
+    index sheds them at training. Nothing is lost: the codes are the record,
+    and the count check still passes because the union of raws and codes is
+    unchanged.
 
     The fixture is a quantized_with_raw save written as a 4.0.0 directory,
     whose vectors.bin holds a raw vector for every record alongside full
     codes, relabelled quantized_only in quantization.json. That is a superset
-    of what 0.4.1 wrote for quantized_only, where vectors.bin held the
-    training records alone.
+    of a quantized_only directory whose vectors.bin holds the training
+    records alone.
     """
     vdb = VectorDatabase()
     count = 1100
@@ -979,7 +969,7 @@ def test_persistence_drops_raw_vectors_from_an_old_quantized_only_directory(tmp_
                        / (np.linalg.norm(reconstructed) * np.linalg.norm(raw)))
         assert cosine > 0.90
 
-    # A save after the load writes the new shape, with no vectors.bin.
+    # A save after the load writes no vectors.bin.
     resaved = tmp_path / "resaved.zdb"
     loaded.save(str(resaved))
     assert not (resaved / "vectors.bin").exists()
@@ -1111,14 +1101,9 @@ def test_persistence_load_failure_modes(tmp_path):
 def test_load_validates_the_declaration_in_config_json(tmp_path):
     """The five values create() validates are validated on the way back in too.
 
-    Parsing proved config.json was JSON of the right shape and stopped there.
-    dim, m, ef_construction, expected_size and space went from the file into
-    new_empty, which validates nothing, and on into Backend::sized, which
-    clamps dim up to 1, m into 2 to 256 and expected_size up to 1 in silence.
-    A directory naming m 0 came back as an index at m 2, and one naming an
-    unknown space came back scoring cosine whatever it was saved with. A zero
-    dim was refused, but by a later check comparing a record against the
-    declared width, so the message named a record rather than the config.
+    dim, m, ef_construction, expected_size and space are held to the rules
+    create() applies before the index is built, so a directory naming m 0 or
+    an unknown space is refused rather than opened at another value.
 
     Every message is the one create() raises for the same value, with the path
     of the file in front of it.
@@ -1160,8 +1145,7 @@ def test_load_validates_the_declaration_in_config_json(tmp_path):
                        match=r"config\.json: expected_size must be positive, got 0"):
         vdb.load(corrupted("es0.zdb", "expected_size", 0))
 
-    # m outside the range the graph accepts, at both ends. Backend::sized
-    # clamped both without saying so.
+    # m outside the range the graph accepts, at both ends.
     with pytest.raises(ValueError, match=r"config\.json: m must be at least 2, got 1"):
         vdb.load(corrupted("m1.zdb", "m", 1))
     with pytest.raises(ValueError,
@@ -1173,23 +1157,17 @@ def test_load_validates_the_declaration_in_config_json(tmp_path):
                        match=r"config\.json: expected_size must be at most 100000000"):
         vdb.load(corrupted("esbig.zdb", "expected_size", 200_000_000))
 
-    # A space this build does not know. new_raw fell back to cosine and logged
-    # it, so an l2 index came back answering cosine distances.
+    # A space this build does not know.
     with pytest.raises(ValueError,
                        match=r"config\.json: Unsupported space: 'euclidean'"):
         vdb.load(corrupted("space.zdb", "space", "euclidean"))
 
-    # id_counter above what a node index can name. This one is not a behaviour
-    # that came back wrong: the internal id is the index into the graph's
-    # id-to-node array, so a config declaring 2^40 loaded and then **aborted the
-    # process** on the next add, asking the allocator for 4.4 TB. An allocation
-    # failure does not unwind, so nothing catches it and the interpreter dies
-    # with no traceback.
+    # id_counter past what a u32 holds.
     with pytest.raises(ValueError, match=r"config\.json: id_counter is 1099511627776"):
         vdb.load(corrupted("idbig.zdb", "id_counter", 1 << 40))
 
-    # And the add that used to abort now runs, on a directory whose id_counter
-    # is merely larger than the ids it holds rather than impossible.
+    # And an add runs on a directory whose id_counter is merely larger than the
+    # ids it holds rather than impossible.
     grown = vdb.load(corrupted("idgrown.zdb", "id_counter", 4_000_000))
     grown.add({"id": "extra", "values": [1.0, 0.5, 0.25, 0.125], "metadata": {}})
     assert grown.get_vector_count() == 6
@@ -1213,18 +1191,15 @@ def test_load_validates_the_declaration_in_config_json(tmp_path):
 # Test 100: a saved directory holding a non-finite value fails loudly
 # ------------------------------------------------------------
 def test_load_refuses_a_saved_index_holding_a_non_finite_value(tmp_path):
-    """A NaN could reach disk before add validated the NumPy branches.
+    """A saved directory holding a non-finite value fails the load.
 
-    The guard is in the loader rather than in the graph rebuild. The rebuild
-    used to catch this by replaying every record through add(), which refuses a
-    non-finite value, but the loader now restores the saved graph and the
-    rebuild does not run. Each stored vector is checked as it is read, the
+    The guard is in the loader, since the loader restores the saved graph and
+    the rebuild does not run. Each stored vector is checked as it is read, the
     graph dump's rows at 5.0.0 and vectors.bin before it, so the refusal holds
     whichever graph path the directory takes.
 
     The directory is poisoned by patching the float in the file and sealing
-    it again, because add() no longer accepts one, which is the point of the
-    other half of this change.
+    it again, because add() refuses a non-finite value.
     """
     marker_value = 123456.75  # exactly representable in f32 and unique here
     vdb = VectorDatabase()
@@ -1319,8 +1294,9 @@ def quantized_reload(request, tmp_path_factory):
     config = {"type": "pq", "subvectors": RELOAD_SUBVECTORS, "bits": 8,
               "training_size": RELOAD_TRAINING_SIZE, "storage_mode": mode}
     with warnings.catch_warnings():
-        # quantized_with_raw warns unconditionally about its memory use, which
-        # test 74 asserts where it is the subject.
+        # quantized_with_raw warns about its memory use unless expected_size is
+        # declared below training_size, which test 74 asserts where it is the
+        # subject.
         warnings.simplefilter("ignore")
         index = VectorDatabase().create("hnsw", dim=RELOAD_DIM,
                                         expected_size=RELOAD_TOTAL,
@@ -1399,9 +1375,7 @@ def test_quantized_index_loads_back_quantized(quantized_reload):
     assert len(page) == RELOAD_TOTAL
 
     # Recall matches the pre-save figure within the variation a different
-    # insertion order produces. Measured at 10,000 records, reordering the
-    # same codes moved recall by under 0.001; the bound leaves room for the
-    # smaller index here.
+    # insertion order produces.
     for label, kwargs in (("default", {}), ("rerank0", {"rerank": 0})):
         after = _reload_recall(loaded, fixture["ids"], fixture["queries"],
                                fixture["truth"], **kwargs)
@@ -1437,10 +1411,8 @@ def test_quantized_reload_raw_store_holds_only_what_was_saved(quantized_reload):
 def test_quantized_reload_rerank_behaviour(quantized_reload):
     """quantized_with_raw reranks after a reload, quantized_only stays inert.
 
-    Before this fix a reloaded index was a raw index, so the rerank plan never
-    engaged and quantized_with_raw searched at raw recall with raw scores. Now
-    the mode comes back quantized and the default search over-fetches and
-    rescores against the raw vectors exactly as it did before the save.
+    quantized_with_raw comes back quantized and the default search over-fetches
+    and rescores against the raw vectors exactly as it did before the save.
     """
     fixture = quantized_reload
     loaded = VectorDatabase().load(str(fixture["path"]))
@@ -1476,19 +1448,18 @@ def test_quantized_reload_rerank_behaviour(quantized_reload):
 # Test 104: a saved index keeps the m it was built with
 # ------------------------------------------------------------
 def test_reload_preserves_m_against_a_changed_default(tmp_path):
-    """The default m now scales with expected_size, so a saved index has to
+    """The default m scales with expected_size, so a saved index has to
     carry its own m rather than pick one up at load time.
 
-    An index declared at 30,000 records built before the change holds m 16.
-    Loading it must carry 16 forward, because taking the new default of 32
-    would change the index under a user who only asked to open it, and would
-    cost memory and load time they did not agree to. It is also what the graph
-    dump is checked against, so an index that lost its m would rebuild rather
-    than restore.
+    An index declared at 30,000 records with m 16 must load at m 16, because
+    taking the default of 32 would change the index under a user who only
+    asked to open it, and would cost memory and load time they did not agree
+    to. It is also what the graph dump's header is checked against, so a load
+    at another m would refuse the dump rather than restore it.
     """
     vdb = VectorDatabase()
 
-    # m 16 at an expected_size the scaled default would now answer with 32.
+    # m 16 at an expected_size the scaled default answers with 32.
     index = vdb.create("hnsw", dim=8, space="cosine", m=16,
                        ef_construction=200, expected_size=30_000)
     assert VectorDatabase._default_m(30_000) == 32, "the default has to differ"
@@ -1524,14 +1495,8 @@ def test_the_reported_compression_ratio_is_mode_independent(quantized_reload):
     """Both sizes are taken over the coded records, so the ratio is dim * 4 / subvectors.
 
     The fixture is parametrised over both storage modes, so this runs twice and
-    the two runs assert the same number.
-
-    The numerator used to count the raw vectors the index still holds. Under
-    quantized_with_raw that is every coded record and the ratio came out right.
-    Under quantized_only it is only the training records, so with 1,000 of the
-    1,500 collected before training the figure read 5.3x where the codes are
-    8x smaller than the vectors. The index reports the ratio in both modes,
-    and the manifest records none.
+    the two runs assert the same number. The index reports the ratio in both
+    modes, and the manifest records none.
     """
     expected = RELOAD_DIM * 4 / RELOAD_SUBVECTORS
     manifest = json.loads(
@@ -1550,8 +1515,8 @@ def test_round_trip_returns_identical_ids_and_scores(quantized_reload):
     The loader restores the graph the save dumped instead of rebuilding it by
     re-inserting every record, so the reloaded index is the saved index rather
     than another index over the same data. Scores are compared as raw float32
-    bytes, because the defect this replaces moved them by one unit in the last
-    place while leaving the ids alone.
+    bytes, because a score can move by one unit in the last place while the
+    ids stay the same.
     """
     fixture = quantized_reload
     loaded = VectorDatabase().load(str(fixture["path"]))
@@ -1564,12 +1529,11 @@ def test_round_trip_returns_identical_ids_and_scores(quantized_reload):
 
 
 def test_round_trip_is_exact_without_quantization(tmp_path):
-    """The same equality on a raw index, where the drift used to appear.
+    """The same equality on a raw index.
 
-    An unquantized search scores against the graph's own copy of each vector.
-    The rebuild put that copy through add(), which normalises, so a vector that
-    was already unit length was normalised twice and every score moved by one
-    unit in the last place. Restoring the dump takes the copy the save wrote.
+    An unquantized search scores against the graph's own copy of each vector,
+    and restoring the dump takes the copy the save wrote rather than
+    normalising it a second time.
     """
     vectors = _clustered_unit_vectors(600, 32, 20260809)
     queries = _clustered_unit_vectors(40, 32, 917)
@@ -1592,10 +1556,8 @@ def test_round_trip_is_exact_without_quantization(tmp_path):
 def test_two_loads_of_one_directory_agree(quantized_reload):
     """Loading twice gives one answer rather than two.
 
-    The rebuild inserted records in hash map order, which varies between
-    processes and between two calls in one process, so two loads of the same
-    directory used to disagree on some pages. Nothing iterates a map to insert
-    any more.
+    Nothing iterates a map to insert, so two loads of the same directory
+    agree on every page.
     """
     fixture = quantized_reload
     first = _pages(VectorDatabase().load(str(fixture["path"])), fixture["queries"])
@@ -1608,11 +1570,8 @@ def test_two_loads_of_one_directory_agree(quantized_reload):
 def test_save_after_load_rewrites_the_same_graph(quantized_reload, tmp_path):
     """A load, a save and a second load return the same pages again.
 
-    The vendored dump refused to overwrite its own files when the graph it held
-    may have been memory mapped, and minted a basename with a random suffix
-    instead, so the loader had to take the entry point that left that flag
-    clear. Nothing here maps anything and the file is replaced outright, so a
-    saved index keeps one graph file however many times it is saved.
+    Nothing here maps anything and the file is replaced outright, so a saved
+    index keeps one graph file however many times it is saved.
     """
     fixture = quantized_reload
     first = VectorDatabase().load(str(fixture["path"]))
@@ -1681,7 +1640,7 @@ def test_restored_graph_accepts_inserts_removals_and_compaction(tmp_path):
     assert _pages(reloaded, queries) == _pages(loaded, queries)
 
 # ------------------------------------------------------------
-# Test 109: the rebuild is still there when the dump cannot be used
+# Test 109: below 5.0.0 the rebuild runs when the dump cannot be used
 # ------------------------------------------------------------
 DUMP_DAMAGE = [
     "absent",
@@ -1737,8 +1696,7 @@ def _damage_the_dump(save_dir, damage):
     elif damage == "huge_nb_point":
         # A header claiming a billion points. Rewriting the field alone breaks
         # the header checksum, so this case is caught there. The case where the
-        # checksum agrees and the count is still absurd is a Rust unit test,
-        # since only the writer can produce a consistent header.
+        # checksum agrees and the count is still absurd is a Rust unit test.
         if version == 1:
             dump.write_bytes(blob[:40] + struct.pack("<Q", 1_000_000_000) + blob[48:])
         else:
@@ -1759,9 +1717,9 @@ def _damage_the_dump(save_dir, damage):
         (save_dir / "config.json").write_text(json.dumps(config), encoding="utf-8")
         repair_manifest(save_dir, "config.json")
     elif damage == "vendored_dump":
-        # What a directory saved by 0.6.0 or earlier holds. The vendored magic
-        # is MAGICDESCR_4, and the two files sit beside a name this build does
-        # not write.
+        # The two legacy graph files, hnsw_index.hnsw.graph and
+        # hnsw_index.hnsw.data, each opening with a magic this build does not
+        # read, in place of the graph dump.
         dump.unlink()
         (save_dir / "hnsw_index.hnsw.graph").write_bytes(
             struct.pack("<I", 0x002A6779) + blob[8:2048])
@@ -1775,15 +1733,13 @@ def test_load_falls_back_to_the_rebuild_when_the_dump_is_unusable(tmp_path, dama
     dump is in, since each row is in its own store as well.
 
     None of these may panic, exit the process, or size a buffer from a length
-    the file has not earned. That is the class of failure the vendored reader
-    had: it panicked on a malformed header and reached std::process::exit(1) on
-    a short data file, which is why the loader used to measure the data file
-    beforehand and wrap the reload in two catch_unwind calls.
+    the file has not earned.
 
-    A dump written by 0.6.0 or earlier is one of these cases rather than a
-    special one. There is deliberately no reader for the vendored format, so
-    such a directory reaches the rebuild, comes back whole, and writes the new
-    format on its next save.
+    A directory holding the two legacy graph files, hnsw_index.hnsw.graph and
+    hnsw_index.hnsw.data, is one of these cases rather than a special one.
+    There is deliberately no reader for those files, so such a directory
+    reaches the rebuild, comes back whole, and writes format 5.0.0 on its
+    next save.
     """
     vectors = _clustered_unit_vectors(400, 16, 31415)
     ids = [f"v_{i}" for i in range(len(vectors))]
@@ -1800,7 +1756,7 @@ def test_load_falls_back_to_the_rebuild_when_the_dump_is_unusable(tmp_path, dama
     assert all(loaded.contains(i) for i in ids)
     assert len(loaded.search(vectors[0].tolist(), top_k=10)) == 10
 
-    # And the rebuilt index saves in the new format, so the directory is only
+    # And the rebuilt index saves at format 5.0.0, so the directory is only
     # ever wrong once.
     again = tmp_path / "repaired.zdb"
     loaded.save(str(again))
@@ -1894,10 +1850,7 @@ def test_the_rebuild_can_be_requested_on_an_intact_directory(tmp_path):
     assert all(rebuilt.contains(i) for i in ids)
 
     # Two rebuilds of one directory agree with each other, since neither
-    # iterates a hash map to decide the insertion order. This holds below the
-    # batch size at which insertion forks to rayon, being 1,000 times the
-    # thread count, above which thread scheduling reorders the work and two
-    # rebuilds diverge again. 400 records is below it on any machine.
+    # iterates a hash map to decide the insertion order.
     queries = _clustered_unit_vectors(30, 16, 1618)
     assert _pages(rebuilt, queries) == _pages(rebuilt_twice, queries)
 
@@ -1906,12 +1859,10 @@ def test_the_rebuild_can_be_requested_on_an_intact_directory(tmp_path):
 # ------------------------------------------------------------
 @pytest.mark.parametrize("m", [16, 255, 256])
 def test_an_index_at_the_top_of_the_m_range_restores(tmp_path, m):
-    """m 256 used to rebuild on every load, for ever.
+    """An index at the top of the m range restores its dump.
 
-    The vendored header stored max_nb_connection as a u8 while the graph admits
-    256, so a dump written at 256 declared 0, the loader compared 0 against the
-    256 in config.json, and the directory fell back to the rebuild every single
-    time it was opened. m is a u32 in ZeusDB's header.
+    m is a u32 in the graph dump's header, so a dump written at m 256 declares
+    256 and matches config.json.
 
     The evidence that the dump was read rather than rebuilt is the score bits.
     A rebuild wires a different graph over the same records and would not
@@ -1939,20 +1890,16 @@ def test_an_index_at_the_top_of_the_m_range_restores(tmp_path, m):
 # Test 112: the rebuild writes one graph, byte for byte
 # ------------------------------------------------------------
 def test_the_rebuild_is_byte_deterministic(tmp_path):
-    """The fallback stopped going through add(), and nothing about it moved.
+    """The rebuild writes one graph, byte for byte, every time.
 
-    The rebuild used to marshal every record into a PyDict holding three
-    PyLists and call add(), which parsed them straight back into the owned Rust
-    the loader already had. It now hands that data to the insertion phase
-    directly, with the interpreter lock released.
-
-    Two things had to survive, and this is what pins them. The vectors are
-    processed for the index space a second time, because a stored vector is
-    already normalised for a cosine index and add() applied that processing
-    again, and the records are inserted in ascending internal id, which is
-    arrival order. Either one changing would wire the graph differently, so
-    the dump the rebuild writes is compared byte for byte rather than by
-    recall.
+    The rebuild hands the records to the insertion phase directly, with the
+    interpreter lock released. Two things are pinned here. The vectors are
+    processed for the index space a second time, through the same
+    process_vector_for_space add() applies, although a stored vector is
+    already normalised for a cosine index, and the records are inserted in
+    ascending internal id, which is arrival order. Either one changing would
+    wire the graph differently, so the dump the rebuild writes is compared
+    byte for byte rather than by recall.
 
     **The rebuilt graph need not be the graph the dump holds.** The original
     was built from the vectors as supplied and the rebuild builds from the
@@ -2000,10 +1947,8 @@ def test_the_rebuild_is_byte_deterministic(tmp_path):
 def test_a_rebuilt_index_filters_on_its_restored_metadata(tmp_path):
     """Metadata reaches the rebuilt index without a trip through Python.
 
-    The round trip through add() converted every metadata value into a Python
-    object and straight back. The storage maps are written back verbatim after
-    the rebuild either way, so this pins that the rebuilt index filters on the
-    values the directory holds and not on whatever the trip produced.
+    The storage maps are written back verbatim after the rebuild, so this pins
+    that the rebuilt index filters on the values the directory holds.
     """
     vectors = _clustered_unit_vectors(300, 16, 555)
     ids = [f"v_{i}" for i in range(len(vectors))]
@@ -2045,16 +1990,15 @@ def test_a_rebuilt_index_filters_on_its_restored_metadata(tmp_path):
 # load() against a half-written directory
 # ============================================================================
 #
-# Every artefact is written with `fs::write` straight into the target directory
-# and `manifest.json` is written last, so a save that fails part way leaves a
-# mixture of files under no manifest, and a save whose last write failed leaves a
-# manifest describing files that are not all there. There is no temporary
-# directory and no atomic rename.
+# A save writes every artefact into a staging directory beside the target and
+# renames the whole directory into place at the end, so a reader finds the
+# previous directory or the one the save wrote, never a mixture of the two. A
+# file damaged or removed after the save leaves a directory that describes no
+# one index.
 #
 # What these assert is that such a directory produces an error rather than an
-# index that answers queries wrongly. Two damage kinds per artefact, a truncation
-# to nothing and a deletion, which are the two shapes an interrupted write
-# leaves.
+# index that answers queries wrongly. Three damage kinds per artefact, a
+# truncation to nothing, a truncation to half its length and a deletion.
 
 HALF_WRITTEN_N = 1200
 HALF_WRITTEN_DIM = 8
@@ -2087,7 +2031,8 @@ def half_written_source(mode):
 
 
 def damage(directory, name, kind):
-    """Truncate a file to nothing or delete it. False if it is not there."""
+    """Truncate a file to nothing or to half its length, or delete it. False
+    if it is not there."""
     target = os.path.join(directory, name)
     if not os.path.exists(target):
         return False
@@ -2125,10 +2070,9 @@ MUST_RAISE = {
 def test_load_refuses_a_half_written_directory(tmp_path, mode, kind):
     """A damaged artefact is an error, not an index that answers wrongly.
 
-    A truncated file is what an interrupted write leaves and a missing file is
-    what a save that never reached that artefact leaves. Either way the
-    directory does not describe one index, and load has to say so rather than
-    building whatever the surviving files support.
+    A truncated file and a missing file each leave a directory that does not
+    describe one index, and load has to say so rather than building whatever
+    the surviving files support.
     """
     index, vectors = half_written_source(mode)
     pristine = tmp_path / f"pristine-{mode}.zdb"
@@ -2168,9 +2112,9 @@ def test_load_rebuilds_a_damaged_graph_dump_rather_than_refusing(tmp_path, mode,
 
     This is the one artefact whose loss is not an error there. The records
     carry everything the graph is built from, so the loader rebuilds rather
-    than refusing, and it says on stdout which of the three conditions it
-    detected. The page has to be the page the intact directory answers, since
-    the records are the same records.
+    than refusing, and its log record names why the dump was not read. The
+    page has to be the page the intact directory answers, since the records
+    are the same records.
     """
     index, vectors = half_written_source(mode)
     pristine = tmp_path / f"graph-{mode}.zdb"
@@ -2194,18 +2138,11 @@ def test_load_rebuilds_a_damaged_graph_dump_rather_than_refusing(tmp_path, mode,
 def test_load_refuses_a_missing_vectors_bin_under_quantized_with_raw(tmp_path):
     """The manifest inventory is checked against the directory, so this fails.
 
-    Under quantized_with_raw the codes alone yield the full record count, so a
-    directory whose vectors.bin was lost used to load as a complete 1,200 record
-    index with no error and no warning. What it held was a reconstruction of
-    every vector. Measured on the directory this test builds, the worst
-    component error against the values supplied was 0.034680 where an intact
-    load returns 0.000000, the cosine between the two was 0.998447, and the
-    top-5 page moved. raw_vectors_stored read 0, and no caller reads it.
-
-    That is what the refusal prevents. The same check covers the second face,
-    a missing quantization.json under the same mode, which used to load as an
-    unquantized index, and a missing graph dump, which holds every record's
-    code.
+    Under quantized_with_raw the codes alone yield the full record count, so
+    a directory whose vectors.bin was lost would otherwise load as a complete
+    index holding a reconstruction of every vector. The same check covers a
+    missing quantization.json under the same mode and a missing graph dump,
+    which holds every record's code.
     """
     index, vectors = half_written_source("quantized_with_raw")
     pristine = tmp_path / "qraw-refusal.zdb"
@@ -2269,14 +2206,13 @@ def test_load_refuses_a_missing_vectors_bin_under_quantized_with_raw(tmp_path):
 
 
 def test_load_exempts_every_graph_name_an_older_manifest_can_carry(tmp_path):
-    """A directory written by 0.6.0 or earlier names two graph files, not one.
+    """A manifest below format 5.0.0 can name two graph files, not one.
 
     The completeness check exempts the graph of a directory before 5.0.0, and
-    the exemption has to cover the names every release wrote or a 0.5.0 and
-    0.6.0 directory would start refusing to open. Those two releases listed hnsw_index.hnsw.graph and
-    hnsw_index.hnsw.data under files_included; 0.3.0 through 0.4.1 listed the
-    first and excluded the second. Neither pair is readable by this build, which
-    rebuilds from the records instead, so neither is required.
+    the exemption covers hnsw_index.zdbgraph and the pair hnsw_index.hnsw.graph
+    and hnsw_index.hnsw.data, whichever of them files_included lists. No file
+    of the pair is readable by this build, which rebuilds from the records
+    instead, so none is required.
     """
     index, vectors = half_written_source("raw")
     pristine = tmp_path / "legacy-graph.zdb"
@@ -2293,8 +2229,8 @@ def test_load_exempts_every_graph_name_an_older_manifest_can_carry(tmp_path):
         name for name in manifest["files_included"] if name != "hnsw_index.zdbgraph"
     ] + ["hnsw_index.hnsw.graph", "hnsw_index.hnsw.data"]
     (work / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-    # Neither legacy file is on disk, and the new one is removed too, so the
-    # directory holds no graph at all under a manifest that names two.
+    # Neither legacy file is on disk, and hnsw_index.zdbgraph is removed too,
+    # so the directory holds no graph at all under a manifest that names two.
     os.remove(work / "hnsw_index.zdbgraph")
     assert not (work / "hnsw_index.hnsw.graph").exists()
 
@@ -2355,16 +2291,10 @@ def test_load_treats_a_never_written_file_as_one_removed_afterwards(tmp_path):
 def test_a_save_over_a_quantized_directory_leaves_none_of_it(tmp_path):
     """The stale artefacts are gone, and a stray one is still not read.
 
-    A save used to replace files one at a time and remove none, so a raw index
-    saved over a quantized one left the earlier save quantization.json,
-    pq_centroids.bin and pq_codes.bin in place. The record counts agreed, so
-    nothing caught it, and the directory reopened as a quantized index holding
-    the previous save's codebook and codes. `manifest_names` stopped the reopen;
-    the files stayed on the disk.
-
-    A save now builds its directory from nothing and moves it into place, so
-    they cannot survive one. The inventory rule is unchanged and is checked here
-    against a file put there by hand, which is the only way one gets there now.
+    A save builds its directory from nothing and moves it into place, so no
+    artefact of an earlier save survives one. The inventory rule,
+    `manifest_names`, reads an optional artefact only where files_included
+    names it, and is checked here against a file put there by hand.
     """
     quantized, _ = half_written_source("quantized_with_raw")
     shared = tmp_path / "shared.zdb"
@@ -2392,9 +2322,8 @@ def test_a_save_over_a_quantized_directory_leaves_none_of_it(tmp_path):
         "mappings.bin", "metadata.json",
     ]
 
-    # And a file the manifest does not name is still not read, which is now the
-    # rule for a directory somebody put a file into rather than for one a save
-    # left behind.
+    # And a file the manifest does not name is still not read, which is the
+    # rule for a directory somebody put a file into.
     (shared / "quantization.json").write_text(json.dumps(stray), encoding="utf-8")
 
     reopened = VectorDatabase().load(str(shared))
@@ -2431,13 +2360,7 @@ def _read_manifest(path):
 def test_total_size_mb_counts_the_graph_dump(tmp_path):
     """The figure is every artefact, graph included, manifest.json excepted.
 
-    manifest.json used to be written before the graph dump, so the size it
-    carried missed the largest file in the directory. At 50,000 records of
-    dimension 1,536 that is roughly 320 MB of a roughly 630 MB directory, and on
-    a save over an existing directory it counted the previous save's dump, which
-    was a different wrong number. It was corrected by writing the manifest twice.
-
-    The manifest is now the last file a save writes, so the figure is taken with
+    The manifest is the last file a save writes, so the figure is taken with
     every other artefact on disk and is exact for all of them. It cannot count
     manifest.json, which does not exist yet, and it is short by exactly that.
     """
@@ -2452,8 +2375,8 @@ def test_total_size_mb_counts_the_graph_dump(tmp_path):
 
     manifest = _read_manifest(saved)
     on_disk_mb = _directory_bytes(str(saved), without_manifest=True) / (1024 * 1024)
-    # The graph dump is the file the old figure missed, and it is the largest
-    # thing in the directory, so this is not a rounding argument.
+    # The graph dump is the largest thing in the directory, so this is not a
+    # rounding argument.
     graph_mb = os.path.getsize(saved / "hnsw_index.zdbgraph") / (1024 * 1024)
     assert graph_mb > 0.25 * on_disk_mb
     # Exact, to a byte, against every artefact but the manifest itself.
@@ -2469,7 +2392,7 @@ def test_total_size_mb_counts_the_graph_dump(tmp_path):
     assert abs(resaved["total_size_mb"] - on_disk_mb) * 1024 * 1024 < 1
 
     # The staging directory is renamed into place, so a finished save leaves
-    # exactly the artefacts it always left and nothing beside them.
+    # its artefacts and nothing beside them.
     assert not list(saved.parent.glob("*.zdbtmp")) and not list(saved.parent.glob("*.zdbold"))
     assert sorted(p.name for p in saved.glob("*")) == [
         "config.json",
@@ -2499,7 +2422,8 @@ def test_total_size_mb_on_an_empty_index(tmp_path):
 
 
 def test_created_at_is_the_creation_not_the_load(tmp_path):
-    """A load used to restamp it, so a save afterwards recorded the load."""
+    """A load carries created_at rather than restamping it, so a save
+    afterwards records the creation, not the load."""
     vdb = VectorDatabase()
     index = vdb.create("hnsw", dim=8, expected_size=20)
     index.add({"ids": ["a"], "embeddings": np.full((1, 8), 0.25, dtype=np.float32)})
@@ -2508,12 +2432,12 @@ def test_created_at_is_the_creation_not_the_load(tmp_path):
     index.save(str(first))
     created = _read_manifest(first)["created_at"]
 
-    # Two saves of the same live index have always agreed.
+    # Two saves of the same live index agree.
     second = tmp_path / "c2.zdb"
     index.save(str(second))
     assert _read_manifest(second)["created_at"] == created
 
-    # A save of a loaded index now agrees with them.
+    # A save of a loaded index agrees with them.
     loaded = VectorDatabase().load(str(first))
     third = tmp_path / "c3.zdb"
     loaded.save(str(third))
@@ -2524,7 +2448,7 @@ def test_created_at_is_the_creation_not_the_load(tmp_path):
 
 
 def test_training_completed_at_is_the_training_not_the_save(tmp_path):
-    """It carried the time of the save, so it moved on every save."""
+    """It carries the time training completed, so no save moves it."""
     vdb = VectorDatabase()
     config = {"type": "pq", "subvectors": 4, "bits": 8,
               "training_size": 1000, "storage_mode": "quantized_only"}
@@ -2589,8 +2513,8 @@ def _added_vector_comes_back_exactly(index, dim=8):
 
     Zero under `quantized_with_raw`, because the mode keeps a raw vector for
     every record and that is what `get_records` is documented to return. A PQ
-    reconstruction of a random vector is wrong in the second decimal place, so
-    the two outcomes are not close to each other.
+    reconstruction of a random vector misses it by far more than the bound the
+    callers set, so the two outcomes are not close to each other.
     """
     supplied = np.arange(1.0, dim + 1.0, dtype=np.float32)
     index.add({"ids": ["probe"], "embeddings": [supplied.tolist()]})
@@ -2605,21 +2529,11 @@ def test_a_quantized_with_raw_index_saved_empty_reopens_with_its_raw_store(
 ):
     """A load has to open the raw store whether or not it has anything to put in it.
 
-    The store was opened only when `vectors.bin` had records in it, so a trained
-    `quantized_with_raw` index holding nothing at save time came back without a
-    store at all. It still reported `quantized_with_raw` and `quantized_active`,
-    and every record added after the load lost its raw vector permanently:
-    `get_records` fell through to the PQ reconstruction and the rescoring the
-    mode exists for had nothing true to rescore against. Nothing raised, and the
-    record count was right, so nothing in the suite noticed.
-
-    Two ordinary sequences reach it, and both are checked. `clear()` already
-    opened the store on its own replacement graph for exactly this reason, which
-    is why the same index emptied and not saved was always correct.
-
-    Found by the random operation sequence in `test_model.py`, at
-    `quantized_with_raw` sequence 8 step 278, on `clear` then `save` then `load`
-    then `add`.
+    A trained `quantized_with_raw` index holding nothing at save time comes
+    back with its raw store open, so a record added after the load keeps its
+    raw vector and `get_records` returns it rather than the PQ
+    reconstruction. Two ordinary sequences empty an index before a save,
+    `clear()` and removing every record, and both are checked.
     """
     index = _trained_with_raw()
     if emptied_by == "clear":
@@ -2640,7 +2554,8 @@ def test_a_quantized_with_raw_index_saved_empty_reopens_with_its_raw_store(
 
 
 def test_a_quantized_with_raw_index_saved_with_records_keeps_its_store(tmp_path):
-    """The case that always worked, held so the fix is not the only thing tested."""
+    """A trained quantized_with_raw index saved with records reopens with its
+    raw store."""
     index = _trained_with_raw()
     path = tmp_path / "populated"
     index.save(str(path))
@@ -2692,21 +2607,19 @@ def test_a_finished_save_leaves_no_sibling_directory(tmp_path):
 
 
 def test_a_save_never_leaves_a_partial_directory_where_a_reader_looks(tmp_path):
-    """A save that fails leaves the previous directory exactly as it was.
+    """A save leaves the target holding one whole index, the one it held or
+    the new one.
 
-    The failure is forced by making the target a path the rename cannot land
-    on, which is the last thing a save does, so every artefact has been written
-    into the staging directory by then. Before the staging directory existed
-    those artefacts went straight into the target and a reader saw half of each
-    index.
+    The rename into place is the last thing a save does to the target, so
+    every artefact has been written into the staging directory by then, and a
+    save that fails before it leaves the previous directory exactly as it was.
     """
     path, index, _ = _saved(tmp_path, "guarded.zdb")
     before = sorted((p.name, p.stat().st_size) for p in path.iterdir())
     manifest_before = _read_manifest(path)
 
-    # A directory that cannot be removed is the simplest forced failure that
-    # leaves the target in place: the second rename lands on a name that is
-    # already taken by a directory holding a file.
+    # A directory holding a file, at the name the previous index moves to. A
+    # save removes it before it stages, so it does not force a failure.
     blocker = tmp_path / "guarded.zdb.zdbold"
     blocker.mkdir()
     (blocker / "held").write_text("x", encoding="utf-8")
@@ -2717,9 +2630,9 @@ def test_a_save_never_leaves_a_partial_directory_where_a_reader_looks(tmp_path):
                        "embeddings": rng.standard_normal((120, 8)).astype(np.float32)
                        }).is_success()
 
-    # recover() removes a .zdbold that sits beside a live target, so the save
-    # goes through. What matters is the invariant either way: the target still
-    # holds the index it held, byte for byte.
+    # A save removes a .zdbold that sits beside a live target before it
+    # stages, so the save goes through. What matters is the invariant either
+    # way: the target holds one whole index, the one it held or the new one.
     try:
         bigger.save(str(path))
     except Exception:
@@ -2780,10 +2693,8 @@ def test_an_index_moved_aside_by_a_killed_save_is_put_back_by_a_load(tmp_path):
     """Recovery from a killed save is a load, not only the next save.
 
     A process killed between the two renames leaves the whole index at
-    `<name>.zdbold` and nothing at `<name>`. Until this, only the next save
-    put it back and a load reported the directory as not found, so a caller
-    whose next act was to read had lost the index with no way to know where
-    it had gone. The load now puts it back first.
+    `<name>.zdbold` and nothing at `<name>`. A load that may write puts it
+    back first, so a caller whose next act is to read finds the index.
 
     A `<name>.zdbold` sitting beside a directory that does exist is the
     previous index after a save that finished, and a load leaves that where
@@ -2811,9 +2722,8 @@ def test_a_load_that_may_not_write_reads_an_index_moved_aside_where_it_stands(tm
     moves nothing: an index a killed save left at `<name>.zdbold` is read
     where it stands and stays there. A journaled one replays its journal in
     memory and opens read only, and an unjournaled one opens as a directory
-    in place does on such a medium. On a medium that refuses writes the
-    same load raised, since it moved the index back first; the engine's
-    Rust tests hold that case on every system."""
+    in place does on such a medium. The engine's Rust tests hold the same
+    load on a medium that refuses writes, on every system."""
     path = tmp_path / "aside.zdb"
     index = VectorDatabase().create("hnsw", dim=8, expected_size=100)
     if journaled:
@@ -2866,7 +2776,8 @@ def test_every_artefact_carries_a_length_and_every_json_one_a_digest(tmp_path, q
 
 
 def repair_digest_matches(directory, name):
-    """The digest the manifest records, recomputed from the file."""
+    """Whether the digest the manifest records is the one recomputed from
+    the file."""
     manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
     return (manifest["file_digests"][name]["checksum"]
             == artefact_digest((directory / name).read_bytes()))
@@ -2878,9 +2789,6 @@ def repair_digest_matches(directory, name):
 def test_an_artefact_edited_to_the_same_length_is_refused(tmp_path, name):
     """The case files_included cannot catch, being present and wrong.
 
-    A one byte edit that keeps the length loaded in silence before the digest
-    existed: an edit inside metadata.json came back as that record's metadata
-    and a flipped byte inside vectors.bin came back as that record's vector.
     A JSON artefact is refused by its digest, a framed one by the checksum
     over its payload, and the graph dump by the checksum over the region the
     edit is in.
@@ -2918,10 +2826,9 @@ def test_an_artefact_that_lost_bytes_is_refused_by_its_length(tmp_path):
 def test_a_directory_with_no_digests_still_opens(tmp_path):
     """Backward compatibility, which is what the defaulted field buys.
 
-    Every directory written before this field existed carries no digests at all,
-    so nothing is verified and the load is what it always was. The fixture is
-    a directory written as 4.0.0, since a 5.x manifest records a length for
-    every file it names.
+    A directory whose manifest carries no digests at all has no artefact held
+    to a recorded length or digest on load. The fixture is a directory written
+    as 4.0.0, since a 5.x manifest records a length for every file it names.
     """
     path, _, _ = _saved(tmp_path, "predigest.zdb")
     as_before_five(path, "4.0.0")
@@ -2929,8 +2836,8 @@ def test_a_directory_with_no_digests_still_opens(tmp_path):
     assert manifest.pop("file_digests")
     (path / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
-    # Including one that has since been edited, which is the point: an old
-    # directory is trusted exactly as much as it was.
+    # Including one that has since been edited, which is the point: no
+    # artefact of a directory with no digests is held to a recorded digest.
     metadata = json.loads((path / "metadata.json").read_text(encoding="utf-8"))
     metadata["v3"]["tag"] = "edited"
     (path / "metadata.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
@@ -2946,8 +2853,8 @@ def test_a_graph_dump_of_the_wrong_length_falls_back_to_the_rebuild(tmp_path):
 
     A directory before 5.0.0 holds each row in its own store as well, so its
     dump is the one artefact the loader can produce again, and a length that
-    disagrees takes the rebuild rather than refusing, which is what an absent
-    dump has always done there.
+    disagrees takes the rebuild rather than refusing, as an absent dump does
+    there.
     """
     path, _, vectors = _saved(tmp_path, "dumped.zdb")
     as_before_five(path, "4.0.0")
@@ -2960,10 +2867,10 @@ def test_a_graph_dump_of_the_wrong_length_falls_back_to_the_rebuild(tmp_path):
 
 
 def test_a_counter_an_old_release_left_past_the_last_id_opens_at_it(tmp_path):
-    """Below format 4.0.0 a counter past 2**32 in config.json is one a
-    release whose id store was full left, and the directory opens with every
-    record, the index refusing the next record as one at its last internal
-    id does. From format 4.0.0 the load refuses such a counter, naming it."""
+    """Below format 4.0.0 a counter past 2**32 in config.json is held to the
+    last internal id, and the directory opens with every record, the index
+    refusing the next record as one at its last internal id does. From format
+    4.0.0 the load refuses such a counter, naming it."""
     past = (1 << 32) + 5
     for version in ("1.1.0", "4.0.0"):
         path, _, vectors = _saved(tmp_path, f"past-{version}.zdb")

@@ -5,20 +5,22 @@
 //! [`zeusdb_vector_core`] holds what a journal is, being the segment header,
 //! the record framing, the reader that classifies a torn tail, a withdrawn
 //! region and a corrupt middle, and the writer. The collection holds where a
-//! record comes from, being an [`OperationSink`](crate::OperationSink) it
+//! record comes from, being an [`OperationSink`] it
 //! hands every mutation to before the mutation runs. This module is the
 //! join: a sink that is a journal writer, a sink that refuses every
-//! mutation for a collection read from a medium it cannot write, the rule
-//! for where the journal lives, what a checkpoint asks of it, the lock, and
-//! what a caller is promised under each policy.
+//! mutation for a collection opened read only, the rule for where the
+//! journal lives, what a checkpoint asks of it, the lock, what a caller is
+//! promised under each policy, what a load does with the journal, the
+//! checks a journal of format version 1 is held to, and the report of what
+//! a recovery did.
 //!
 //! # Where the journal lives
 //!
 //! `<name>.zdbjournal`, a directory of segments beside `<name>`, the sibling
 //! of the directory in the way `<name>.zdbtmp` and `<name>.zdbold` already
-//! are. A directory saved by a release from 0.11.0 to 0.13.0 has
-//! `<name>.zdbwal` beside it instead, one file at journal format version 1,
-//! which a load replays and then upgrades.
+//! are. A journaled directory below format 5.0.0 has `<name>.zdbwal` beside
+//! it instead, one file at journal format version 1, which a load replays
+//! and then upgrades.
 //!
 //! It cannot live inside the directory. A save commits by renaming the
 //! target aside to `<name>.zdbold` and the staging directory into its place,
@@ -134,8 +136,7 @@
 //! The default is [`Durability::PerCall`], because it is the one a caller
 //! who has not thought about durability should have, and what it costs is a
 //! function of the caller's batch size rather than of the engine: one flush
-//! per call, which is a millisecond or so, against the insert work the call
-//! does.
+//! per call, against the insert work the call does.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -692,9 +693,8 @@ pub(crate) enum ReadOnlyCause {
 /// stored vector of an index under l2, dot or l1 whose norm passes 2^62, a
 /// codebook value past 2^62, a scale past the largest one vectors within
 /// that bound fit, a term weighting `k1` past 2^40, or a stored sparse value
-/// whose magnitude passes 2^40. A release before the bounds took such
-/// values, and this build takes none, so a collection holding one is read
-/// only and no save writes it again.
+/// whose magnitude passes 2^40. This build takes no such value, so a
+/// collection holding one is read only and no save writes it again.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PastBound {
     /// The file the value is in, by name.
@@ -868,7 +868,7 @@ impl OperationSink for ReadOnlySink {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Damage {
     /// `torn_tail`, `corrupt`, `header`, `structure`, `decode` or `apply`.
-    /// See [`Cut`](zeusdb_vector_core::Cut) for the middle four, and
+    /// See [`Cut`](zeusdb_vector_core::Cut) for the middle three, and
     /// `decode` and `apply` are a record whose checksum holds and which
     /// would not decode or apply.
     pub kind: &'static str,
@@ -1481,8 +1481,8 @@ pub enum JournalPolicy {
 /// Hold a journal of format version 1 the reader has parsed to the
 /// checkpoint beside it.
 ///
-/// Every check that can refuse the open runs here, before a record is
-/// applied. The header itself the reader has already held. The collection id
+/// These checks refuse the open before a record is applied. The header
+/// itself the reader has already held. The collection id
 /// must be the directory's, so a journal from another index is refused by
 /// content. The first sequence must not sit above the one after the
 /// checkpoint's, because the records between the two would be in neither.

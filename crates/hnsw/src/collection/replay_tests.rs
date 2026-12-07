@@ -246,7 +246,7 @@ struct Queries {
 /// and its vector.
 type RecordSnapshot = (String, BTreeMap<String, Value>, Option<Vec<f32>>);
 
-/// Everything rule R2 compares, plus the pages a caller sees.
+/// The state two collections are compared by, plus the pages a caller sees.
 #[derive(Debug, PartialEq)]
 struct Snapshot {
     ids: Vec<(String, usize)>,
@@ -445,10 +445,10 @@ impl Run {
     }
 
     /// Load the checkpoint, apply every record past it, and hold the result
-    /// to the original under rule R2, every saved artefact among it. A
-    /// second replay from the same checkpoint is held to the first, and
-    /// neither fits a quantizer, since a training's record carries what it
-    /// fitted. Returns the kinds replayed.
+    /// to the original in every field a `Snapshot` holds, every saved
+    /// artefact among it. A second replay from the same checkpoint is held
+    /// to the first, and neither fits a quantizer, since a training's record
+    /// carries what it fitted. Returns the kinds replayed.
     fn prove(
         &self,
         queries: &Queries,
@@ -498,10 +498,11 @@ impl Run {
 /// The records arrive in the order the seam is built to keep: a term's record at
 /// the moment its id is issued and ahead of the insert that carries it, a
 /// removal ahead of the inserts that replace what it removed and in the same
-/// call, every insert of a call handed over and committed before any is
-/// installed, and the training's record between the insert that filled the
-/// set and the one after it, so that the levels the records carry are the
-/// ones the graph installed at.
+/// call, every insert of a segment handed over and committed before any of
+/// it is installed, a segment being the whole call except where an insert
+/// whose install may replace the graph ends one, and the training's record
+/// between the insert that filled the set and the one after it, so that the
+/// levels the records carry are the ones the graph installed at.
 #[test]
 fn the_seam_hands_records_over_in_the_order_the_mutations_ran() {
     let vectors = clustered(20, 4, 0x0014_7b01);
@@ -520,7 +521,7 @@ fn the_seam_hands_records_over_in_the_order_the_mutations_ran() {
     let recording = Recording::default();
     collection.attach_sink(Box::new(recording.clone()));
 
-    // Two records in one call: "alpha beta gamma w0" and "beta kappa zeta w0".
+    // Two records in one call: "alpha delta beta w0" and "beta lambda eta w0".
     add(
         &collection,
         vec![
@@ -984,9 +985,8 @@ fn refusals_collection(pq: bool) -> Collection {
 /// levels a collection that never saw it gives them, so the collection is
 /// that collection, artefact for artefact, on a raw and on a product
 /// quantized collection, with a sink and without, and a replay of what the
-/// sink holds reaches it as well. Each of the three was refused at install,
-/// with the id issued, the level drawn and the record committed, and the
-/// width on a raw collection reached the vector store's assertion.
+/// sink holds reaches it as well. A refusal at install would come with the
+/// id issued, the level drawn and, with a sink, the record committed.
 #[test]
 fn a_record_refused_for_its_id_or_its_width_moves_nothing() {
     let vectors = clustered(1_100, 4, 0x0208_b001);
@@ -1632,9 +1632,9 @@ fn overwrite_collection(sparse: bool) -> Collection {
 /// gives them. Covered: a vector of another width, an id past the store's
 /// ceiling, a sparse vector on a collection with no sparse space, a sparse
 /// vector against its weighting's rules, terms on a space with no text
-/// layer, and, with a sink, a record past the journal's ceiling. Each used
-/// to lose the record it replaced, removed and recorded as removed before
-/// the new record was refused.
+/// layer, and, with a sink, a record past the journal's ceiling. An
+/// overwrite that removed before it refused would lose the record it
+/// replaced, removed and, with a sink, recorded as removed.
 #[test]
 fn an_overwrite_keeps_the_record_its_refused_replacement_names() {
     let vectors = clustered(40, 4, 0x0208_b002);
@@ -2251,10 +2251,10 @@ fn replay_reproduces_training_inside_a_batch() {
 }
 
 /// The scalar counterpart of the test above: a checkpoint before the set
-/// fills, training inside a batch, and the mutations after it, replayed
-/// under rule R2 with the scales, the rows and the clipped count among what
-/// is compared. The replay installs the scales the training's record
-/// carries, and the rows are a function of the codec and the records.
+/// fills, training inside a batch, and the mutations after it, replayed and
+/// held to the original with the scales, the rows and the clipped count
+/// among what is compared. The replay installs the scales the training's
+/// record carries, and the rows are a function of the codec and the records.
 #[test]
 fn replay_reproduces_scalar_training_inside_a_batch() {
     let vectors = clustered(1400, 16, 0x0015_7b20);
@@ -2545,8 +2545,8 @@ fn replay_reproduces_a_text_collection_with_its_dictionary() {
             ..record(80, &vectors)
         }],
     );
-    // A batch with a duplicate inside it: the second is refused at the door
-    // and its terms, interned before the refusal, stay interned.
+    // A batch with a duplicate inside it: the second is refused at the door,
+    // before its terms are counted, so none of them is interned.
     let added = c.add_records(
         vec![
             text_record(c, 150, &vectors),

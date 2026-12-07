@@ -169,7 +169,7 @@ pub trait Storage {
     fn journal_dir(&self) -> Box<dyn JournalDir>;
 
     /// Where a journal of format version 1 sits, being one file beside the
-    /// directory, which a release before 0.14.0 wrote.
+    /// directory.
     fn legacy_journal_path(&self) -> &Path;
 
     /// Whether a journal of format version 1 is present.

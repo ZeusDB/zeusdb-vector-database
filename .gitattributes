@@ -38,7 +38,7 @@ deny.toml           text eol=lf
 rust-toolchain.toml text eol=lf
 py.typed            text eol=lf
 
-# Saved directories an older release wrote, kept byte for byte. Their JSON
-# artefacts carry digests in manifest.json, so a line ending converted on
-# checkout makes a fixture one no release wrote.
+# Saved directories of formats 1.0.0 to 4.0.0, kept byte for byte. From format
+# 1.1.0 their JSON artefacts carry digests in manifest.json, so a line ending
+# converted on checkout makes a fixture disagree with its own manifest.
 tests/fixtures/**   -text

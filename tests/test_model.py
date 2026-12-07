@@ -33,16 +33,17 @@ from zeusdb_vector_database import VectorDatabase
 # THE BUDGET
 # ============================================================================
 
-# The generator's seed, which with the step number is the whole of a failure's
-# reproduction. Every sequence draws from `MODEL_SEED ^ sequence_index`.
+# The generator's seed, which with the configuration, the sequence and the step
+# is the whole of a failure's reproduction. Every sequence draws from
+# `MODEL_SEED ^ (sequence * 0x9E3779B9) ^ hash_name(name)`, `name` being the
+# configuration's.
 MODEL_SEED = 0x5EED_0100_C0DE_1CAF
 
 # Sequences per configuration, and steps per sequence.
 #
 # A budget rather than a target. This runs in the ordinary gate on every commit,
-# and a gate nobody can afford to run finds nothing. The four configurations at
-# these numbers cost about five seconds, most of it in the two quantized
-# configurations, which have to carry more than a thousand records to reach the
+# and a gate nobody can afford to run finds nothing. The two quantized
+# configurations have to carry at least a thousand records to reach the
 # training threshold at all.
 #
 # **The committed budget is a regression net rather than a search.** Anything it
@@ -112,9 +113,9 @@ class Rng:
 CATEGORIES = ["alpha", "beta", "gamma", "delta"]
 TAGS = ["ai", "science", "tech", "ops"]
 
-# The pages `list()` is asked for beside the whole set. The last two ask past
-# the end, which is where the offset arithmetic has to saturate rather than
-# panic.
+# The pages `list()` is asked for beside the whole set. The last two ask at
+# offsets past the end of an index holding fewer records, which is where the
+# offset arithmetic has to saturate rather than panic.
 PAGES = [(0, 3), (1, 4), (2, 1), (5, 10), (0, 0), (40, 5), (10_000, 3)]
 
 # The eight filters every step is checked against. Four name a declared field,
@@ -227,10 +228,7 @@ class Model:
 
     `generated` mirrors the counter behind a generated external id. It is one
     per generated id, and it does not reset on `clear`, so `vec_1` is issued once
-    in the life of an index. It used to be the internal id counter, which minted
-    both and reset on `clear`, so a generated id was reissued after one and a
-    record added without an id of its own could take a name an earlier record
-    still held elsewhere.
+    in the life of an index.
 
     `vectors_exact` goes false when a `quantized_only` index trains, because the
     raw vectors are released at that point and `get_records` returns a
@@ -286,7 +284,7 @@ class Model:
         self.metadata.clear()
         self.order.clear()
         # `generated` is deliberately not reset. The index's internal id counter
-        # is, and the two were one counter until they had to differ here.
+        # is, and generated ids come from a counter of their own.
         return removed
 
     def selected(self, condition):
@@ -317,9 +315,8 @@ def check(index, model, where):
     for record_id, metadata in listed:
         assert metadata == model.metadata[record_id], f"{where}: list metadata {record_id}"
 
-    # A page rather than the whole set. `list` partitions the tail away and
-    # sorts only the prefix, so an offset past the sorted window is a different
-    # path from the one the call above takes.
+    # A page rather than the whole set, so the window `offset` and `number` cut
+    # from the walk is held to the model's order.
     for offset, number in PAGES:
         page = index.list(number=number, offset=offset)
         assert [rid for rid, _ in page] == model.order[offset:offset + number], (
@@ -407,10 +404,10 @@ def check_search(index, model, rng, dim, where):
 # THE OPERATIONS
 # ============================================================================
 #
-# Each returns a short label for the trace. Weights are beside the table at the
-# bottom of this section; a uniform draw over seventeen would spend most of a
-# sequence adding, because records have to exist before anything can remove or
-# re-tag them, so the rare ones are weighted up to make them actually occur.
+# Each returns a short label for the trace, and `op_save_load` the reopened
+# index beside its label. Weights are beside the table at the bottom of this
+# section; records have to exist before anything can remove or re-tag them, so
+# the adds carry about half the weight and `clear` and `rebuild` the least.
 
 
 def batch_size(rng, model, config):
@@ -420,12 +417,10 @@ def batch_size(rng, model, config):
     a large batch half the time until it has crossed, and small ones after.
 
     The growth has to be deliberate because the removals outrun a gentle one.
-    `training_size` cannot go below 1000, and with `remove_where` and `delete`
-    each taking a filter that selects between a quarter and three quarters of
-    the index, a first attempt drawing 120 to 240 a quarter of the time peaked
-    at 652 records over 240 steps and never trained at all. Sizing the batch
-    against the threshold is what makes the crossing a property of the harness
-    rather than of the draw.
+    `training_size` cannot go below 1000, and `remove_where` and `delete` each
+    take a filter that selects between an eighth and three quarters of the
+    index. Sizing the batch against the threshold is what makes the crossing a
+    property of the harness rather than of the draw.
     """
     if config["crosses_training"] and not model.vectors_exact_threshold_crossed:
         if rng.below(2) == 0:
@@ -656,9 +651,9 @@ def op_clear(index, model, rng, config):
 
 
 def op_rebuild(index, model, rng, config):
-    # `m` alone, or `m` with a raised declaration. Rebuilding at the values it
-    # already holds is `compact`, which `rebuild` refuses, so at least one has
-    # to move.
+    # `m` alone, or `m` with `expected_size` at twice the records held and at
+    # least 1000. `rebuild` refuses a call that names none of the three, so `m`
+    # is named every time.
     new_m = rng.between(4, 24)
     if rng.below(2) == 0:
         nodes = index.rebuild(m=new_m)

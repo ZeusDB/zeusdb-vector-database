@@ -1,15 +1,13 @@
 //! The one checksum this crate computes, over any byte stream.
 //!
-//! It was declared inside `graph::dump`, which is where the first thing that
-//! needed it lives. `manifest.json` now records a digest per artefact and reads
-//! it back on load, so a second caller exists and the algorithm belongs to
-//! neither of them.
+//! The graph dump, the frame, the journal and the digest `manifest.json`
+//! records per artefact all carry it, so the algorithm belongs to none of
+//! them.
 //!
-//! **The bytes it produces are unchanged.** The constants, the word order, the
-//! carry buffer, the length fold and the final avalanche are the ones
-//! `graph::dump` has always written into a dump's header and trailer, so a dump
-//! written before this module existed still verifies and a dump written after
-//! it is byte-identical to one written before.
+//! **The bytes it produces are part of every format that carries it.** The
+//! constants, the word order, the carry buffer, the length fold and the final
+//! avalanche fix every sum a saved dump's header and trailer hold, so a saved
+//! dump verifies only while every one of them stays as it is.
 
 /// A 64 bit checksum over a byte stream, consuming eight bytes per step.
 ///
@@ -102,7 +100,7 @@ impl Checksum {
     }
 }
 
-/// Checksum a slice that is already in memory, being the header.
+/// Checksum a slice that is already in memory.
 pub fn checksum_of(bytes: &[u8]) -> u64 {
     let mut sum = Checksum::new();
     sum.write(bytes);

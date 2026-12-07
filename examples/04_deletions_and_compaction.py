@@ -6,8 +6,8 @@ node it leaves in the HNSW graph. Searches never return those nodes, but they
 hold memory and edge slots, and nothing clears them automatically.
 
 This file runs a week of churn against 2,000 records, shows the debris
-accumulating in `get_stats()`, calls `compact()`, and checks that every record
-survived it unchanged.
+accumulating in `get_stats()`, calls `compact()`, and checks that the record
+count and a search's page are the same after it.
 
 Run it with:
 
@@ -108,8 +108,8 @@ def main():
     # This catches people out. add() on an existing id removes the record first
     # and inserts the new one, so a key left out of the new metadata is gone
     # rather than kept from the old record.
-    # Metadata comes back as a dict whose key order is not stable between runs,
-    # so anything that prints one whole should sort it first.
+    # Metadata comes back as a dict with its keys in code point order, which
+    # the sort below keeps.
     def metadata_of(record_id):
         record = index.get_records(record_id, return_vector=False)[0]
         return dict(sorted(record["metadata"].items()))

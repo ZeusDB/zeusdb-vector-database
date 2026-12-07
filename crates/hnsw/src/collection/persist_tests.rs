@@ -1,11 +1,12 @@
-//! A collection with a sparse space on disk.
+//! A collection on disk.
 //!
 //! Every shape a collection can take, saved, reopened and searched to the
 //! same page: a dense space alone, a dense and a sparse space, and both with
 //! a text layer. What the directory holds, what the manifest declares, what
 //! an older reader would meet, and what a tokenizer the engine cannot write
-//! down does to a load. And what runs beside a save held between two of its
-//! phases.
+//! down does to a load. The graph dump a load reads back and a save writes
+//! again, and what a load reserves. And what runs beside a save held between
+//! two of its phases.
 
 use std::collections::HashMap;
 use std::sync::{mpsc, Arc};
@@ -144,7 +145,8 @@ fn rewrite_manifest(dir: &std::path::Path, edit: impl FnOnce(&mut Value)) {
 /// One page, as an external id and a score per hit.
 type Page = Vec<(String, f32)>;
 
-/// The three pages every shape is held to across a save and a load.
+/// The three pages the shape of a dense and a sparse space is held to across
+/// a save and a load.
 fn pages(collection: &Collection) -> (Page, Page, Page) {
     let params = collection.search_params(5, None, false, None).unwrap();
     let dense = collection.search_one(&[1.5, 3.0], None, params).unwrap();
@@ -311,7 +313,8 @@ fn a_sparse_space_round_trips_through_the_directory() {
     );
     drop(sparse);
 
-    // A save of the loaded collection is the same directory again.
+    // A save of the loaded collection writes the same postings and declares
+    // the same space again.
     let again = dir.path().join("again.zdb");
     loaded.save(again.to_str().unwrap()).unwrap();
     assert_eq!(
@@ -534,9 +537,9 @@ fn the_version_rule_holds_in_both_directions() {
 }
 
 /// The two artefacts of a save agree by construction, and a directory whose
-/// postings name a record the mappings do not, or whose dictionary is
-/// shorter than the term ids the postings carry, is refused rather than
-/// opened.
+/// postings name a record the mappings do not, whose dictionary is shorter
+/// than the term ids the postings carry, or which lacks the postings its
+/// manifest names, is refused rather than opened.
 #[test]
 fn a_space_out_of_step_with_the_mappings_is_refused() {
     let declaration = base()
@@ -684,7 +687,8 @@ fn the_raw_rebuild_fallback_keeps_every_internal_id_and_the_counter() {
         collection.add_records(records, vec![], false).total_errors,
         0
     );
-    // A removal and an overwrite, so the ids are not simply one to the count.
+    // Two removals and an overwrite, so the ids are not simply one to the
+    // count.
     assert!(collection.remove_point("r10".to_string()).unwrap());
     assert!(collection.remove_point("r11".to_string()).unwrap());
     let overwritten = record("r5", &[9.0, 9.0], None, "b");
@@ -1098,9 +1102,9 @@ fn a_directory_at_the_largest_m_and_the_smallest_dimension_reads_its_dump_and_wr
     );
 }
 
-/// Lists at or below their owners' levels that a version 2 graph dump
-/// leaves empty, the trailing ones the writer trims included, read off the
-/// file.
+/// Lists above layer 0 and at or below their owners' levels that a version 2
+/// graph dump leaves empty, the trailing ones the writer trims included, read
+/// off the file.
 fn empty_lists_at_or_below_levels(dump: &[u8]) -> usize {
     let length = |at: usize| u64::from_le_bytes(dump[at..at + 8].try_into().unwrap()) as usize;
     let count = |at: usize| u32::from_le_bytes(dump[at..at + 4].try_into().unwrap()) as usize;

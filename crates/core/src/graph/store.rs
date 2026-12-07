@@ -6,17 +6,11 @@
 //!
 //! # Why it is not inside the graph
 //!
-//! The graph's own arena was measured against a `Vec<Vec<T>>` of separate
-//! allocations and against a hash map keyed by external id, and the arena wins.
-//! A single contiguous block the graph reaches through a pointer was measured
-//! too, and costs nothing measurable at any of three dimensions.
-//!
 //! What separating it buys is that the block is addressable, dumpable and
 //! replaceable on its own. A vector can be fetched by an integer without the
 //! adjacency being present, which is the shape every comparator with a storage
 //! layer has and the shape a future that pages vectors from object storage
-//! needs. Nothing in this release does either, so that part is a bet rather
-//! than a measurement.
+//! needs.
 //!
 //! # The one copy rule
 //!
@@ -42,10 +36,11 @@ impl<T> VectorStore<T> {
     ///
     /// **The width is at least one.** A store of no width has no node it can
     /// address, since every node would occupy zero values and every slice
-    /// would be empty, so it is a state rather than a store. The two callers
-    /// that reach here from outside this module both refuse a zero before they
-    /// get here, and the assertion is what states that rather than leaving it
-    /// to be rediscovered. See [`Self::len`].
+    /// would be empty, so it is a state rather than a store. The shipped
+    /// callers outside this module refuse a zero before they get here or take
+    /// the width from a dump header held equal to the expected one, and the
+    /// assertion is what states that rather than leaving it to be
+    /// rediscovered. See [`Self::len`].
     pub(crate) fn with_capacity(dim: usize, records: usize) -> Self {
         debug_assert!(dim > 0, "a store of no width can address no node");
         VectorStore {
@@ -65,21 +60,20 @@ impl<T> VectorStore<T> {
     ///
     /// # The width is never zero, and this is still total
     ///
-    /// Every store is built by [`Self::with_capacity`], and both of its
-    /// callers refuse a zero width before they call it. `MutableGraph::new`
+    /// Every store is built by [`Self::with_capacity`]. `MutableGraph::new`
     /// returns an error on a zero dimension and `Backend::sized` clamps to one
-    /// before it, and `VectorGraph::open_raw_store` refuses one outright. A
-    /// zero here would therefore be a bug in this crate rather than bad input,
-    /// which is what the debug assertion on the constructor says.
+    /// before it, `VectorGraph::open_raw_store` refuses one outright, and the
+    /// dump readers take the width from a header held equal to the one the
+    /// loader expects. A zero here would therefore be a bug in this crate
+    /// rather than bad input, which is what the debug assertion on the
+    /// constructor says.
     ///
     /// It is written as a checked division anyway. The cost is nothing, since
     /// the hardware division already faults on zero and `checked_div` is the
     /// same instruction with the branch the compiler was going to emit; and
     /// what it buys is that an accessor stays total, so a future constructor
     /// that gets this wrong reports a count of zero rather than panicking
-    /// inside a `get_stats` call. This was an `if self.dim == 0` guard, which
-    /// says the same thing and which `clippy::manual_checked_ops` flags as of
-    /// Rust 1.97.
+    /// inside a `get_stats` call.
     #[inline]
     pub(crate) fn len(&self) -> usize {
         self.data.len().checked_div(self.dim).unwrap_or(0)

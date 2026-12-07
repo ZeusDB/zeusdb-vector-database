@@ -99,8 +99,8 @@ jobs:
         # from failing the job, so the steps below still run. The next step
         # catches the case this hides, being cargo-deny not running at all.
         #
-        # --locked, as every other cargo step in this project passes it, so the
-        # scan reads the tree a release would build.
+        # --locked, as every cargo step in ci.yml that accepts it passes it, so
+        # the scan reads the tree a release would build.
         run: |
           set -o pipefail
           cargo deny \

@@ -6,14 +6,14 @@
 # CI run can compile on different compilers and neither says so. This file is
 # in the tree, so every checkout reads the same version.
 #
-# The crate declares no rust-version and needs nothing newer than the pin.
+# No crate declares a rust-version, and none needs anything newer than the pin.
 #
 # How to bump it
 #
 # When a new stable lands, raise the version here, run
 #   cargo fmt --all -- --check
 #   cargo clippy --workspace --all-targets --locked -- -D warnings
-#   cargo test --workspace --locked
+#   cargo test --workspace --locked --no-default-features
 # from the repository root, fix whatever the new lints find, and commit the bump with
 # those fixes in the same change.
 #

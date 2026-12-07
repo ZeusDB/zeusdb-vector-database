@@ -6,39 +6,38 @@
 //!
 //! One `Vec` of eight byte postings per distinct dimension, reached through a
 //! dimension-to-slot map because a dimension is an arbitrary `u32`, sorted by
-//! record id and appended at the tail. The collection allocates internal ids
-//! from a counter that never goes backwards and never reuses a value, so every
-//! list receives its entries in increasing order and nothing ever inserts into
-//! the middle of one. The structure keeps a binary-search insert for an id out
-//! of order, so the property is its own rather than the caller's, and the
+//! position and appended at the tail. The collection files every record at a
+//! position past every one the index holds, so every list receives its
+//! entries in increasing order and nothing ever inserts into the middle of
+//! one. The structure keeps a binary-search insert for a position out of
+//! order, so the property is its own rather than the caller's, and the
 //! engine never takes that path.
 //!
 //! Beside the lists sits a forward arena holding every record's vector
 //! contiguously, with a span per record. It costs as many bytes as the
-//! postings themselves and it is load-bearing three times over. `remove`
-//! walks the record's own dimensions from it rather than every list, `compact`
-//! rebuilds the lists from it, and the enumerate-driven search scores every
-//! admitted record from it, which is the path that wins when the admit set is
-//! small.
+//! postings themselves and it is load-bearing. `remove` walks the record's
+//! own dimensions from it rather than every list, a save writes every live
+//! record from it, a record's vector is read back from it, and the
+//! enumerate-driven search scores every admitted record from it, which is the
+//! path that wins when the admit set is small.
 //!
 //! # Removal
 //!
 //! Removal is lazy. It marks the record dead, counts one dead posting on each
 //! list the record sits in, and rewrites a list once its dead share crosses a
-//! threshold. A stranded posting is pure waste in every scan of its list, and
-//! at half the corpus removed stranding alone triples a scan where the lazy
-//! rewrite holds it to a fifth over a compacted index. `compact` rewrites
-//! every list and the arena at once. The two other policies, stranding
-//! outright and unlinking eagerly, exist so the choice stays measurable.
+//! threshold. A stranded posting is pure waste in every scan of its list.
+//! `compact` rewrites every list and the arena at once. The two other
+//! policies, stranding outright and unlinking eagerly, exist so the choice
+//! stays measurable.
 //!
 //! # Search
 //!
 //! Term-at-a-time accumulation into a dense scratch buffer with a bounded
 //! top-k heap. An admit set that is a bitmap is tested by a loop
-//! monomorphised over the bit, since the trait-object call is a third of the
-//! scan when asked once per posting. A small admit set drives the search
-//! instead, being scored record by record from the forward arena, and the
-//! index chooses between the two from the unit costs it timed on itself.
+//! monomorphised over the bit, so the scan makes no trait-object call per
+//! posting. A small admit set drives the search instead, being scored record
+//! by record from the forward arena, and the index chooses between the two
+//! from the unit costs it timed on itself.
 //!
 //! # Term frequency weighting
 //!
@@ -55,10 +54,7 @@
 //! # What is not here
 //!
 //! No tokenizer, since the index sees term ids and weights alone, no
-//! block-max pruning and no segmented structure. A whole scan at fifty
-//! thousand records is under a millisecond at its tail, which is the same
-//! wall time as a graph search on the same records, and the structures that
-//! cut it pay for themselves an order of magnitude above that.
+//! block-max pruning and no segmented structure.
 //!
 //! # Log records
 //!

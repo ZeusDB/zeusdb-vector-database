@@ -13,14 +13,16 @@
 //! The vector shape lives on the [`Kind`] marker rather than on the index
 //! trait, because a generic associated type on the trait itself would cost
 //! object safety. `Box<dyn VectorIndex<Dense>>` is an ordinary trait object,
-//! and a new family of vector is a new marker and a new implementor with no
-//! change here.
+//! and a new family of vector is a new marker, a new [`SpaceKind`] and a new
+//! implementor with no change to the trait.
 //!
 //! # Ids and positions
 //!
 //! A [`RecordId`] is the collection's internal id, allocated from a counter
-//! that never goes backwards and never reuses a value. It is the name a record
-//! has in the journal and in every artefact.
+//! that issues no id a record has held until a `clear` removes every record
+//! and sets the counter back to zero. It is the name a record has in every
+//! binary artefact, and a journal's insert record carries it beside the
+//! record's external id.
 //!
 //! A [`Position`] is where a record sits in every per-record structure, and it
 //! is what crosses the seam: an index is told a record's position when it takes
@@ -35,9 +37,9 @@
 //! operations, because a posting visit and a distance evaluation are not the
 //! same amount of work and a planner comparing raw counts across arms would
 //! be wrong by the ratio between them. Each implementor multiplies its own
-//! count by a unit cost it timed on itself when it was opened, with a
-//! compiled-in floor for an index too small to time, and nothing persists the
-//! figure, since it moves with the machine and with the build.
+//! count by a unit cost it timed on itself, with a compiled-in floor for an
+//! index too small to time, and nothing persists the figure, since it moves
+//! with the machine and with the build.
 
 use std::any::Any;
 use std::fmt;
@@ -123,8 +125,8 @@ impl Position {
 /// Every artefact lists its records in increasing internal id, so a load
 /// finds each record's position by stepping forward. Where the input names
 /// every record the step is one comparison, and where it skips records, as a
-/// space a record may leave empty does, the cursor searches what is left of
-/// the list rather than stepping through it.
+/// space a record may leave empty does, the cursor steps past each record
+/// the input skips, one at a time.
 pub struct PositionWalk<'a> {
     ids: &'a [u32],
     next: usize,
@@ -160,8 +162,8 @@ impl<'a> PositionWalk<'a> {
 
 /// The name of one space in a collection. Never empty.
 ///
-/// The default space is a name the binding supplies, and it is an ordinary
-/// name to everything below the binding.
+/// The default space is a name `zeusdb_vector_hnsw` supplies, and it is an
+/// ordinary name to this crate.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SpaceName(String);
 
@@ -518,8 +520,9 @@ impl Selectivity {
 ///
 /// Nanoseconds rather than a count, for the reason the module documentation
 /// gives. The figure is an estimate from a unit cost the index timed on
-/// itself, and two arms' figures are comparable because both are in the same
-/// unit and both were timed on the same machine in the same build.
+/// itself, or from the compiled-in floor where the index is too small to
+/// time, and two timed arms' figures are comparable because both are in the
+/// same unit and both were timed on the same machine in the same build.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Cost {
     pub work_ns: f64,
@@ -528,10 +531,10 @@ pub struct Cost {
 
 /// Per-arm knobs an index reads and a planner may set.
 ///
-/// Every field is optional or defaults to off, so an index applies its own
-/// default where a caller says nothing, which is what `ef_search` does today.
-/// `ef`, `fetch` and `rerank` are a graph's knobs and a postings index ignores
-/// them.
+/// Every field but `idf` is optional or defaults to off, and `idf` defaults
+/// to [`IdfScope::Corpus`], so an index applies its own default where a
+/// caller says nothing, which is what `ef_search` does. `ef` is a graph's
+/// knob and a postings index ignores it. No index reads `fetch` or `rerank`.
 ///
 /// `boundary_ties` asks for an exact page to keep every record tied at the
 /// score of its last member rather than cutting through the tie. A caller
@@ -543,8 +546,8 @@ pub struct Cost {
 pub struct Budget {
     pub ef: Option<usize>,
     pub fetch: Option<usize>,
-    /// Rerank depth per result. Read by an index that holds something to
-    /// rerank against and ignored otherwise.
+    /// Rerank depth per result. No index reads it: a dense index reads
+    /// [`Budget::rescored`], and the caller rescores the page itself.
     pub rerank: Option<usize>,
     pub boundary_ties: bool,
     /// Whether the caller rescores every record of the page against its raw
@@ -564,14 +567,13 @@ pub struct Budget {
 ///
 /// A search under a filter ranks the admitted records, and a term common
 /// among them is a weak signal there however rare it is across the whole
-/// index. Weighting by the admitted corpus was measured to rank better than
-/// weighting by the whole index at every filter width tried, and the two are
-/// the same weighting when nothing is filtered, so the admitted corpus is the
+/// index. Weighting by the admitted corpus and weighting by the whole index
+/// are the same when nothing is filtered, and the admitted corpus is the
 /// default. The cost is one pass over the query's postings under the admit
-/// set, with a test of every record besides where the set is a predicate
-/// over metadata, and, where a filter admits a few hundred records, an
-/// estimate of rarity noisy enough to move a page slightly, which the
-/// measurement put an order of magnitude below the gain.
+/// set, or over the admitted records where the set enumerates them, with a
+/// test of every record besides where the set is a predicate over metadata,
+/// and, where a filter admits few records, an estimate of rarity noisy
+/// enough to move a page.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum IdfScope {
     /// The records the admit set admits.
@@ -709,8 +711,7 @@ pub trait VectorIndex<K: Kind>: Persist + Send + Sync {
     fn remove(&mut self, at: Position) -> Result<(), Error>;
 
     /// Entries removal has left behind and a compaction would reclaim, being
-    /// stranded nodes for a graph and dead postings for a postings index. The
-    /// collection's `compact` reads one figure across every space.
+    /// stranded nodes for a graph and dead postings for a postings index.
     fn stranded(&self) -> usize {
         0
     }
@@ -744,9 +745,8 @@ pub trait VectorIndex<K: Kind>: Persist + Send + Sync {
     ///
     /// The query is here because a postings index cannot price a search
     /// without it, since the postings it will visit are the lengths of the
-    /// lists the query names and those range over an order of magnitude on
-    /// one corpus. A graph ignores it and prices from `ef` and the record
-    /// count.
+    /// lists the query names, and those differ from list to list. A graph
+    /// ignores it and prices from `ef` and the record count.
     fn cost(&self, query: K::Query<'_>, k: usize, admitted: Option<&Selectivity>) -> Cost;
 
     /// Document frequencies of the dimensions named, over the records the
@@ -770,10 +770,11 @@ pub trait VectorIndex<K: Kind>: Persist + Send + Sync {
 
 /// What a manifest records about one artefact.
 ///
-/// `checksum` is absent for an artefact that streams itself and seeks back to
-/// fill its header, where hashing it whole would mean reading it back off
-/// the disk. Such an artefact carries its own checksums and the manifest
-/// records its length alone.
+/// `checksum` is absent for an artefact that carries its own checksums,
+/// being one that streams itself and seeks back to fill its header, where
+/// hashing it whole would mean reading it back off the disk, and a framed
+/// one, whose frame checksums its payload. The manifest records such an
+/// artefact's length alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ArtefactRecord {
     pub bytes: u64,
@@ -851,9 +852,9 @@ pub trait Restore: Sized {
 /// The artefact is durable before this returns, so a rename that moves the
 /// directory into place cannot be recorded while the bytes it names are still
 /// in the page cache. No digest is taken here: a framed artefact carries its
-/// own payload checksum, computed as the frame is closed, and a second pass
-/// over the buffer cost a save of a 70 MB artefact a seventh of its time. A
-/// writer that records a digest in the manifest computes one itself.
+/// own payload checksum, computed as the frame is closed, so a digest here
+/// would be a second pass over the buffer. A writer that records a digest in
+/// the manifest computes one itself.
 pub fn write_artefact(dir: &dyn Dir, name: &str, bytes: &[u8]) -> Result<(), Error> {
     dir.write(name, bytes)
 }
@@ -1098,8 +1099,9 @@ mod tests {
     }
 
     /// An artefact written through the helper reads back through the other,
-    /// and a byte flipped on disk, a wrong length, and a name the manifest
-    /// does not carry are each refused before parsing.
+    /// and a byte flipped on disk, a wrong length, a recorded length past the
+    /// caller's bound and a name the manifest does not carry are each refused
+    /// before parsing.
     #[test]
     fn an_artefact_round_trips_and_every_damage_is_refused() {
         let tmp = tempfile::tempdir().unwrap();

@@ -13,9 +13,10 @@
 //! for every id, then a save and a restore, then a compaction.
 //!
 //! The term frequency weighting has a verifier of its own, `verify_bm25`,
-//! whose brute force counts the document frequencies over the admitted
-//! records itself and applies the formula from its definition, under both
-//! corpus scopes, through the same states.
+//! whose brute force counts the document frequencies itself, over the
+//! admitted records or under the global scope over every live record, and
+//! applies the formula from its definition, under both corpus scopes,
+//! through the same states under the lazy policy alone.
 
 use std::collections::HashMap;
 
@@ -366,7 +367,7 @@ pub(crate) fn verify(regime: &str, n: usize, nq: usize) -> (usize, usize) {
 /// rather than from the index's scorer. The document frequencies are counted
 /// over the admitted live records by a walk of the corpus, or over every
 /// live record under the global scope, and each admitted live record is
-/// scored by a merge in ascending dimension order with the same single
+/// scored term by term in ascending dimension order with the same single
 /// precision arithmetic the scan applies, so the comparison is on exact
 /// equality. The mean length is the index's own, checked separately against
 /// a fresh sum.
@@ -723,9 +724,8 @@ fn the_splade_regime_matches_brute_force() {
     assert!(pages > 5_000);
 }
 
-/// The scale the structure was measured at. Run with `--ignored`, since a
-/// brute-force page over fifty thousand records takes a millisecond and the
-/// two regimes together compare over a hundred thousand of them.
+/// Run with `--ignored`, since every page it compares is scored by brute
+/// force over fifty thousand records.
 #[test]
 #[ignore]
 fn the_text_regime_matches_brute_force_at_scale() {

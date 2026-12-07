@@ -42,15 +42,7 @@ use crate::error::Error;
 
 /// The reciprocal rank constant a query applies unless told otherwise.
 ///
-/// The value the rule is most often published with, and measured rather
-/// than taken on faith. On this engine's own synthetic corpora, at a fetch
-/// equal to the page every value from 0 to 1,000 fuses to the same page,
-/// since the constant only reorders within the union of two pages the size
-/// of the result. At a fetch of ten times the page, where the union is
-/// larger than the result, values under 30 lose up to 0.07 of recall@10
-/// against this one and every value from 60 to 1,000 sits within 0.002 of
-/// it, so the published figure is on the plateau and nothing here depends
-/// on its exact value.
+/// The value the rule is most often published with.
 pub const DEFAULT_RRF_K: f32 = 60.0;
 
 /// How the pages of several arms become one page.
@@ -125,12 +117,12 @@ pub struct FusedHit<I> {
 pub fn fuse<I: Clone + Ord + Hash>(fusion: Fusion, pages: &[&[(I, f32)]]) -> Vec<FusedHit<I>> {
     let Fusion::ReciprocalRank { k } = fusion;
     let k = k as f64;
-    // Accumulated in double precision so the sum of reciprocals is the same
-    // number whichever page contributed first, and stored single at the end.
-    // A record's first appearance opens its entry, and every later page adds
-    // to it, found through a map from the id to its entry. A linear search
-    // over the open entries instead cost a quarter of a fused query at a
-    // fetch of a hundred, since every comparison was a string comparison.
+    // Accumulated in double precision and stored single at the end. A sum of
+    // two reciprocals is the same number whichever page contributed first, and
+    // a sum of more can differ with the page order in its last bits in double
+    // precision. A record's first appearance opens its entry, and every later
+    // page adds to it, found through a map from the id to its entry rather
+    // than by a search over the open entries.
     let total: usize = pages.iter().map(|page| page.len()).sum();
     let mut fused: Vec<(I, f64, Vec<Contribution>)> = Vec::with_capacity(total);
     let mut entry_of: HashMap<&I, usize> = HashMap::with_capacity(total);
@@ -206,9 +198,9 @@ mod tests {
         let rrf = |ranks: &[usize]| -> f32 {
             ranks.iter().map(|&r| 1.0 / (60.0 + r as f64)).sum::<f64>() as f32
         };
-        // 1 is first on the dense page and second on the sparse one, 3 is
-        // third and first, and the two sums are equal, so the tie goes to
-        // the lower id. 2 and 5 are on one page each, 4 is last.
+        // 1 is first on the dense page and second on the sparse one, and 3 is
+        // third and first, so 1 leads on the larger sum. 2 and 5 are on one
+        // page each, 4 is last.
         assert_eq!(ids(&fused), vec![1, 3, 2, 5, 4]);
         assert_eq!(fused[0].score, rrf(&[1, 2]));
         assert_eq!(fused[1].score, rrf(&[3, 1]));

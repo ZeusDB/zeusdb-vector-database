@@ -26,9 +26,8 @@
 //! filter on declared fields admitting every live record, above the dense
 //! scan threshold, is handed on as no filter at all,
 //! which spares a term weighted sparse arm the walk over the whole live set
-//! it would otherwise make, a fifth of such a query, and a dot product arm
-//! the bit test per posting, an eighth, while a dense traversal measures
-//! the same under either shape. It then prices every arm under that set,
+//! it would otherwise make, and a dot product arm the bit test per posting.
+//! It then prices every arm under that set,
 //! so a caller can see what a query
 //! costs before it runs, through [`Collection::explain`], and beside the
 //! page after it ran, through [`Page::plan`].
@@ -45,9 +44,9 @@
 //! taken after the sparse index's and held with it until the page is made.
 //! So the dictionary a text arm's terms are counted against is the one the
 //! postings it searches were counted against, which is the rule the text
-//! layer declares. An id counted before the guards were taken was an id a
-//! `clear` and an insert landing between the count and the search could
-//! reissue to another term, and the arm then searched postings that never
+//! layer declares. An id counted before the guards are taken could be
+//! reissued to another term by a `clear` and an insert landing between the
+//! count and the search, and the arm would then search postings that never
 //! carried its terms.
 
 use super::search::{AdmitPlan, Scored, MAX_TOP_K};
@@ -75,17 +74,11 @@ pub const MAX_ARMS: usize = 8;
 /// A fused page is cut from the union of the arms' pages, so a record just
 /// outside one arm's page cannot be lifted by its rank on the other, and
 /// the deeper each arm fetches the more the fusion has to work with.
-/// Measured on a synthetic corpus of 20,000 records where both arms carry
-/// signal about a known target, recall@10 of the target went from 0.684 on
-/// the better arm alone to 0.842 fused at a fetch of `k`, 0.892 at five
-/// times `k` and 0.919 at ten. Five is the largest multiple the dense arm
-/// pays nothing measurable for at a page of ten, since the traversal's
-/// default width under `cosine` and `dot` is the larger of twice the fetch
-/// and one hundred, so
-/// fetching fifty runs the traversal a single search runs and fetching a
-/// hundred doubles its width: a fused query at fetch fifty measured 1.06 to
-/// 1.13 of one at fetch ten with every interval including 1.0, and at a
-/// hundred 1.35 to 1.63. A postings scan's cost does not move with the
+/// Five is the largest multiple at which the dense arm runs the traversal a
+/// single search runs at a page of ten, since the traversal's default width
+/// under `cosine` and `dot` is the larger of twice the fetch and one hundred,
+/// so fetching fifty runs the traversal a single search runs and fetching a
+/// hundred doubles its width. A postings scan's cost does not move with the
 /// fetch. A caller with a large `k` who wants the dense arm at its default
 /// width sets `fetch`.
 pub const DEFAULT_FETCH_PER_K: usize = 5;
@@ -99,7 +92,7 @@ pub enum Arm<'a> {
         vector: &'a [f32],
         /// The traversal width, or the space's default for the page size.
         ef: Option<usize>,
-        /// The rerank depth on a quantized space. See `Collection::search`.
+        /// The rerank depth on a quantized space. See `Collection::rerank_plan`.
         rerank: Option<usize>,
     },
     /// The sparse space, asked with term ids and weights.
@@ -272,14 +265,9 @@ pub struct ArmPlan {
     ///
     /// The index's estimate of its own work, and nothing else. It leaves
     /// out what the collection pays around the arm, being the filter's
-    /// evaluation over the columns and the page's assembly, which together
-    /// measured near forty microseconds a query at fifty thousand records
-    /// whatever the filter admitted, and it is as good as the units the
-    /// index timed on itself, or took as fixed where it was too small to
-    /// time: a graph of a hundred dimensions priced its
-    /// searches at a third to a half of their measured time at every
-    /// selectivity, and one of fifteen hundred within a fifth at the broad
-    /// ones.
+    /// evaluation over the columns and the page's assembly, and it is as good
+    /// as the units the index timed on itself, or took as fixed where it was
+    /// too small to time.
     pub cost: Cost,
 }
 

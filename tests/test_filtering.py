@@ -102,12 +102,12 @@ def test_metadata_filtering_advanced():
 # ------------------------------------------------------------
 # Shared index for the operator tests below
 #
-# A filter is applied to the candidates the graph already returned, so a
-# filtered search sees exactly the candidate set an unfiltered search at the
-# same top_k and ef_search would return. OPERATOR_QUERY and
-# OPERATOR_SEARCH_KWARGS pin those parameters and the fixture asserts full
-# recall, which is what makes the exact result sets below valid assertions
-# rather than approximations.
+# A filter over these four records matches at most four, under
+# FULL_SCAN_THRESHOLD, so a filtered search scores every match exactly and, at
+# top_k 10, returns every match. That is what makes the exact result sets below
+# valid assertions rather than approximations. OPERATOR_QUERY and
+# OPERATOR_SEARCH_KWARGS pin the query and its parameters, and the fixture
+# asserts that an unfiltered search at them returns all four records.
 # ------------------------------------------------------------
 OPERATOR_QUERY = [1.0, 0.0, 0.0, 0.0]
 OPERATOR_SEARCH_KWARGS = {"top_k": 10, "ef_search": 200}
@@ -194,7 +194,7 @@ def test_filter_operator_eq(operator_index):
 
     # eq compares numbers by magnitude, so an integer field matches an equal
     # float target. count is the integer 10 for r01 and r04, and 10.0 selects
-    # both, exactly as lt and gte already did.
+    # both, exactly as lt and gte do.
     assert filtered_ids(index, {"count": {"eq": 10.0}}) == ["r01", "r04"]
 
     # Numeric equality does not extend to booleans. A boolean field is not
@@ -245,9 +245,9 @@ def test_filter_operators_lt_and_lte(operator_index):
     assert filtered_ids(index, {"count": {"lt": 10}}) == []
     assert filtered_ids(index, {"count": {"lte": 10}}) == ["r01", "r04"]
 
-    # Ordered comparison converts both sides through f64, so an integer field
-    # and a float bound compare as numbers. That is the opposite of eq and ne,
-    # which compare the Value variants.
+    # Ordered comparison compares numbers by magnitude, an integer as an
+    # integer and a mixed pair exactly, so an integer field and a float bound
+    # compare as numbers, as they do under eq and ne.
     assert filtered_ids(index, {"count": {"lt": 10.5}}) == ["r01", "r04"]
     assert filtered_ids(index, {"ratio": {"lt": 2.6}}) == ["r01", "r02"]
     assert filtered_ids(index, {"ratio": {"lte": 2.5}}) == ["r01", "r02"]
@@ -334,9 +334,9 @@ def test_filter_operator_in(operator_index):
 def test_filter_null_values(operator_index):
     index = operator_index
 
-    # A stored None becomes Value::Null, and Null is one of the four variants
-    # field_matches compares directly, so a bare None filter matches it. r01 is
-    # the only record whose nullable field is None.
+    # A stored None becomes Value::Null, and values_equal compares two nulls by
+    # serde_json equality, so a bare None filter matches it. r01 is the only
+    # record whose nullable field is None.
     assert filtered_ids(index, {"nullable": None}) == ["r01"]
     assert filtered_ids(index, {"nullable": {"eq": None}}) == ["r01"]
     assert filtered_ids(index, {"nullable": {"in": [None]}}) == ["r01"]
@@ -359,8 +359,8 @@ def test_filter_direct_equality_compares_arrays(operator_index):
     index = operator_index
 
     # An array filter value written without an operator is exact equality, the
-    # same comparison an explicit eq performs. The README describes direct
-    # equality as exact equality for any type and this is now that.
+    # same comparison an explicit eq performs. The README lists arrays among
+    # the values direct equality compares.
     assert filtered_ids(index, {"tags": ["tech"]}) == ["r02"]
     assert filtered_ids(index, {"tags": {"eq": ["tech"]}}) == ["r02"]
     assert filtered_ids(index, {"tags": ["ai", "science"]}) == ["r01"]
@@ -510,8 +510,8 @@ def test_filter_numeric_comparison_is_consistent_across_operators():
     assert ids({"ratio": 10}) == ["m1"]
     assert ids({"ratio": {"in": [10]}}) == ["m1"]
 
-    # Two integers above 2^53 that share an f64 representation stay distinct
-    # under the ordered operators as well as under equality.
+    # 2^53 and the integer above it share an f64 representation and stay
+    # distinct under the ordered operators as well as under equality.
     assert ids({"big": {"eq": 9007199254740993}}) == ["m1"]
     assert ids({"big": {"eq": 9007199254740992}}) == ["m2"]
     assert ids({"big": {"lte": 9007199254740992}}) == ["m2"]
@@ -529,19 +529,13 @@ def test_filter_numeric_comparison_is_consistent_across_operators():
 # ------------------------------------------------------------
 # The filtered page is the nearest matching records
 #
-# The filter used to run after the graph had cut to top_k, so a selective
-# filter returned whatever survived of a page it was never given a say in.
-# Measured on three real 100,000 record sets, post-filter recall tracked
-# selectivity exactly: 0.5010 at one match in two, 0.0090 at one in a hundred
-# and 0.0000 below that. It now decides which records are ranked, by one of two
-# paths.
+# The filter decides which records are ranked, by one of two paths.
 #
 # At or below FULL_SCAN_THRESHOLD matches the index walks the metadata, scores
 # every match and ranks them, which is exact. Above it the walk stops and the
-# graph traversal runs with the filter conjoined into the liveness predicate it
-# already carried, which is the graph's own recall. The tests below hold the
-# exact path to a brute force ranking and the graph path to a high overlap with
-# one.
+# graph traversal runs with the filter conjoined with its test of liveness,
+# which is the graph's own recall. The tests below hold the exact path to a
+# brute force ranking and the graph path to a high overlap with one.
 # ------------------------------------------------------------
 
 # Mirrors FULL_SCAN_THRESHOLD in crates/hnsw/src/collection/search.rs. The Rust
@@ -555,8 +549,10 @@ FILTER_DIM = 8
 def _filter_corpus(size=FILTER_CORPUS, dim=FILTER_DIM, seed=20260818):
     """A corpus whose metadata makes any selectivity exactly expressible.
 
-    ``bucket`` names one record in ``n`` for each n in the powers of ten, and
-    ``rank`` is the record's own index so a range filter matches an exact count.
+    ``s2``, ``s10``, ``s100`` and ``s1000`` are ``y`` on one record in two,
+    ten, a hundred and a thousand, ``one`` is ``y`` on record 4321 alone, and
+    ``rank`` is the record's own index so a range filter matches an exact
+    count.
     """
     rng = np.random.default_rng(seed)
     vectors = rng.standard_normal((size, dim)).astype(np.float32)
@@ -631,10 +627,9 @@ def test_a_broad_filter_keeps_the_graph_recall():
 def test_a_filter_matching_one_record_returns_that_record():
     """The case the exact path exists for.
 
-    Through the traversal alone this costs 128 to 359 milliseconds on a 100,000
-    record set, because the graph has to walk almost every node before it can
-    conclude there is nothing else to admit. Through the scan it is one walk of
-    the metadata.
+    Through the traversal alone the graph has to walk almost every node before
+    it can conclude there is nothing else to admit. Through the scan it is one
+    walk of the metadata.
     """
     index, _ = _filter_index()
     page = index.search(vector=[1.0] * FILTER_DIM, filter={"one": "y"}, top_k=10)
@@ -695,10 +690,10 @@ def test_the_scan_threshold_boundary_returns_one_page():
 def test_the_filtered_page_does_not_depend_on_hash_order():
     """A filtered page is the same in a fresh interpreter.
 
-    The scan walks the metadata store in ``HashMap`` order, which the standard
-    library seeds afresh in every process, so two equally distant records would
-    come back in an order that varied run to run without a tie break on the
-    external id. This runs the same query in three subprocesses.
+    The scan walks the metadata store in position order, and the collection
+    breaks a tie at equal distance on the external id, so two equally distant
+    records come back in one order in every process. This runs the same query
+    in three subprocesses.
     """
     script = textwrap.dedent(
         """
@@ -786,13 +781,13 @@ def test_a_quantized_index_filters_on_both_paths(storage_mode):
 
 
 def test_a_filtered_search_survives_a_concurrent_insert():
-    """The guards are held longer now, so this is where a deadlock would show.
+    """A filtered search holds its guards for the whole traversal.
 
-    The filter predicate reads the metadata store, so a filtered search holds
-    ``vector_metadata`` across the whole traversal rather than only afterwards,
-    and it holds the graph guard beside it. Both paths are exercised here, since
-    the rank filter admits every record and so runs above the threshold, and
-    ``s1000`` admits six and so runs below it.
+    That is where a deadlock would show. The filter predicate reads the
+    metadata store, so a filtered search holds ``vector_metadata`` across the
+    whole traversal, and it holds the graph guard beside it. Both paths are
+    exercised here, since the rank filter admits every record and so runs
+    above the threshold, and ``s1000`` admits six and so runs below it.
     """
     index, vectors = _filter_index()
     errors = []
@@ -839,7 +834,7 @@ def test_a_filtered_search_survives_a_concurrent_insert():
         assert not worker.is_alive(), "a worker did not finish, which is a deadlock"
     assert not errors, errors
 
-    # The inserted records carry s1000 "n", so the selective page is unchanged.
+    # The inserted records carry one "n", so the selective page is unchanged.
     page = index.search(vector=vectors[0], filter={"one": "y"}, top_k=5)
     assert [hit["id"] for hit in page] == ["r04321"]
 
@@ -847,9 +842,9 @@ def test_a_filtered_search_survives_a_concurrent_insert():
 # ------------------------------------------------------------
 # Boolean composition
 #
-# `$and`, `$or` and `$not` are the three reserved keys. A mapping is still a
+# `$and`, `$or` and `$not` are the three reserved keys. A mapping is a
 # conjunction of its entries, and a group is one entry of that conjunction, so
-# every filter written before this existed means what it always did.
+# a mapping with no group is the conjunction of its fields.
 # ------------------------------------------------------------
 
 # Mirrors MAX_FILTER_DEPTH in crates/core/src/filter.rs.
@@ -871,9 +866,9 @@ def _nest(depth):
 def test_or_selects_the_union_of_its_branches(operator_index):
     index = operator_index
 
-    # Neither branch alone selects both records, and the flat language could
-    # not ask for their union because a mapping is a conjunction and a field
-    # maps to one condition.
+    # Neither branch alone selects both records. A mapping is a conjunction and
+    # a field maps to one condition, so outside `in` and `any` over one field a
+    # flat filter cannot ask for a union.
     assert filtered_ids(index, {"name": "Alpha.pdf"}) == ["r01"]
     assert filtered_ids(index, {"name": "Beta.txt"}) == ["r02"]
     assert filtered_ids(
@@ -913,8 +908,9 @@ def test_and_is_explicit_as_well_as_implicit(operator_index):
         {"$and": [{"count": {"gte": 10}}, {"$or": [{"flag": False}, {"count": 30}]}]},
     ) == ["r02", "r03"]
 
-    # An empty conjunction matches every record, which is what `all` against an
-    # empty array already does and what an empty filter does.
+    # An empty conjunction matches every record, which is what an empty filter
+    # does, and what `all` against an empty array does for every record that
+    # carries the field.
     assert filtered_ids(index, {"$and": []}) == OPERATOR_ALL_IDS
 
 
@@ -949,12 +945,12 @@ def test_not_makes_an_absent_field_expressible(operator_index):
     # `{"field": {"all": []}}` is the empty conjunction, so it holds for every
     # value the field can carry and fails only where the field is missing.
     # That makes it "the field is present", and its negation is the filter for
-    # a missing field, which the language had no way to write before.
+    # a missing field.
     assert filtered_ids(index, {"nested": {"all": []}}) == ["r01"]
     assert filtered_ids(index, {"$not": {"nested": {"all": []}}}) == ["r02", "r03", "r04"]
 
     # r03 carries tags as an empty array and r04 carries no tags at all, so the
-    # two questions have different answers and both are now askable.
+    # two questions have different answers and both are askable.
     assert filtered_ids(index, {"$not": {"tags": {"all": []}}}) == ["r04"]
     assert filtered_ids(index, {"tags": []}) == ["r03"]
 
@@ -973,7 +969,7 @@ def test_reserved_keys_are_three_names_and_not_the_dollar_namespace():
     hits = index.search(vector=[1.0, 0.0, 0.0, 0.0], filter={"$price": {"lt": 15}}, top_k=5)
     assert [hit["id"] for hit in hits] == ["a"]
 
-    # A field genuinely named $or is no longer filterable, and it fails loudly
+    # A field genuinely named $or is not filterable, and it fails loudly
     # rather than selecting the wrong records. The metadata itself is intact.
     with pytest.raises(ValueError, match="reserved filter key"):
         index.search(vector=[1.0, 0.0, 0.0, 0.0], filter={"$or": "kept"}, top_k=5)
@@ -1025,11 +1021,11 @@ def test_group_nesting_is_bounded(operator_index):
 
 
 def test_a_deeply_nested_value_is_refused_rather_than_overflowing_the_stack():
-    """A pathological filter raises where it used to kill the process.
+    """A pathological filter raises rather than overflowing the stack.
 
     Nesting is converted out of Python before any filter code sees it, and that
-    recursion had no bound. About four thousand levels overflowed the stack,
-    which takes the interpreter with it rather than raising.
+    recursion stops past 128 levels with ValueError, where an overflow of the
+    stack would take the interpreter with it rather than raising.
     """
     index = VectorDatabase().create("hnsw", dim=4, expected_size=8)
     index.add({"ids": ["a"], "vectors": [[1.0, 0.0, 0.0, 0.0]], "metadatas": [{"x": 1}]})
@@ -1042,7 +1038,7 @@ def test_a_deeply_nested_value_is_refused_rather_than_overflowing_the_stack():
 
     # Metadata arrives through the same conversion and is bounded the same way.
     # `add` collects parse errors rather than raising them, which is what it
-    # already did for every other malformed record, so the depth shows up as a
+    # does for every other malformed record, so the depth shows up as a
     # refused record and the index is left holding what it held.
     result = index.add({"ids": ["b"], "vectors": [[0.0, 1.0, 0.0, 0.0]],
                         "metadatas": [{"x": deep}]})
@@ -1123,10 +1119,10 @@ def test_a_disjunction_crosses_the_scan_threshold_neither_branch_crosses():
 def test_every_filter_valid_before_composition_selects_the_same_records(operator_index):
     """The regression set for the flat language, held against fixed answers.
 
-    Every shape below was valid before `$and`, `$or` and `$not` existed. The
-    expected ids were taken from the build immediately before the change and
-    are asserted rather than recomputed, so a change in evaluation shows up
-    here rather than being absorbed by a helper that changed with it.
+    Every shape below is a flat filter, using none of `$and`, `$or` and
+    `$not`. The expected ids are asserted rather than recomputed, so a change
+    in evaluation shows up here rather than being absorbed by a helper that
+    changed with it.
     """
     index = operator_index
 

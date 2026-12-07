@@ -97,9 +97,9 @@ const LOG_TARGET: &str = "zeusdb_vector_database::graph::dump";
 /// Layers a graph can hold, which is part of the on-disk contract.
 ///
 /// Both versions record it and refuse a dump declaring any other value, so it
-/// is a number the format fixes rather than a tuning knob. Every per node
-/// array in the structure is sized by it and `super::traverse` walks down from
-/// it.
+/// is a number the format fixes rather than a tuning knob. The graph's layer
+/// table holds a count for each layer below it, and every level the level
+/// generator draws is below it.
 pub const NB_LAYER_MAX: u8 = 16;
 
 /// Where a point sits, being its layer and its rank within that layer.
@@ -140,8 +140,8 @@ pub(super) struct LoadedPoint<T> {
 /// The one file a dump writes, and the one the loader reads.
 pub const DUMP_FILENAME: &str = "hnsw_index.zdbgraph";
 
-/// The two files the vendored graph crate wrote as its dump, which a
-/// directory saved by 0.6.0 or earlier holds and no reader reads.
+/// The two files of a graph dump format no reader reads, which a directory
+/// below format 5.0.0 can hold in place of [`DUMP_FILENAME`].
 ///
 /// A save removes them where it finds them beside the dump it writes. The
 /// completeness check in `persistence` reads the same two names.
@@ -193,8 +193,8 @@ pub(crate) enum GraphKind {
     L1 = 3,
     CosinePq = 4,
     L2Pq = 5,
-    /// Quantized l1. Refused at load, so no directory this build writes
-    /// carries one. The number stays reserved.
+    /// Quantized l1. Refused at `create()` and at load, so no directory this
+    /// build writes carries one. The number stays reserved.
     /// `validate_space_supports_quantization` in `collection/construct.rs`
     /// records the measurement that keeps the pair refused.
     L1Pq = 6,
@@ -841,9 +841,9 @@ where
     Ok(())
 }
 
-/// Remove the vendored dump's two files where they sit beside the dump `name`
-/// just written, under whatever prefix its name carries. Best effort: a file
-/// that will not go is logged and the save stands.
+/// Remove the two files [`LEGACY_DUMP_FILENAMES`] names where they sit beside
+/// the dump `name` just written, under whatever prefix its name carries. Best
+/// effort: a file that will not go is logged and the save stands.
 fn remove_legacy_dumps(dir: &dyn Dir, name: &str) {
     let prefix = name.rfind('/').map_or("", |slash| &name[..=slash]);
     for legacy in LEGACY_DUMP_FILENAMES {
@@ -1610,8 +1610,9 @@ fn check_topology(region: &[u8], nb_point: usize, m: usize) -> Result<TopologyWa
 }
 
 /// A walk over a topology region [`check_topology`] accepted, node by node
-/// in layer then rank order. Only [`check_topology`] makes one, so the walk
-/// reads bytes that were read and accepted in the same order.
+/// in layer then rank order. Only [`check_topology`] makes one, and the
+/// tests' `read_topology` once `check_topology` has accepted the same region,
+/// so the walk reads bytes that were read and accepted in the same order.
 pub(super) struct TopologyWalk<'a> {
     region: &'a [u8],
     at: usize,
@@ -1663,8 +1664,10 @@ pub(super) struct ParsedDump<T> {
 }
 
 /// A version 2 dump parsed into points, every entry carrying a distance of
-/// zero, with every refusal [`read_dump_at`] makes in the same order and the
-/// same words, a topology the reader would hand rows back for included.
+/// zero, with every refusal [`read_dump_at`] makes where `positions` is
+/// `None`, in the same order and the same words, a topology that fails its
+/// checksum or [`check_topology`] included. A version 1 dump is parsed by
+/// [`v1::parse_dump`].
 #[cfg(test)]
 pub(super) fn parse_dump<T>(
     dir: &dyn Dir,
@@ -1722,8 +1725,9 @@ where
 
 /// The graph `MutableGraph::from_points` builds from a version 2 dump, every
 /// list decoded into a block of its own, with every refusal [`read_dump`]
-/// gives, in the same order and in the same words. The tests and the fuzzer
-/// hold the reader to it graph for graph and refusal for refusal.
+/// gives, in the same order and in the same words. A version 1 dump is read
+/// by [`v1::read_dump_reference`]. The tests and the fuzzer hold the reader
+/// to it graph for graph and refusal for refusal.
 #[cfg(test)]
 pub(super) fn read_dump_reference<T, D>(
     dir: &dyn Dir,

@@ -3,15 +3,18 @@
 //! What every index crate stands on, and it names nothing of Python: the
 //! error type, the checksum, the clock and the spellings for the times an
 //! index's files record, the seeded generator, the filter language and
-//! the column store that answers it, the distance kernels, the product
-//! quantizer, the scalar codec, the graph with its dump format, the seam every index sits
-//! behind, being the index trait, the admit family and the persistence traits
-//! in `space` and `admit`, the fusion that combines several indexes'
-//! pages into one, the write-ahead journal's format with its reader and
-//! the operations it records, the storage a saved collection is kept in
-//! with its one implementation over the filesystem, the abort hook a crash
-//! test kills a process at, and the hook a test panics or pauses at inside a
-//! mutation.
+//! the column store that answers it, the bitmap of positions, the id store,
+//! the metadata store and the read of a record's metadata, the distance
+//! kernels, the product quantizer, the scalar codec, the graph with its dump
+//! format, the frame a whole-buffer artefact is written inside, the seam
+//! every index sits behind, being the index trait, the admit family and the
+//! persistence traits in `space` and `admit`, the fusion that combines
+//! several indexes' pages into one, the write-ahead journal's format with
+//! its reader and the operations it records, the storage a saved collection
+//! is kept in with its one implementation over the filesystem, the size of a
+//! standard hash table for the memory a structure prices, the abort hook a
+//! crash test kills a process at, and the hook a test panics or pauses at
+//! inside a mutation.
 //! The binding takes this crate as a path
 //! dependency and reaches it through the re-exports below, so the crate's
 //! surface is this file's `pub use` list and nothing else.
@@ -22,18 +25,18 @@
 //!
 //! # Log records
 //!
-//! The three modules that emit `tracing` records name their target as
+//! The four modules that emit `tracing` records name their target as
 //! `zeusdb_vector_database::...`, which is the package a user configures
 //! logging by, rather than taking this crate's name from `module_path!()`.
 //! The filter directive the binding installs and a `RUST_LOG` directive both
 //! match a target by prefix, so a module moving between crates must not move
 //! its records out of that prefix. See `LOG_TARGET` in `graph/mod.rs`,
-//! `graph/dump.rs` and `storage/fs.rs`.
+//! `graph/dump.rs`, `journal.rs` and `storage/fs.rs`.
 //!
 //! # Tests
 //!
 //! `cargo test -p zeusdb-vector-core` compiles this crate and its
-//! dependencies alone. The `test-support` feature exposes [`test_support`]
+//! dependencies alone. The `test-support` feature exposes `test_support`
 //! for a test in another crate that measures against the same data, and
 //! nothing but a test target turns it on. The `pause-points` feature, which
 //! `test-support` turns on, exposes the points a test panics or pauses at;
@@ -73,7 +76,7 @@ mod rng;
 mod space;
 mod storage;
 mod table;
-// Test data two test modules measure against, so it is defined once.
+// Test data several test modules measure against, so it is defined once.
 #[cfg(any(test, feature = "test-support"))]
 mod test_vectors;
 
@@ -99,10 +102,10 @@ pub use frame::{
     FRAME_HEADER_BYTES, FRAME_MAGIC, FRAME_OVERHEAD_BYTES, FRAME_TRAILER_BYTES,
 };
 pub use fusion::{fuse, Contribution, FusedHit, Fusion, DEFAULT_RRF_K};
+pub use graph::dump::{DUMP_FILENAME, LEGACY_DUMP_FILENAMES, NB_LAYER_MAX};
 // The dump fuzzer's mutator, for a fuzzer in another crate that mutates a
 // saved directory's dump. Present under the `test-support` feature and in
 // this crate's own tests; see `graph::dump_fuzz`.
-pub use graph::dump::{DUMP_FILENAME, LEGACY_DUMP_FILENAMES, NB_LAYER_MAX};
 #[cfg(any(test, feature = "test-support"))]
 pub use graph::dump_fuzz;
 #[cfg(any(test, feature = "test-support"))]
@@ -146,8 +149,8 @@ pub use operation::{
     AbortReason, Fitted, FittedRef, InsertParts, Operation, Values, STAMP_CEILING,
 };
 // The hook a test panics or pauses at inside a mutation, and the pause it
-// waits on. An empty function in every build without the `pause-points`
-// feature; see `panic_point`.
+// waits on. An empty function in every build but this crate's own tests and
+// one with the `pause-points` feature; see `panic_point`.
 #[cfg(any(test, feature = "pause-points"))]
 pub use panic_point::{
     arm as panic_arm, disarm as panic_disarm, pause_arm, pause_call, pause_disarm, Pause, PauseAt,

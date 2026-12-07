@@ -7,8 +7,9 @@
 //! checkpoint are the same collection, artefact for artefact. A record
 //! carries three values the mutation would otherwise issue, being the
 //! internal id, the graph level and a term's id, and `apply` installs at
-//! them rather than issuing its own, checking each against what the
-//! collection would have issued. An insert's id moves the counter behind
+//! them rather than issuing its own, checking the internal id and the
+//! term's id against what the collection would have issued and the level
+//! against the graph's room. An insert's id moves the counter behind
 //! generated ids past its `vec_N`, through the install the live collection
 //! runs, so the next generated id after a replay follows every id the
 //! replay applied.
@@ -33,12 +34,13 @@
 //! applied.
 //!
 //! `apply` is for a record of a journal of format version 2, and
-//! `apply_legacy` for one of version 1, which releases from 0.11.0 to 0.13.0
-//! wrote. The two differ in training alone. A version 2 `Train` record
-//! carries what the training fitted and `apply` installs it, so no insert
-//! trains. A version 1 `Train` record carries the stamp alone, so under
-//! `apply_legacy` the insert that fills the training set trains, as those
-//! releases did, and the record restamps the training.
+//! `apply_legacy` for one of version 1. The two differ in training and in an
+//! insert past the id ceiling, which `apply_legacy` passes over where the
+//! counter stands at the last id; see it. A version 2 `Train` record carries
+//! what the training fitted and `apply` installs it, so no insert trains. A
+//! version 1 `Train` record carries the stamp alone, so under `apply_legacy`
+//! the insert that fills the training set trains, and the record restamps
+//! the training.
 
 use super::insert::{Admitted, MutationGuard};
 use super::training::Trained;
@@ -57,14 +59,14 @@ impl Collection {
     ///
     /// - `Insert`. The internal id is held under the id ceiling and equal to
     ///   the one the counter would issue next, the record's id must not be
-    ///   held already, the vector is the declared width and finite, which
-    ///   is the refusal `add` makes at its door, a sparse half is held to the
-    ///   space's rules under its weighting and to the forward arena's
-    ///   ceiling, and the graph's room is taken at the level the record
-    ///   names, as admission holds them. The id is then issued, no level is
-    ///   drawn, and the record is installed at the level it names through
-    ///   the path `add` installs through. Nothing trains, since the
-    ///   training's own record follows.
+    ///   held already, the vector is the declared width and finite, as `add`
+    ///   holds it at its door, a sparse half is held to the space's rules
+    ///   under its weighting and to the forward arena's ceiling, the id is
+    ///   held to what the id store can name, and the graph's room is taken
+    ///   at the level the record names, as admission takes it. The id is
+    ///   then issued, no level is drawn, and the record is installed at the
+    ///   level it names through the path `add` installs through. Nothing
+    ///   trains, since the training's own record follows.
     /// - `Remove`. Every id must be held, since the record named what was
     ///   held. Then the removal.
     /// - `UpdateMetadata`. The id must be held. Then the replacement.
@@ -103,8 +105,8 @@ impl Collection {
     /// off the training trigger once it is installed, so the insert that
     /// fills the set trains, stamping the training from the clock. An
     /// `Insert` naming an internal id past the last one a collection issues
-    /// is passed over where the counter stands at that id, since a release
-    /// before 0.12.0 issued such an id, refused it at its id store and never
+    /// is passed over where the counter stands at that id, since the writer
+    /// of such a record issued its id, refused it at its id store and never
     /// held the record. A `Train` record carries the stamp alone: the
     /// quantizer must be fitted, since the record was written as a training
     /// began, and the stamp is installed.
@@ -126,10 +128,10 @@ impl Collection {
         }
         let mismatch = |detail: String| Error::JournalReplayMismatch { detail };
         let applied = match operation {
-            // An insert of a version 1 journal past the last id, which a
-            // release before 0.12.0 issued and its id store then refused, so
-            // its index never held the record. Passed over where the counter
-            // stands at the last id, as that release's stood past it.
+            // An insert of a version 1 journal past the last id, which its
+            // writer issued and its id store then refused, so its index never
+            // held the record. Passed over where the counter stands at the
+            // last id, as its writer's stood past it.
             Operation::Insert { internal_id, .. }
                 if legacy
                     && internal_id > MAX_INTERNAL_ID as u64
@@ -463,8 +465,9 @@ impl Collection {
         Ok(())
     }
 
-    /// The `Insert` arm of `apply`, with the mutation guard held, up to the
-    /// training trigger, which the arm sets off once this returns.
+    /// The `Insert` arm of `apply` and of `apply_legacy`, with the mutation
+    /// guard held, up to the training trigger, which the arm sets off once
+    /// this returns under `apply_legacy` alone.
     fn apply_insert(
         &self,
         id: String,

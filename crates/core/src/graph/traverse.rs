@@ -1,25 +1,16 @@
 //! The traversal, over whatever structure holds the topology.
 //!
-//! This is the vendored `Hnsw::search_filter` with patch 4 applied, ported once
-//! and written against an accessor rather than against a layout.
+//! Written against an accessor rather than against a layout.
 //! [`super::mutable::MutableGraph`], whose fixed-capacity slabs are the shape
-//! construction needs, is what implements that accessor. It was written for two
-//! structures, the other being a frozen CSR for a loaded read-only index, and
-//! both returned the same page from the same topology because both ran this
-//! code. The CSR is gone and the accessor is what remains of it.
-//!
-//! The port was proved against the vendored traversal over 45,465 pages of real
-//! data. Lifting it out of `flat.rs` unchanged is what carries that proof
-//! onto the second structure: the parity tests that held the CSR to the
-//! vendored page still run, and the new ones differ only in which accessor is
-//! passed in.
+//! construction needs, is what the accessor reads, through `Bound` for a
+//! search and `Pending` for an insertion.
 
 use super::dump::NB_LAYER_MAX;
 use super::{Distance, GraphHit};
 use crate::distance::farthest_if_nan;
 use std::collections::BinaryHeap;
 
-/// Layers every graph carries, which is the vendored crate's fixed count.
+/// Layers every graph carries, the fixed count [`NB_LAYER_MAX`].
 pub(super) const LAYERS: usize = NB_LAYER_MAX as usize;
 
 /// What the traversal needs of a graph, and nothing more.
@@ -29,8 +20,7 @@ pub(super) const LAYERS: usize = NB_LAYER_MAX as usize;
 /// one by node and layer hands back a slice of node indices in the graph's own
 /// order.
 pub(super) trait Topology {
-    /// The element type stored vectors hold. The bounds are the vendored
-    /// `Distance` trait's own, since it is what evaluates them.
+    /// The element type stored vectors hold.
     type Elem: Send + Sync;
     /// What evaluates the distance between a query and a stored vector,
     /// being the scorer of the path the traversal runs on.
@@ -51,9 +41,8 @@ pub(super) trait Topology {
 
     /// Nodes whose top level is exactly `layer`.
     ///
-    /// The vendored `points_by_layer` is a partition rather than a nesting, so
-    /// this counts the points the layer owns and not the points that carry
-    /// adjacency there.
+    /// The layers partition the nodes rather than nest them, so this counts the
+    /// points the layer owns and not the points that carry adjacency there.
     fn layer_len(&self, layer: usize) -> usize;
 
     /// One node's stored vector.
@@ -69,11 +58,10 @@ pub(super) trait Topology {
 
 /// A heap entry: one node ordered by its distance to the query.
 ///
-/// The ordering is the vendored `PointWithOrder` ordering exactly, being the
-/// distance alone with the same panic on a NaN, so `std::BinaryHeap` evolves
-/// through the identical sequence of comparisons and equal distances resolve
-/// identically. The node index takes no part in the order. No NaN reaches a
-/// heap, since every distance a traversal pushes passes [`farthest_if_nan`].
+/// The ordering is the distance alone, with a panic on a NaN, so equal
+/// distances resolve by the heap's own sequence of comparisons. The node index
+/// takes no part in the order. No NaN reaches a heap, since every distance a
+/// traversal pushes passes [`farthest_if_nan`].
 #[derive(Clone, Copy, Debug)]
 pub(super) struct OrderedNode {
     pub(super) dist_to_ref: f32,
@@ -99,9 +87,8 @@ impl Ord for OrderedNode {
         if !self.dist_to_ref.is_nan() && !other.dist_to_ref.is_nan() {
             self.dist_to_ref.partial_cmp(&other.dist_to_ref).unwrap()
         } else {
-            // The vendored ordering's exact behaviour, message included. No
-            // NaN reaches a heap, since every distance a traversal pushes
-            // passes `farthest_if_nan`, so this holds that rule.
+            // No NaN reaches a heap, since every distance a traversal pushes
+            // passes `farthest_if_nan`, so this panic holds that rule.
             panic!("got a NaN in a distance");
         }
     }
@@ -109,10 +96,8 @@ impl Ord for OrderedNode {
 
 /// Nodes already seen by one traversal, as one bit each.
 ///
-/// The vendored `search_layer` keeps a `HashMap<PointId, Arc<Point>>` and asks
-/// `contains_key` before inserting. Only the set membership is ever read, so
-/// this carries the membership and nothing else: no hash, no allocation per
-/// visit, one allocation per search.
+/// Only the set membership is ever read, so this carries the membership and
+/// nothing else: no hash, no allocation per visit, one allocation per search.
 struct Visited {
     words: Vec<u64>,
 }
@@ -142,52 +127,11 @@ const CACHE_LINE: usize = 64;
 
 /// Leading cache lines of a neighbour's vector to hint before it is scored.
 ///
-/// This was swept on the three real sets at 100,000 records against a build
-/// with the hint absent, alternating the builds over six rounds and
-/// taking the minimum of every pass. The figure is the whole unfiltered search
-/// through the Python entry point, so it prices the traversal plus the fixed
-/// cost of the call around it rather than the traversal alone.
-///
-/// | Lines | Bytes hinted | sift-128 | glove-100 | dbpedia-1536 |
-/// |---:|---:|---:|---:|---:|
-/// | no hint at all | 0 | 376.9 us | 358.4 us | 1,154.5 us |
-/// | 0 | 0 | 382.0 us | 352.6 us | 1,160.1 us |
-/// | 2 | 128 | 316.5 us | 340.1 us | 1,158.0 us |
-/// | 4 | 256 | 324.8 us | 310.6 us | 1,159.1 us |
-/// | 8 | 512 | 304.1 us | 290.7 us | 1,155.4 us |
-/// | 16 | 1,024 | 299.4 us | 293.9 us | 1,174.3 us |
-/// | 32 | 2,048 | 293.5 us | 261.2 us | 1,204.9 us |
-///
-/// The zero row is this function compiled with the hint clamped away, which
-/// leaves the hoisted neighbour slice and a call that inlines to nothing. It
-/// lands within one percent of the no-hint build at all three dimensions, so
-/// the restructuring costs nothing and every difference below is the hint.
-///
-/// **Eight, sixteen and thirty-two are the same code at 128 and 100
-/// dimensions.** A sift vector is 512 bytes, being exactly eight lines, and a
-/// glove one is 400 bytes, being seven, so the clamp against the vector's own
-/// length makes all three issue an identical number of hints. Their measured
-/// figures differ by 3.5 percent on sift and 12.6 percent on glove, and that is
-/// this machine's noise floor on a minimum of sixty passes rather than an
-/// effect. Read against it, the hint is worth **1.24 times on sift and 1.23
-/// times on glove**, and two and four lines are worth less because they cover
-/// part of a row.
-///
-/// **At 1,536 dimensions no line count is worth anything.** A dbpedia vector is
-/// 6,144 bytes, being 96 lines, so two, four, eight, sixteen and thirty-two are
-/// five genuinely different amounts of hinting and all five land inside 4.4
-/// percent of the no-hint build. An earlier sweep measured 1.01 to 1.08 times
-/// there and flagged that its null result might be an artefact of its own eight
-/// line cap. **It is not.** The cause is in the bandwidth: at 1,536
-/// dimensions the hardware streamer has a 96 line run to work with once the
-/// first line lands and the search is already within 1.43 times the sequential
-/// floor, where at 128 dimensions a row is eight lines, there is no run to
-/// stream, and the search pays four times that floor.
-///
-/// Eight is the value chosen. It is the smallest count that covers a whole row
-/// at both dimensions the hint is worth anything at, and nothing above it can
-/// add there because the clamp discards it. Compiled where the prefetch that
-/// reads it is.
+/// The count is clamped to the lines the vector itself occupies, so a count at
+/// or above a row's line count hints the row at every 64 bytes from its start
+/// and nothing past it. Eight lines are 512 bytes, the length of a row of 128
+/// `f32` values, and a longer row has its first eight lines hinted. Compiled
+/// where the prefetch that reads it is.
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 const PREFETCH_LINES: usize = 8;
 
@@ -196,10 +140,7 @@ const PREFETCH_LINES: usize = 8;
 ///
 /// A prefetch is a hint and nothing else. It moves no data the program can
 /// observe, sets no flag, and the architecture defines it as unable to fault,
-/// so this cannot change which page `search_layer` returns and cannot fail. The
-/// proof is not left to that argument: recall at 10 was compared to four decimal
-/// places, and a fixed query set's ids and score bits with the hint present and
-/// absent, on all three sets, and every figure is identical.
+/// so this cannot change which page `search_layer` returns and cannot fail.
 ///
 /// The `unsafe` is `_mm_prefetch`'s own, which `core::arch` marks unsafe
 /// because it is a target feature intrinsic rather than because the operation
@@ -239,9 +180,8 @@ where
 ///
 /// `_mm_prefetch` is x86 only. There is no portable prefetch intrinsic on
 /// stable Rust, so aarch64 and everything else get an empty function that
-/// inlines away, and the traversal they run is the one that shipped before this
-/// hint existed. Nothing about the page depends on which of the two is
-/// compiled.
+/// inlines away, and the traversal they run issues no hint. Nothing about the
+/// page depends on which of the two is compiled.
 #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
 #[inline]
 fn prefetch_vectors<G>(_graph: &G, _neighbours: &[u32])
@@ -250,40 +190,31 @@ where
 {
 }
 
-/// Search the graph: the vendored `Hnsw::search_filter` over node indices.
+/// Search the graph over node indices.
 ///
-/// The port is line for line, so that on identical topology this and the
-/// vendored function return identical pages, ids and score bits both. The
-/// descent scans the pivot's list once per layer from the entry level down to
-/// one, taking the first strict improvement scan order finds. The bottom search
-/// is [`search_layer`]. The width is `ef_arg.max(knbn)`, the cut is
-/// `knbn.min(ef)`, and the filtered arm re-tests the predicate over the cut
-/// page exactly as the vendored function does, although patch 4 made that
-/// re-test a no-op by keeping only admitted points in the heap.
-///
-/// Four deliberate differences move no result.
+/// The descent scans the pivot's list once per layer from the entry level down
+/// to one, and moves to the nearest neighbour strictly nearer than the pivot,
+/// the first in scan order among equals. The bottom search is [`search_layer`].
+/// The width is `ef_arg.max(knbn)`, the cut is `knbn.min(ef)`, and the
+/// filtered arm re-tests the predicate over the cut page, a test every hit
+/// passes, since the result heap holds admitted points alone.
 ///
 /// A neighbour is a `u32` read from the graph's own arena, so the traversal
-/// allocates nothing per edge where the vendored one allocates an `Arc` per
-/// heap entry. The visited set is a bitset rather than a `HashMap` of `Arc`s.
-/// The predicate is a monomorphised `Fn` rather than a `&dyn FilterT`. And two
-/// vendored checks have no equivalent because the states they answer cannot
-/// exist here: the empty-graph early return, since neither constructor accepts
-/// a graph of no points, and `search_layer`'s negative-rank check, since a node
-/// index is unsigned.
+/// allocates nothing per edge. The visited set is a bitset. The predicate is a
+/// monomorphised `Fn`. There is no empty-graph early return, since the caller
+/// answers the empty case before it calls here, and no negative-rank check,
+/// since a node index is unsigned.
 ///
-/// One more moves a page under a predicate and nowhere else. Every caller with
-/// a predicate passes `UNTIL_FULL`, and the bottom search then ends only once
-/// its result heap holds `ef` entries or no candidate is left. See
-/// [`search_layer`].
+/// Every caller with a predicate passes `UNTIL_FULL`, and the bottom search
+/// then ends only once its result heap holds `ef` entries or no candidate is
+/// left. See [`search_layer`].
 ///
 /// A distance that is not a number orders as the farthest. The entry's
 /// distance and every distance the traversal keeps pass [`farthest_if_nan`]
 /// before a heap compares them, so such a distance is positive infinity there
-/// and on the page, and a search whose every distance is a number compares and
-/// returns what the vendored one does. An infinite distance traverses normally
-/// and scores the page it returns. A non-finite query is refused by every
-/// ZeusDB entry point before the seam.
+/// and on the page. An infinite distance traverses normally and scores the
+/// page it returns. A non-finite query is refused by every ZeusDB entry point
+/// before the seam.
 pub(super) fn search<G, F, const UNTIL_FULL: bool>(
     graph: &G,
     data: &[G::Elem],
@@ -351,15 +282,13 @@ where
     hits
 }
 
-/// The bottom-layer traversal: the vendored `search_layer` with patch 4, over
-/// node indices.
+/// The traversal of one layer, over node indices.
 ///
 /// Positive distances in the result heap, negated distances in the candidate
 /// heap, the entry admitted to the results only where the filter admits it,
 /// `INFINITY` standing for the bound while the result heap is empty, the
 /// candidate pushed before the filter is consulted, and the result heap trimmed
-/// above `ef`. The two vendored assertions are kept, because they are
-/// behaviour.
+/// above `ef`. Two assertions hold that no NaN reaches a heap.
 ///
 /// The loop ends when the nearest candidate lies farther than the farthest
 /// result, with `UNTIL_FULL` only once the result heap also holds `ef`
@@ -374,7 +303,7 @@ where
 /// removes it, and a trim leaves `ef` entries, so the nearest candidate lies
 /// past the farthest result only once the heap is full and the size test
 /// would end no traversal the distance test alone does not. That instance
-/// compiles to the vendored loop with no size test in it.
+/// compiles with no size test in it.
 pub(super) fn search_layer<G, F, const UNTIL_FULL: bool>(
     graph: &G,
     point: &[G::Elem],
@@ -393,8 +322,9 @@ where
     );
     let dist_f = graph.distance();
     let skiplist_size = ef.max(2);
-    // Patch 4: one slot is the smallest width that terminates under a filter;
-    // see the vendored function.
+    // One slot is the smallest width: at zero the trim would pop each point
+    // pushed into an empty result heap, so a traversal under a filter that
+    // refuses the entry would return nothing.
     let ef = ef.max(1);
     let mut return_points = BinaryHeap::with_capacity(skiplist_size);
     if graph.layer_len(layer) == 0 {
@@ -422,21 +352,17 @@ where
     }
 
     while let Some(c) = candidate_points.pop() {
-        // `!is_nan` where the vendored assertion was `<= 0.`, and the one below
-        // where it was `>= 0.`.
+        // The assertions test for a NaN and not for a sign. A distance can be
+        // negative: `DotDist` returns `1 - dot`, and any inner product above
+        // one gives one, which unnormalised input reaches routinely. Nothing in
+        // the traversal needs the sign. The candidate heap is ordered by the
+        // negated distance and the result heap by the distance,
+        // `-(c.dist_to_ref) > f_dist_to_ref` is a comparison between two of
+        // them, and none of that reads a sign bit.
         //
-        // Both were the same claim written two ways, that the distance function
-        // never returns a negative number. `DotDist` does: it returns
-        // `1 - dot`, and any inner product above one gives one, which
-        // unnormalised input reaches routinely. Nothing in the traversal needs
-        // the sign. The candidate heap is ordered by the negated distance and
-        // the result heap by the distance, `-(c.dist_to_ref) > f_dist_to_ref`
-        // is a comparison between two of them, and none of that reads a sign
-        // bit.
-        //
-        // **What the assertions really catch is a NaN**, because every
-        // comparison against a NaN is false. Every distance a heap holds
-        // passed `farthest_if_nan`, so they hold that no NaN reached one.
+        // **The assertions catch a NaN**, against which every comparison is
+        // false. Every distance a heap holds passed `farthest_if_nan`, so they
+        // hold that no NaN reached one.
         assert!(!c.dist_to_ref.is_nan());
         let f_dist_to_ref = match return_points.peek() {
             Some(f) => {

@@ -1,11 +1,12 @@
 """The journal beside a directory, from Python.
 
 `journal_to`, `checkpoint`, the `journal_path` property, the three
-durabilities, the arguments `load` gained, the `recovery` property, and the
-keys a journaled index reports. The engine's own tests hold the crash matrix, the interval
-thread's lifetime and what a failed commit leaves; what is here is the
-surface a caller reaches, and the one rule a caller acts on most, being that
-a directory saved without a journal is the directory it always was.
+durabilities, the arguments `load` takes for a journal, the `recovery`
+property, and the keys a journaled index reports. The engine's own tests hold
+the crash matrix, the interval thread's lifetime and what a failed commit
+leaves; what is here is the surface a caller reaches, and the one rule a
+caller acts on most, being that a save without a journal writes nothing of
+one.
 
 The journal is a directory of segments beside the directory. Every call's
 records are closed by a commit record, which takes a sequence like any

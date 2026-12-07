@@ -5,7 +5,7 @@ search, narrow it with a metadata filter, write the index to disk, and reopen it
 in a state that answers the same questions.
 
 Real applications get their vectors from an embedding model. This file builds
-them by hand from six topic weights so that it runs offline in under a second,
+them by hand from six topic weights so that it runs offline,
 and so that you can see for yourself why each result is close to the query.
 
 Run it with:
@@ -52,7 +52,7 @@ def build_index():
         expected_size=len(LIBRARY),
     )
 
-    # One add() call for the whole collection. Anything the index rejects is
+    # One add() call for the whole collection. A record the index rejects is
     # reported back rather than raised, so check the result.
     result = index.add(
         [
@@ -109,8 +109,7 @@ def main():
     with tempfile.TemporaryDirectory() as workspace:
         path = os.path.join(workspace, "library.zdb")
 
-        # save() writes a directory, and prints a progress banner to stdout that
-        # is not part of the logging system and cannot be turned off.
+        # save() writes a directory and prints nothing.
         index.save(path)
         print("saved files:", sorted(os.listdir(path)))
         print()
@@ -132,8 +131,7 @@ def main():
     print("doc_08 as stored:  ", [round(float(v), 4) for v in stored["vector"]])
 
 
-# The transcript this file prints, with the progress banner save() and load()
-# write to stdout left out.
+# The transcript this file prints.
 EXPECTED_OUTPUT = """\
 indexed: 12 documents, 0 errors
 HNSWIndex(dim=6, space=cosine, m=16, ef_construction=200, expected_size=12, vectors=12, quantization=none)

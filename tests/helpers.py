@@ -23,10 +23,12 @@ def assert_vectors_close(actual, expected, tolerance=1e-6, space="cosine"):
 # REPAIRING A MANIFEST DIGEST AFTER AN EDIT
 # ============================================================================
 #
-# manifest.json records a length and a digest for every artefact it names and
-# the loader checks both before anything parses the file. A test that edits a
-# saved artefact to exercise a validator therefore has to record what the file
-# now holds, or the load stops at the digest and the validator never runs.
+# manifest.json records a length for every artefact it names, and a digest for
+# each one but the graph dump and the framed artefacts, which carry checksums
+# of their own. The loader checks both before anything parses the file. A test
+# that edits a saved artefact to exercise a validator therefore has to record
+# what the file now holds, or the load stops at the digest and the validator
+# never runs.
 #
 # The checksum below is a second implementation of the one the crate writes,
 # written from the format rather than called out of the library.
@@ -72,10 +74,10 @@ def checksum(data):
 def repair_manifest(directory, *names):
     """Record what the named artefacts now hold, so a load reaches the parsers.
 
-    Every artefact in the directory when no name is given, which is what a test
-    editing several of them wants. A name the manifest does not carry a digest
-    for is skipped, which covers a directory written before digests existed and
-    an artefact a test has deleted outright. A 5.x manifest records the
+    Every artefact the manifest records when no name is given, which is what a
+    test editing several of them wants. A manifest with no file_digests is left
+    as it is. A name the manifest records nothing for is skipped, as is a name
+    whose file a test has deleted outright. A 5.x manifest records the
     directory size its lengths add up to as well.
     """
     import json
@@ -109,13 +111,14 @@ def repair_manifest(directory, *names):
 # THE FRAME, AND THE WIRE BEFORE IT
 # ============================================================================
 #
-# A directory this build saves holds mappings.bin, vectors.bin, pq_codes.bin
-# and pq_centroids.bin inside a frame: a 64 byte header carrying a checksum
-# over itself, the payload, and a 16 byte trailer carrying a checksum over the
-# payload and the magic again. A test that edits a framed payload to reach the
-# payload's reader frames it again, which repairs both checksums. A directory
-# a release before 4.0.0 saved holds the same four in bincode's wire, and
-# `as_old_wire` rewrites a directory this build saved into that form.
+# Each of mappings.bin, vectors.bin, pq_codes.bin and pq_centroids.bin that a
+# directory at format 4.0.0 or above holds sits inside a frame: a 64 byte
+# header carrying a checksum over itself, the payload, and a 16 byte trailer
+# carrying a checksum over the payload and the magic again. This build writes
+# no pq_codes.bin. A test that edits a framed payload to reach the payload's
+# reader frames it again, which repairs both checksums. A directory below
+# format 4.0.0 holds the same four in bincode's wire, and `as_old_wire`
+# rewrites a directory this build saved into that form.
 #
 # Both are second implementations of the formats, written from them rather
 # than called out of the library. `test_hostile_files.py` holds the frame
@@ -179,11 +182,12 @@ def wire_str(text):
 # A DIRECTORY BEFORE FORMAT 5.0.0
 # ============================================================================
 #
-# A release before 5.0.0 held each record's row twice: in the graph dump at
-# version 1, and in the separate store its graph took, `vectors.bin` for a raw
-# graph, `pq_codes.bin` for a product quantized one and `int8_rows.zdbint8`
-# for a scalar one. Its `metadata.json` named every record. `as_before_five`
-# writes that from a directory this build saved, reading the version 2 dump.
+# A directory at a format from 1.1.0 below 5.0.0 holds each record's row
+# twice: in the graph dump at version 1, and in the separate store its graph
+# takes, `vectors.bin` for a raw graph, `pq_codes.bin` for a product quantized
+# one and `int8_rows.zdbint8` for a scalar one. Its `metadata.json` names every
+# record. `as_before_five` writes that from a directory this build saved,
+# reading the version 2 dump.
 # A version 1 entry records a distance, which the reader orders a list by, and
 # each entry's is its place in the list, which orders the list as it is held.
 # A test that needs a release's own bytes reads a fixture under
@@ -309,8 +313,8 @@ def _dump_version_1(header, layers, origins, rows, lists):
 
 
 def as_before_five(directory, version):
-    """Rewrite a directory this build saved as a release before 5.0.0 wrote
-    it, declaring `version`.
+    """Rewrite a directory this build saved in the layout of a 4.x format,
+    declaring `version`.
 
     Every live record's row goes into the separate store its graph takes, in
     increasing internal id, the graph dump is written again at version 1,
@@ -373,13 +377,13 @@ def as_before_five(directory, version):
 
 
 def as_old_wire(directory, version):
-    """Rewrite a directory this build saved as a release before 4.0.0 wrote it.
+    """Rewrite a directory this build saved in the layout of a format from
+    1.1.0 below 4.0.0.
 
     Every record's row goes into its separate store and the graph dump is
     written at version 1, through `as_before_five`, then the four binary
-    artefacts go into bincode's wire, keyed by external id as they were, the
-    manifest records a length and a digest for each, and it declares
-    `version`.
+    artefacts go into bincode's wire, keyed by external id, the manifest
+    records a length and a digest for each, and it declares `version`.
     """
     import json
     from pathlib import Path as _Path

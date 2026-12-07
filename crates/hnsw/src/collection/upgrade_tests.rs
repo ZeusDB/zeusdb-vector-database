@@ -1,11 +1,11 @@
-//! The upgrade of a journaled directory an older release wrote.
+//! The upgrade of a journaled directory below format 5.0.0.
 //!
-//! Releases from 0.11.0 to 0.13.0 kept a journal in one file at journal
-//! format version 1. A load replays it and writes the directory again at
-//! 5.0.0 with a journal of segments, then deletes the file. These tests
-//! hold the upgrade to the real directories older releases wrote, kept
-//! under `tests/fixtures/formats`, and to the same directories edited by
-//! hand where a rule needs a case no release writes. Every test loads a
+//! Below 5.0.0 a journaled directory keeps its journal in one file at
+//! journal format version 1. A load replays it and writes the directory
+//! again at 5.0.0 with a journal of segments, then deletes the file. These
+//! tests hold the upgrade to the journaled fixtures kept under
+//! `tests/fixtures/formats`, and to the same directories edited by hand
+//! where a rule needs a case the fixtures do not hold. Every test loads a
 //! copy, since a load writes to the directory it opens.
 
 #![allow(clippy::disallowed_types)]
@@ -150,9 +150,9 @@ fn a_fixtures_checkpoint_alone_upgrades_nothing() {
 }
 
 /// A journal of format version 1 refused for what it holds leaves the
-/// directory as the release wrote it, since the upgrade begins only once
-/// every record has replayed: one with a corrupt middle, one naming another
-/// collection, and one that is missing.
+/// directory as it was, since the upgrade begins only once every record has
+/// replayed: one with a corrupt middle, one naming another collection, and
+/// one that is missing.
 #[test]
 fn a_refused_version_1_journal_leaves_the_directory_as_it_was() {
     let name = FIXTURES[0];
@@ -245,10 +245,9 @@ fn a_covered_version_1_journal_goes_and_a_foreign_one_stays() {
     holds_fixture(&again, name).unwrap();
 }
 
-/// The fixtures themselves are what the releases wrote, read only by the
-/// tests that copy them: each folder holds its directory, the file at
-/// journal format version 1 and its expected records, and no load has
-/// written to it.
+/// The fixtures themselves are untouched, read only by the tests that copy
+/// them: each folder holds its directory, the file at journal format version
+/// 1 and its expected records, and no load has written to it.
 #[test]
 fn the_fixtures_are_as_the_releases_wrote_them() {
     for name in FIXTURES {

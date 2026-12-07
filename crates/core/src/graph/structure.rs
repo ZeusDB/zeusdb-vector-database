@@ -1,21 +1,10 @@
 //! What holds ZeusDB's graph to its own properties.
 //!
-//! Until 0.7.0 this file was `parity.rs` and every test in it compared a ZeusDB
-//! structure against the vendored `Hnsw` on one topology, over the traversal in
-//! the traversal, the insert and the real data harness. That
-//! comparison is gone with the crate it compared against, and what is left is
-//! the part that never needed a second implementation.
-//!
-//! **The strongest evidence for the port does not survive here.** The two
-//! builders were compared edge for edge over 18,400 nodes and 352,323 edges, and
-//! the two traversals over 45,465 pages of real data. Neither comparison can be
-//! written without a reference. What holds the graph now is the
-//! round trip, the loader's rejections, the memory arithmetic, the sort tie
-//! order, the level stream against a recorded golden vector, the reservation
-//! cap, the seam wiring, the eight graph guards in `guard_tests`, and the
-//! Python-level suite over real data. A change to the insert is provable
-//! against ZeusDB's own recorded behaviour and not against an independent
-//! builder.
+//! The round trip, the loader's rejections, the memory arithmetic, the sort
+//! tie order, the level stream against a recorded golden vector, the
+//! reservation cap and the seam wiring are held here, beside the eight graph
+//! guards in `guard_tests` and the Python-level suite. A change to the insert
+//! is provable against ZeusDB's own recorded behaviour.
 
 use super::dump::{
     parse_dump, write_dump, DumpElement, Expected, GraphKind, ParsedDump, DUMP_FILENAME,
@@ -169,8 +158,8 @@ fn the_mutable_graph_keeps_the_construction_parameters() {
     }
 }
 
-/// Every rejection the loading constructor makes, made here, plus the one rule
-/// this layout adds and the residue rule it keeps.
+/// Rejections the loading constructor makes, made here, plus the one rule this
+/// layout adds and the residue rule it keeps.
 #[test]
 fn the_mutable_loader_refuses_malformed_topology() {
     let point = |neighbours: Vec<Vec<LoadedEdge>>| LoadedPoint {
@@ -405,7 +394,7 @@ fn the_mutable_graph_is_send_and_sync() {
     assert_send_sync::<MutableGraph<u8, DistPQ>>();
 }
 
-/// A complete graph, searched down every metric.
+/// A complete graph, searched down the cosine, l2 and l1 metrics.
 ///
 /// # Why it is this small
 ///
@@ -416,9 +405,8 @@ fn the_mutable_graph_is_send_and_sync() {
 /// cannot isolate, because there a wrong page is equally consistent with a
 /// scorer that is wrong and with a traversal that did not reach the record.
 ///
-/// The search is also the only way to reach
-/// [`super::traverse::prefetch_vectors`], which holds one of this crate's two
-/// `unsafe` blocks, so the pointer arithmetic in that block runs here.
+/// The search also reaches [`super::traverse::prefetch_vectors`], which holds
+/// an `unsafe` block, so the pointer arithmetic in that block runs here.
 ///
 /// # What it asserts
 ///
@@ -882,24 +870,16 @@ fn an_int8_graph_dumps_and_restores_through_the_seam() {
 
 /// Two edges at an equal distance keep the order they were filed in.
 ///
-/// **This replaces a comparison against a live `Vec<Arc<_>>` sort, and the
-/// reference it held has no meaning now.** The sorts were `sort_unstable`, which
-/// dispatches on the element type and orders equal keys differently on the two
-/// paths, so reproducing the vendored builder's permutation meant matching the
-/// element it sorted as well as the order. That comparison said nothing about
-/// what the list ought to hold. It said only that two arbitrary permutations
-/// agreed, and it would have gone on agreeing if both were wrong.
+/// A chosen list is sorted with a stable sort, so the permutation over equal
+/// keys is a stated property rather than a coincidence of dispatch, and this
+/// holds the property. A list carries its entries in the order the reverse
+/// update filed them, and ties are common rather than exotic: quantized codes
+/// make whole clusters equidistant, and the fixture below ties on purpose.
 ///
-/// The sorts are stable now, so the permutation over equal keys is a stated
-/// property rather than a coincidence of dispatch, and this holds the property.
-/// A list carries its entries in the order the reverse update filed them, and
-/// ties are common rather than exotic: quantized codes make whole clusters
-/// equidistant, and the fixture below ties on purpose.
-///
-/// The consequence is that a sort no longer depends on the element type, the
-/// toolchain's dispatch thresholds, or the width of [`Entry`]. What it does
-/// depend on is the comparator being consistent, which `by_distance` is because
-/// it panics on the one value that would break it.
+/// A stable sort does not depend on the element type, the toolchain's
+/// dispatch thresholds, or the width of [`Entry`]. What it does depend on is
+/// the comparator being consistent, which `by_distance` is because it panics
+/// on the one value that would break it.
 #[test]
 fn the_entry_sort_keeps_its_insertion_order() {
     let mut state = 0x9E37_79B9_7F4A_7C15u64;
@@ -914,7 +894,7 @@ fn the_entry_sort_keeps_its_insertion_order() {
     let mut tie_bearing = 0usize;
     let mut tied_pairs = 0usize;
     // A layer zero list runs to `2 * m + 1`, which is 33 at the shipped `m` and
-    // 129 at the largest `m` the index accepts. Lengths above 20 are the ones
+    // 513 at the largest `m` the index accepts. Lengths above 20 are the ones
     // that matter most, since that is where the standard library stops running
     // a plain insertion sort and starts merging.
     for len in 1..=130usize {
@@ -980,9 +960,9 @@ fn the_entry_sort_keeps_its_insertion_order() {
 /// The standard library's stable sort serves its scratch space from a 4 KiB
 /// stack buffer whenever the request fits and calls the allocator only above
 /// that, so an eight byte element allocates only past 512 entries. The longest
-/// list the index can build is `2 * m + 1`, which is 129 at the largest `m`
-/// accepted and 33 at the shipped one. A wider `Entry` narrows that margin, and
-/// this is where it would be noticed.
+/// list the sort runs over is the `2 * m` a layer zero selection keeps, which
+/// is 512 at the largest `m` accepted and 32 at `m` 16. A wider `Entry` would
+/// put that list past the buffer, and this is where it would be noticed.
 #[test]
 fn an_entry_is_eight_bytes() {
     assert_eq!(std::mem::size_of::<super::mutable::Entry>(), 8);
@@ -993,11 +973,9 @@ fn an_entry_is_eight_bytes() {
 // THE LEVEL GENERATOR
 // ============================================================================
 
-/// The stream a generator produces, as a checksum over every draw, the first
-/// sixty four draws written out, and the redraws it took.
-///
-/// A checksum rather than the whole sequence because a hundred thousand draws
-/// The default scale's stream at `m` 16, over 100,000 draws.
+/// The default scale's stream at `m` 16 over 100,000 draws, as the checksum
+/// `stream_signature` takes over every draw. A checksum rather than the whole
+/// sequence, because the sequence is a hundred thousand draws.
 const DEFAULT_STREAM_HASH: u64 = 0x9a98_4bab_5466_7eb7;
 #[rustfmt::skip]
 const DEFAULT_STREAM_PREFIX: &[u8] = &[
@@ -1049,25 +1027,16 @@ fn stream_signature(
 
 /// The level stream is a particular sequence, and this is that sequence.
 ///
-/// **This replaces a comparison against the vendored generator, and it is
-/// stronger on the one hazard that matters.** Both generators drew from
-/// `rand::rngs::StdRng`, which `rand` documents as non-portable and free to
-/// change algorithm in any release. A comparison between two callers of the
-/// same `StdRng` moves with it and stays green while every graph a build
-/// produces changes. A recorded stream does not.
-///
-/// The recording was taken while the generator was `StdRng`, and it is
-/// unchanged. `crate::rng::SeededRng` names the algorithm `StdRng` was, so the
-/// pin moved no draw and this test is the evidence, since it holds a sequence
-/// recorded before the pin existed.
-///
-/// So a failure here means one of two things now. The draw itself changed, or
-/// the scale did. The third cause it used to have, being `rand` replacing
-/// `StdRng` underneath the generator, is what the pin removed.
+/// A recorded stream fails when any draw moves, where a comparison between two
+/// callers of one generator moves with the generator and stays green while
+/// every graph a build produces changes. The generator is
+/// `crate::rng::SeededRng`, which names its algorithm rather than taking
+/// whatever `rand::rngs::StdRng` is, so a failure here means the draw itself
+/// changed, or the scale did.
 #[test]
 fn the_level_stream_matches_the_recorded_one() {
-    // The default scale at `m` 16, which is what every shipped index draws
-    // with. The cap never binds here: `P(level >= 16)` is `16^-16`.
+    // The default scale at `m` 16, a degree an index takes by default. The cap
+    // never binds here: `P(level >= 16)` is `16^-16`.
     let (hash, prefix, redraws) =
         stream_signature(LevelGenerator::default_scale(16), 100_000, 0, None);
     println!(
@@ -1125,8 +1094,8 @@ fn the_level_seed_resets_the_generator() {
 /// being prevented.
 #[test]
 fn the_reservation_is_capped_in_bytes() {
-    // What `MAX_EXPECTED_SIZE` admits, at the dimension the shipped indexes run
-    // at and the degree they run at, whose expected span is 5.
+    // What `MAX_EXPECTED_SIZE` admits, at dimension 1,536 and `m` 16, with a
+    // span of 5.
     let declared = 100_000_000usize;
     let per_record = 20 + 1536 * 4 + 33 * 4 + 5 * 4 + (10 + 17 * 4usize).div_ceil(15);
     let reserved = reserved_records::<f32>(1536, 16, 5, declared);
@@ -1157,11 +1126,10 @@ fn the_reservation_is_capped_in_bytes() {
 
 /// The raw side store a quantized graph opens goes through the same budget.
 ///
-/// It did not. The declaration reached `VectorStore::with_capacity` directly,
-/// so a `quantized_with_raw` index declared at `MAX_EXPECTED_SIZE` and
-/// dimension 1,536 asked one allocation for 614 GB. `Vec::with_capacity` aborts
-/// the process on failure rather than unwinding, so nothing could turn that
-/// into an exception.
+/// A store reserved from the declaration directly would ask one allocation for
+/// 614 GB for a `quantized_with_raw` index declared at `MAX_EXPECTED_SIZE` and
+/// dimension 1,536. `Vec::with_capacity` aborts the process on failure rather
+/// than unwinding, so nothing could turn that into an exception.
 #[test]
 fn the_raw_side_store_is_capped_in_bytes() {
     let declared = 100_000_000usize;
@@ -1292,8 +1260,7 @@ fn the_seam_reseeds_the_level_stream() {
 /// A caller that draws the level, plans at it and installs, which is what the
 /// index does across its two guards, builds the graph a caller handing the
 /// graph one `insert` at a time builds, byte for byte. The draw sits ahead of
-/// the plan rather than inside it, and this holds that moving it moved the
-/// stream's consumption nowhere. A third graph installed at the levels the
+/// the plan rather than inside it. A third graph installed at the levels the
 /// first drew, drawing nothing, is the same graph again, which is what a
 /// replay of recorded draws relies on.
 #[test]

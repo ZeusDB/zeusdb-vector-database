@@ -24,7 +24,7 @@
 //! and a load have no index to stop and go through `run_without_index`.
 //! The `#[pymethods]` block cannot be split: PyO3 accepts a second one only
 //! under its `multiple-pymethods` feature, which would add a dependency this
-//! crate has removed.
+//! crate does not take.
 //!
 //! | module | what it covers |
 //! |---|---|
@@ -35,10 +35,10 @@
 //! # Why the module keeps its name
 //!
 //! The module path is the target of every log record an entry point emits,
-//! and `zeusdb_vector_database::hnsw_index` is what a filter directive has
-//! always matched. The operations that moved into the index crate name the
-//! same targets explicitly, so a record carries the target it always did
-//! whichever side of the boundary emits it.
+//! and `zeusdb_vector_database::hnsw_index` is what a filter directive
+//! matches. Every `LOG_TARGET` in the index crate's `collection` module is
+//! that target or one under it, so a record carrying one falls under that
+//! target as an entry point's record does.
 //!
 //! # Interior mutability
 //!
@@ -100,16 +100,14 @@ pub struct AddResult {
     /// input, and a caller who needs that alignment reads `errors`, which
     /// names each rejection in a batch by its id or by its position. A record
     /// given no id takes a generated id once it has been read and its sparse
-    /// half has passed, so a record refused before it is inserted takes none.
+    /// half has passed, so a record refused before then takes none.
     /// A generated id never names a record the index holds, across a save and
     /// a load and a replay of its journal.
     ///
     /// Why it exists. An `add` that is given no ids generates them, as
-    /// `vec_{counter}`, and until this field the generated ids were
-    /// unreachable: the caller had to list the index and guess which entries
-    /// were new. The llama-index adapter probes for exactly this attribute and,
-    /// not finding it, returns the ids it supplied, which on a batch where any
-    /// node lacked an id is a shorter list of the wrong values.
+    /// `vec_{counter}`, and this field is where a caller reads the ids that
+    /// call generated for the records it inserted, rather than listing the
+    /// index and guessing which entries are new.
     ///
     /// An overwrite reports the id it accepted, since a replacement is an
     /// insertion as far as this counts.
@@ -150,19 +148,16 @@ impl AddResult {
 
     /// One line human-readable summary of the insertion
     ///
-    /// ASCII only, deliberately. This used to open with a check mark and carry a
-    /// cross before the error count, and it is the first thing the README and the
-    /// documentation site tell a new user to print. `print()` encodes through the
-    /// console's code page, so on a Windows console still using the legacy one
-    /// that first statement raised `UnicodeEncodeError` before the reader had
-    /// added a second record.
+    /// ASCII only, deliberately. It is the first thing the README and the
+    /// documentation site tell a new user to print, and `print()` encodes
+    /// through the console's code page, so a character outside ASCII can raise
+    /// `UnicodeEncodeError` on a Windows console using a legacy code page.
     ///
-    /// The counts stay available as `total_inserted` and `total_errors`, so the
-    /// alternative of returning them as structured data would only duplicate two
-    /// attributes that already exist while breaking every caller that prints
-    /// this. The numbers and the words around them are unchanged, so a substring
-    /// test or a `(\d+) inserted` match still holds. What no longer holds is a
-    /// parse keyed on the emoji themselves or on a fixed character offset.
+    /// The counts are available as `total_inserted` and `total_errors`, so
+    /// returning them as structured data would only duplicate two attributes
+    /// while breaking every caller that prints this. The text is the two
+    /// counts in the words `<inserted> inserted, <errors> errors`, so a
+    /// substring test or a `(\d+) inserted` match reads it.
     pub fn summary(&self) -> String {
         format!(
             "{} inserted, {} errors",
@@ -267,10 +262,11 @@ impl HNSWIndex {
 
     // ------------------------------------------------------------------
     // The four ways a method calls the collection. Every method and every
-    // property goes through one of them, so every call is made through
-    // `Collection::run`: a stopped index refuses it before it runs, and a
-    // panic inside it stops the index and raises `RuntimeError` rather than
-    // crossing into Python.
+    // property makes its call through `held`, `released` or `cheap`, so that
+    // call is made through `Collection::run`: a stopped index refuses it
+    // before it runs, and a panic inside it stops the index and raises
+    // `RuntimeError` rather than crossing into Python. `peek` reads a log
+    // field outside `Collection::run`, and gives `None` on a stopped index.
     // ------------------------------------------------------------------
 
     /// `call` through the rule a panic keeps, with the interpreter held. For
@@ -413,10 +409,8 @@ impl HNSWIndex {
     /// The shape rule for a 2-D query array
     ///
     /// Shared by the `f32` and `f64` batch arms because a query is wrong in the
-    /// same way whatever it is made of. Both arms only became reachable when
-    /// `cast` was moved above `extract`, so until then the list arm below them
-    /// answered for every array and these messages were never seen. They are
-    /// worded to match it: an empty batch is refused in the same words, and a
+    /// same way whatever it is made of. The messages are worded to match the
+    /// list arm below them: an empty batch is refused in the same words, and a
     /// row of the wrong width says "dimension mismatch" rather than describing
     /// a shape, because that is what a caller who passed a list would read.
     fn validate_batch_array_shape(shape: &[usize], dim: usize) -> Result<(), Error> {
@@ -622,23 +616,25 @@ impl HNSWIndex {
     /// A record whose vector or sparse weights are an array of a dtype other
     /// than an integer or floating one, such as a complex, boolean or object
     /// array, is counted and named the same way, before any of its values is
-    /// read.
+    /// read. A batch whose `vectors` or `embeddings` is a two dimensional array
+    /// of a dtype other than `float32` or `float64` raises `TypeError` naming
+    /// the field.
     ///
     /// Every shape reads a record's metadata entry the same way. A dict is
     /// the record's metadata, a string is kept under `text`, any other value
     /// is kept under `value`, and `None` is no metadata. A value is None, a
     /// bool, an integer from -2^63 to 2^63 - 1, a finite float that a float64
-    /// holds exactly, a string, a list of values or a dict with string keys,
-    /// nested at most 128 levels deep, counting the record's metadata as the
-    /// first, and comes back as the value it was. A record
-    /// whose metadata holds anything else, or a key that is not a string, is
-    /// counted and named the same way as a malformed vector, after the words
-    /// `Metadata error`, which say where the value sits, or that it nests
-    /// deeper than 128 levels.
+    /// holds exactly, a string holding no lone surrogate, a list of values or
+    /// a dict with string keys, nested at most 128 levels deep, counting the
+    /// record's metadata as the first, and comes back as the value it was. A
+    /// record whose metadata holds anything else, or a key that is not a
+    /// string or holds a lone surrogate, is counted and named the same way as
+    /// a malformed vector, after the words `Metadata error`, which say where
+    /// the value sits, or that it nests deeper than 128 levels.
     ///
     /// # Where the interpreter lock is held
     ///
-    /// Parsing holds it, as it always has. Every text is then tokenized
+    /// Parsing holds it. Every text is then tokenized
     /// with it still held and no engine guard taken, since the tokenizer
     /// may be a Python callable; see the crate's `tokenizer` module. The
     /// lock is released after that, and the terms are counted into ids and
@@ -796,7 +792,7 @@ impl HNSWIndex {
         )
     }
 
-    /// Enhanced search method with automatic ADC usage
+    /// Search method with automatic ADC usage
     ///
     /// `rerank` controls how far a quantized search over-fetches before it
     /// rescores the candidates against raw vectors. Omitted, the index
@@ -874,19 +870,14 @@ impl HNSWIndex {
             //
             // `extract::<Vec<Vec<Real32>>>` succeeds on a 2-D NumPy array, because an
             // array satisfies the sequence protocol and each row satisfies it in
-            // turn. Tried first, it therefore consumed exactly the input the
-            // zero-copy arm below it was written for, and that arm was unreachable
-            // for every array of every dtype. Measured on a one record index at
-            // dimension 1,536 with a batch of 32, where the traversal is negligible
-            // and the marshalling is the whole cost, it took 101.96 microseconds a
-            // query against 21.54 for a list of lists, so the general path was
-            // paying 4.7 times the list path to read the one input it could read
-            // without copying at all.
+            // turn. Tried first, it would claim exactly the input the arm below it
+            // reads out of the array's buffer, and read it one Python float at a
+            // time.
             //
             // `cast` is a type check rather than a conversion attempt, so it
             // cannot claim an input that is not an array of that dtype, and it is
             // safe above `extract` in a way `extract` is not above it. `add`
-            // already dispatches this way at every arm.
+            // dispatches this way at every arm as well.
             //
             // The `f64` arm sits between them. NumPy's default dtype is `f64`, so
             // `np.random.rand(32, 1536)` is the common shape rather than an unusual
@@ -982,14 +973,12 @@ impl HNSWIndex {
                 );
                 Queries::Batch(list_vec)
             } else {
-                // Single vector path - enhanced with NumPy 1D support.
+                // Single vector path, with NumPy 1D support.
                 //
-                // Already `cast` before `extract`, so there is no reordering to
-                // make here. The `f64` arm is the same addition as on the batch
-                // path and for the same reason: without it a `float64` query, which
-                // is what NumPy hands back by default, was read one Python float at
-                // a time. Measured on a one record index at dimension 1,536 that
-                // was 84.41 microseconds a query against 8.43 for `float32`.
+                // `cast` runs before `extract` here as on the batch path, and the
+                // `f64` arm is here for the same reason: without it a `float64`
+                // query, which is what NumPy hands back by default, would be read
+                // one Python float at a time.
                 #[expect(clippy::cast_possible_truncation, reason = "a value narrowed to the f32 the index stores, not an offset, a count, an index or an id")]
                 let query_vector = if let Ok(array1d) = vector.cast::<PyArray1<f32>>() {
                     input::c_ordered(array1d)?.readonly().as_slice()?.to_vec()
@@ -1039,7 +1028,6 @@ impl HNSWIndex {
                 }
             };
 
-            // ✅ ENTERPRISE: Add duration timing to hot path with actual result count
             let duration_ms = start_time.elapsed().as_millis();
             let results_count = {
                 let any = result.bind(py);
@@ -1184,15 +1172,10 @@ impl HNSWIndex {
     /// estimate of its work, in nanoseconds.
     ///
     /// **`cost_ns` is an estimate of the arm's own work and nothing more.**
-    /// It leaves out what the collection pays around
-    /// the arm, being the filter's evaluation over the columns and the
-    /// page's assembly, which measured near seventy microseconds a query at
-    /// fifty thousand records under a filter admitting every record. A
-    /// wall time measured under a filter exceeds it by that much, a dense
-    /// arm on a freshly loaded index of low width may be priced up to one
-    /// and a half times what it runs at from a warm cache, and a sparse
-    /// arm's price is within about fifteen percent where it was measured.
-    /// It is a figure to compare arms of one query by, not a promise.
+    /// It leaves out what the collection pays around the arm, being the
+    /// filter's evaluation over the columns and the page's assembly, so a
+    /// wall time measured under a filter exceeds it by that much. It is a
+    /// figure to compare arms of one query by, not a promise.
     ///
     /// `fusion` is the fusion `query` would apply, `{"type": "rrf", "k":
     /// 60.0}`, or `None` for a one arm query, whose page is the arm's own.
@@ -1220,7 +1203,7 @@ impl HNSWIndex {
         })
     }
 
-    /// Enhanced Save method to include HNSW Graph
+    /// Save the index, its HNSW graph included
     ///
     /// On a journaled index the directory is the journal's own and no other,
     /// and the save is a checkpoint; see `journal_to` and `checkpoint`.
@@ -1260,9 +1243,8 @@ impl HNSWIndex {
     ///
     /// - `"call"`, the default: every record of a call is on the device before
     ///   the call returns, or the call reported or raised the failure. A call
-    ///   that records anything flushes, about a millisecond a flush, which a
-    ///   caller adding in batches does not notice and a caller adding one
-    ///   record at a time pays on every record.
+    ///   that records anything flushes, which a caller adding one record at a
+    ///   time pays on every record.
     /// - `"interval"`: every record is in the kernel when the call returns, and
     ///   a thread of the index's own flushes the file after `interval_ms`
     ///   milliseconds, 10 by default, have passed since the first call that
@@ -1284,7 +1266,8 @@ impl HNSWIndex {
     /// `checkpoint`.
     ///
     /// A directory saved with a journal lists `journal` among the features its
-    /// manifest records, and opens on this release or later. The checkpoint
+    /// manifest records, marked `incompatible`, so a build that does not know
+    /// the feature refuses the directory. The checkpoint
     /// this writes is a save, so it moves `identity`'s generation on by one,
     /// and every segment names `identity`'s collection id and the checkpoint
     /// it follows. The index holds the journal open until it is dropped, and a
@@ -1338,8 +1321,7 @@ impl HNSWIndex {
     /// What `save(path)` does on a journaled index, with the path taken from
     /// the journal. Nothing runs it on an open index. An index that is never
     /// checkpointed opens by replaying every record in its journal, each at the
-    /// cost of the `add` that wrote it, so a directory with a million records
-    /// in the journal takes minutes to open where its checkpoint takes seconds.
+    /// cost of the `add` that wrote it.
     /// `get_stats()["journal_records"]` is how many a replay would apply, and a
     /// checkpoint costs one save. A bulk load checkpoints once at the end; a
     /// long-running process checkpoints on a schedule of its own, since a
@@ -1517,21 +1499,17 @@ impl HNSWIndex {
 
     /// Python property: `index.space`
     ///
-    /// The same value `get_space()` returns, which stays. The two exist because
-    /// `dim` is a property and `space` was not, so anything reading the index's
-    /// configuration by attribute found half of it. The langchain adapter reads
-    /// `getattr(index, "space", None)` to choose how it normalises a distance
-    /// into a relevance score, and finding nothing it took the literal default
-    /// of cosine, so an L2 or L1 index was scored by the cosine rule.
+    /// The same value `get_space()` returns, which stays. The two exist so that
+    /// anything reading the index's configuration by attribute finds `space`
+    /// beside `dim`.
     ///
-    /// It is a property rather than a second method because the caller that
-    /// needed it probes for an attribute and calls it only if it turns out to be
-    /// callable, so a property satisfies it and a method reads as configuration
-    /// rather than as an action.
+    /// It is a property rather than a second method because a caller may probe
+    /// for an attribute and call it only if it turns out to be callable, so a
+    /// property satisfies it and reads as configuration rather than as an
+    /// action.
     ///
-    /// `m`, `ef_construction` and `expected_size` are properties too, added
-    /// after this one and for a different reason. Neither adapter reads them;
-    /// their gap was that a caller wanting them had to parse `get_stats()`,
+    /// `m`, `ef_construction` and `expected_size` are properties too, so a
+    /// caller wanting them reads them typed rather than parsing `get_stats()`,
     /// which returns them as text.
     ///
     /// Named `space_property` in Rust because PyO3 derives the symbol it
@@ -1545,11 +1523,11 @@ impl HNSWIndex {
 
     /// Python property: `index.m`
     ///
-    /// The graph degree, and the one creation parameter `rebuild` can change.
+    /// The graph degree, one of the three creation parameters `rebuild` can
+    /// change.
     ///
-    /// Reachable before this only as `int(index.get_stats()["m"])`, which is a
-    /// number formatted into a string and parsed back. A caller reads the
-    /// construction parameters as typed properties instead.
+    /// `get_stats()["m"]` is a number formatted into a string, so a caller
+    /// reads the construction parameters as typed properties instead.
     ///
     /// Read-only, because `m` is what the graph was built with. Assigning it
     /// would describe a graph that does not exist. Changing it for real is
@@ -1574,10 +1552,11 @@ impl HNSWIndex {
 
     /// Python property: `index.expected_size`
     ///
-    /// The record count declared at creation. A capacity hint rather than a
-    /// cap, so an index that grows past it grows the graph rather than
-    /// raising. It selected the default `m` and it
-    /// sized the initial reservation, which is why it is worth reading back.
+    /// The record count declared at creation, or by the last
+    /// `rebuild(expected_size=...)`. A capacity hint rather than a cap, so an
+    /// index that grows past it grows the graph rather than raising. Declared
+    /// at creation, it selected the default `m` and it sized the initial
+    /// reservation, which is why it is worth reading back.
     ///
     /// `len(index)` is the actual count and this is the declaration. The two
     /// disagreeing is ordinary.
@@ -1644,9 +1623,8 @@ impl HNSWIndex {
                 .transpose()?;
 
             // The walk runs with the interpreter lock released. It may read
-            // every record, which at 100,000 records is tens of milliseconds,
-            // and holding the lock for that would stall every Python thread in
-            // the process.
+            // every record, and holding the lock for that would stall every
+            // Python thread in the process.
             Ok(py.detach(|| inner.count(conditions.as_ref())))
         })
     }
@@ -1654,10 +1632,10 @@ impl HNSWIndex {
     /// The metadata fields this index built a column for, in the order they
     /// were declared.
     ///
-    /// Empty on an index created without `indexed_fields` and on every
-    /// directory saved before the declaration existed. A filter naming a field
-    /// not in this list still works and still returns the same records; what it
-    /// costs is a walk of records' metadata.
+    /// Empty on an index created without `indexed_fields` and on one loaded
+    /// from a directory whose `config.json` declares none. A filter naming a
+    /// field not in this list still works and still returns the same records;
+    /// what it costs is a walk of records' metadata.
     #[getter]
     pub fn indexed_fields(&self, py: Python<'_>) -> Result<Vec<String>, PyEngineError> {
         self.cheap(
@@ -1709,10 +1687,9 @@ impl HNSWIndex {
     /// Get records by ID(s) with PQ reconstruction support and storage mode awareness
     ///
     /// **An absent id is dropped by default and raised with `strict=True`.** The
-    /// default is silence because that is what every existing caller is written
-    /// against: asking for ten ids and receiving nine has always been how this
-    /// reports an id the index does not hold, and changing the return shape
-    /// would break every one of them. What the default cannot do is say *which*
+    /// default is silence: asking for ten ids where the index holds nine
+    /// returns nine records, and changing the return shape would break every
+    /// caller written against it. What the default cannot do is say *which*
     /// nine, since the result is not aligned with the input. `strict=True`
     /// raises a `KeyError`, which is the form a caller who cares can act on,
     /// and it is recommended over the alternative of returning a structure
@@ -1724,13 +1701,10 @@ impl HNSWIndex {
     /// that is every record once training completes, the training records
     /// included, since the rebuild releases their raw vectors the moment their
     /// codes are stored. The returned value is then an approximation rather
-    /// than the value supplied. Measured on 16 dimensional data with 4
-    /// subvectors and 8 bits, a reconstructed vector differed from the stored
-    /// unit vector by 0.066 at the worst component and sat at cosine similarity
-    /// 0.991 to it. Under `quantized_with_raw` every record keeps its raw
-    /// vector and returns the stored vector exactly, at unit length under
-    /// `cosine`. `get_stats()["raw_vectors_stored"]` is what
-    /// tells the two apart in aggregate.
+    /// than the value supplied. Under `quantized_with_raw` every record keeps
+    /// its raw vector and returns the stored vector exactly, at unit length
+    /// under `cosine`. `get_stats()["raw_vectors_stored"]` is what tells the
+    /// two apart in aggregate.
     #[pyo3(signature = (input, return_vector = true, strict = false))]
     pub fn get_records(
         &self,
@@ -1768,7 +1742,7 @@ impl HNSWIndex {
         })
     }
 
-    /// Enhanced get_stats with storage mode information
+    /// Get index statistics, storage mode information included
     ///
     /// The figures, and why `total_memory_mb` is not the resident set, are on
     /// `Collection::stats`. The keys come in code point order. The walk runs
@@ -1779,21 +1753,16 @@ impl HNSWIndex {
 
     /// One page of records, as (id, metadata), in the order they were added.
     ///
-    /// Enumerates the id store, which holds every live record. It used to enumerate
-    /// `vectors`, which under `quantized_only` holds only the records collected
-    /// before training, so every record added afterwards was missing from the
-    /// listing while search still returned it.
+    /// Enumerates the id store, which holds every live record.
     ///
     /// # The order, which is what makes `offset` mean anything
     ///
-    /// **Ascending internal id, which is arrival order.** This used to hand back
-    /// the forward map's keys directly, and a `HashMap` iterates in an order its hasher
-    /// reseeds in every process, so two calls in one process agreed and two
-    /// processes did not. An offset over an order like that is not a page: it
-    /// can return a record twice and miss another entirely, which is worse than
-    /// having no paging at all. The scan path meets the same problem, where two
-    /// equally distant records come back in hasher order, and pins a tie break
-    /// for it.
+    /// **Ascending internal id, which is arrival order.** A `HashMap` iterates
+    /// in an order its hasher reseeds in every process, and an offset over an
+    /// order like that is not a page: it can return a record twice and miss
+    /// another entirely, which is worse than having no paging at all. The scan
+    /// path meets the same problem, where two equally distant records come
+    /// back in hasher order, and pins a tie break for it.
     ///
     /// Arrival order rather than the external id's own order, for two reasons.
     /// A record added while a caller is paging appends at the end, so it cannot
@@ -1859,9 +1828,6 @@ impl HNSWIndex {
     /// Reads the id store, which is the record set. Every insertion path writes it,
     /// `remove_point_internal` keys its removal on it, `add(overwrite=True)`
     /// keys its collision test on it, and `compact` rebuilds the graph from it.
-    /// It used to read `vectors`, which under `quantized_only` holds only the
-    /// records collected before training, so this returned `false` for a record
-    /// that search returned and `remove_point` removed.
     pub fn contains(&self, py: Python<'_>, id: String) -> Result<bool, PyEngineError> {
         self.cheap(
             py,
@@ -1921,7 +1887,6 @@ impl HNSWIndex {
     }
 
     /// Remove vector by ID
-    /// Public remove_point method (unchanged for API compatibility)
     /// This code delegates to remove_point_internal() which handles all the complex logic
     pub fn remove_point(&self, py: Python<'_>, id: String) -> Result<bool, PyEngineError> {
         // `id` arrives already converted, and the removal is entirely Rust. The
@@ -1935,9 +1900,7 @@ impl HNSWIndex {
     ///
     /// **Returns the ids that were not in the index**, in the order they were
     /// given, so an empty list means every id was removed. That is what the
-    /// caller needs and a count is not: both shipped adapters loop
-    /// `remove_point` today precisely to learn which ids failed, and both then
-    /// throw away everything except a total.
+    /// caller needs and a count is not: it names the ids that failed.
     ///
     /// A repeated id is removed on its first occurrence and skipped afterwards,
     /// so it is never reported missing. The caller asked for the record to be
@@ -1947,11 +1910,11 @@ impl HNSWIndex {
     /// being absent returns all of them, which is not an error: removing a
     /// record that is not there is the state the caller asked for.
     ///
-    /// What it saves against the loop is the locking. One acquisition of the
-    /// mutation guard and one of each of the five storage guards for the whole
-    /// batch, rather than one of each per id. It also makes the batch atomic
-    /// against every search, where the loop let a search land between any two
-    /// removals.
+    /// What it saves against a loop of `remove_point` calls is the locking. One
+    /// acquisition of the mutation guard and one of each of the five storage
+    /// guards for the whole batch, rather than one of each per id. It also
+    /// makes the batch atomic against every search, where such a loop lets a
+    /// search land between any two removals.
     ///
     /// Stranded graph nodes are left exactly as `remove_point` leaves them, one
     /// per record removed. Search already excludes them. `compact()` reclaims
@@ -1969,10 +1932,8 @@ impl HNSWIndex {
     ///
     /// An alias. `delete(ids=...)` is `remove_points`, `delete(where=...)` is
     /// `remove_where`, and both of those stay. It exists because `delete` is
-    /// the ordinary name for the operation, so a caller reaches for
-    /// `index.delete(...)`, gets an `AttributeError`, and has to go looking.
-    /// The existing family compounds that: `remove_point` and `remove_points`
-    /// differ by one character.
+    /// the ordinary name for the operation, and `remove_point` and
+    /// `remove_points` differ by one character.
     ///
     /// **Both arguments is an error.** Two selections do not compose into one
     /// without a rule, and either rule is a guess. The union deletes records
@@ -1987,7 +1948,7 @@ impl HNSWIndex {
     /// **Returns the number of records removed**, in both cases, so the return
     /// type does not depend on which argument was given. `remove_points`
     /// returns the ids it could not find, which is more than a count and is
-    /// what a caller needing that detail should keep calling. A repeated id
+    /// what a caller needing that detail should call. A repeated id
     /// counts once, because one record was removed.
     ///
     /// `ids` takes a single string or a list of strings, matching
@@ -2033,7 +1994,7 @@ impl HNSWIndex {
     /// an error. An empty index returns zero.
     ///
     /// **An empty filter is refused.** Everywhere else in this language an empty
-    /// filter matches every record, and `search(filter={})` returns the whole
+    /// filter matches every record, and `search(filter={})` searches the whole
     /// index for exactly that reason. This is the one method where following
     /// that rule destroys every record, and an empty mapping reaches it far more
     /// often from a caller that built its filter and got nothing than from a
@@ -2059,7 +2020,7 @@ impl HNSWIndex {
     /// records went.
     ///
     /// **A fresh graph and empty maps, not `remove_points` over every id.**
-    /// Both were considered. Removing every record one at a time is linear in
+    /// Removing every record one at a time is linear in
     /// the record count and leaves one stranded graph node per record, so an
     /// index of a million records would spend a long time producing a graph
     /// holding a million dead nodes and no live ones, which `compact()` would
@@ -2068,7 +2029,8 @@ impl HNSWIndex {
     /// an empty index should report.
     ///
     /// What it keeps is the index: `dim`, `space`, `m`, `ef_construction`,
-    /// `expected_size`, the index-level metadata `add_metadata` wrote, and the
+    /// `expected_size`, `indexed_fields`, the sparse space's declaration, the
+    /// index-level metadata `add_metadata` wrote, and the
     /// quantization configuration including a fitted codebook. **Training is
     /// not undone.** A codebook is fitted from data that is now gone and cannot
     /// be refitted from an empty index, so a trained quantized index stays
@@ -2082,9 +2044,6 @@ impl HNSWIndex {
     ///
     /// Clearing an index that is already empty is not an error and returns
     /// zero. It still replaces the graph, so it also returns the arena.
-    ///
-    /// llama-index probes `hasattr(index, "clear")` and raised
-    /// `NotImplementedError` when it found nothing.
     pub fn clear(&self, py: Python<'_>) -> Result<usize, PyEngineError> {
         self.released(py, "clear()", |inner| inner.clear())
     }
@@ -2105,12 +2064,12 @@ impl HNSWIndex {
     /// record keeps its internal id, its graph node, its stored vector and its
     /// quantized codes.
     ///
-    /// That is the reason it exists. Re-tagging a document used to mean reading
-    /// it back with `get_records` and adding it again with `overwrite=True`, and
-    /// under `quantized_only` `get_records` returns a reconstruction rather than
-    /// the vector supplied, so the round trip silently replaced the record's
-    /// vector with an approximation of itself. It also stranded a graph node and
-    /// re-ran the insertion. None of that happens here.
+    /// That is the reason it exists. Re-tagging a document by reading it back
+    /// with `get_records` and adding it again with `overwrite=True` strands a
+    /// graph node and re-runs the insertion, and under `quantized_only`
+    /// `get_records` returns a reconstruction rather than the vector supplied,
+    /// so the round trip replaces the record's vector with an approximation
+    /// of itself. None of that happens here.
     pub fn update_metadata(
         &self,
         py: Python<'_>,
@@ -2123,7 +2082,7 @@ impl HNSWIndex {
         })
     }
 
-    /// Rebuild the graph at a new degree, in place.
+    /// Rebuild the graph in place at a new `m`, `ef_construction` or `expected_size`.
     ///
     /// **`m` is the one creation parameter nothing else can correct.** It is
     /// chosen from `expected_size` at `create()` and fixed there, so an index

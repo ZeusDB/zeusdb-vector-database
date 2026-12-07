@@ -170,10 +170,11 @@ fn manifest(dir: &Path) -> Value {
     serde_json::from_slice(&std::fs::read(dir.join("manifest.json")).unwrap()).unwrap()
 }
 
-/// Save `collection` into `dir`, open it, save the opened one beside it, and
-/// hold the three to one another: the files a 5.0.0 directory holds, the
-/// graph read and not rebuilt, the same records and the same pages, and the
-/// same dump and the same artefacts from the second save.
+/// Save `collection` into `<name>.zdb` under `temp`, open it, save the
+/// opened one beside it, and hold the three to one another: the files a
+/// 5.0.0 directory holds, the graph read and not rebuilt, the same records
+/// and the same pages, and the same dump and the same artefacts from the
+/// second save.
 fn round_trips(
     collection: &Collection,
     shape: Shape,
@@ -358,10 +359,10 @@ fn raw_source(temp: &TempDir) -> (Collection, std::path::PathBuf) {
     (collection, path)
 }
 
-/// Each region's checksum broken, and each rule of the header, the identity
-/// region and the rows region broken with every checksum repaired, refuses
-/// the load naming the check. The words of the refusal are the approved
-/// ones.
+/// The checksum of the header, the identity region or the rows region
+/// broken, and each rule of the header, the identity region and the rows
+/// region broken with every checksum repaired, refuses the load naming the
+/// check. The words of the refusal are the approved ones.
 #[test]
 fn a_dump_refused_on_its_header_identity_or_rows_refuses_the_load() {
     let temp = TempDir::new("directory-tests");

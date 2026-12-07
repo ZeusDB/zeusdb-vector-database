@@ -5,14 +5,18 @@
 //! guards and swaps them in under every write guard. The first test holds the
 //! structures it leaves to the ones the close-up made in place leaves, part
 //! for part, with each vector's capacity and each lookup's priced bytes, from
-//! the same states under every declaration. The rest run beside a close-up on other threads: searches and
-//! counts answer for the state before the change they overlap or the state
-//! after it and for nothing else, a search runs while the build is held open
-//! and waits while the swap is, the metadata's move of its blocks included,
-//! a second writer waits for the whole of it,
-//! and a count under a filter the columns only bound reads its bound in the
-//! metadata under the same hold. A filtered search inside a write returns
-//! only what its filter admits.
+//! the same states under every declaration, and the second holds them to the
+//! ones the routine that clones every block of metadata leaves. The rest hold
+//! what runs beside a close-up and what it drops: searches and counts answer
+//! for the state before the change they overlap or the state after it and for
+//! nothing else, a search runs while the build is held open and waits while
+//! the swap is, the metadata's move of its blocks included, a second writer
+//! waits for the build and the swap, and a count under a filter the columns
+//! only bound reads its bound in the metadata under the same hold. A call
+//! drops only what its own close-up retired, on its own thread once
+//! `writers` is let go and with no guard held, so a second writer and a
+//! second close-up run while it drops. A filtered search inside a write
+//! returns only what its filter admits.
 //!
 //! A thread that must wait for a guard a held close-up holds is shown to
 //! reach that wait by the registry's wait hook, which hears the wait only
@@ -196,7 +200,8 @@ fn mixed() -> Filter {
 }
 
 /// Whether the columns only bound `filter` on `collection`, being the
-/// arm of `count` the close-up could reach between two guards.
+/// arm of `count` that reads the metadata at the positions the columns
+/// select, which a close-up moves.
 fn narrowed(collection: &Collection, filter: &Filter) -> bool {
     let columns = collection.columns.read().unwrap();
     matches!(columns.select(filter), Selection::Narrowed(..))
@@ -365,7 +370,7 @@ fn the_close_up_built_aside_leaves_what_the_close_up_in_place_leaves() {
     both_ways(&empty, false, "removed ids with no text");
 }
 
-/// Run the close-up and the routine that copied every part from the
+/// Run the close-up and the routine that copies every part from the
 /// collection's state, and hold every structure each leaves to the other,
 /// part for part and value for value, with each vector's capacity and each
 /// lookup's priced bytes, and no part excepted. The collection is left
@@ -408,13 +413,13 @@ fn both_copies(collection: &Collection, replace: bool, label: &str) {
 /// From the same states as the test above, under raw, product quantized
 /// with and without raw vectors, and scalar quantized declarations, each
 /// with a sparse space under every removal policy and both weightings, the
-/// close-up leaves every structure the routine that copied every block of
-/// metadata, every record's id text on its own and every posting on its own
-/// leaves, each at the same capacity: the id store's entries, buckets,
-/// tags, live set and text, the metadata's entries, every column's codes or
-/// values with the column store's live set and extent, the dense index's
-/// numbering and the graph's positions by node, and the sparse space's
-/// lists, record table, lengths, live and dead sets and counts.
+/// close-up leaves every structure the routine that clones every block of
+/// metadata, and builds every other part as the close-up builds it, leaves,
+/// each at the same capacity: the id store's entries, buckets, tags, live
+/// set and text, the metadata's entries, every column's codes or values
+/// with the column store's live set and extent, the dense index's numbering
+/// and the graph's positions by node, and the sparse space's lists, record
+/// table, lengths, live and dead sets and counts.
 #[test]
 fn the_close_up_leaves_what_the_close_up_that_copied_every_part_leaves() {
     for (kind, unlink, weighting, expected) in [
@@ -610,8 +615,8 @@ impl Epochs {
         self.paused.store(false, Ordering::SeqCst);
     }
 
-    /// Ask until stopped, each answer with its epochs and its span, or
-    /// `None` where the writer has paused this thread.
+    /// Ask once, the answer with the epochs it started and ended in and its
+    /// span, or `None` where the writer has paused this thread.
     fn ask(&self, ask: impl Fn() -> String) -> Option<(usize, usize, Instant, Instant, String)> {
         let active = Active::enter(&self.active);
         if self.paused.load(Ordering::SeqCst) {
@@ -722,8 +727,10 @@ impl Handshake {
     }
 
     /// Hear this thread's waits, at whatever guard each is, through the
-    /// registry's wait hook. A search takes the id store first, and a count
-    /// under a filter takes the metadata first.
+    /// registry's wait hook. A search takes the id store first, but a dense
+    /// search on a trained quantized declaration reads the dense index's
+    /// guard first to settle its parameters, and a count under a filter
+    /// takes the metadata first.
     fn hear_waits(&self) {
         self.heard.listen();
     }
@@ -1149,8 +1156,8 @@ fn searches_run_while_the_build_is_held_and_wait_only_for_the_swap() {
             "the search answers once the swap lets the guards go",
         );
         assert!(started < released && ended > released);
-        // The close-up reaches its last point under the `writers` the
-        // removal holds, so the second writer, which takes them, goes after.
+        // The close-up's swap ends under the `writers` the removal holds, so
+        // the second writer, which takes them, goes after it.
         let wrote = answer_after(
             &writer,
             limit,
@@ -1685,7 +1692,7 @@ fn unseeded(collection: &Collection) -> Layouts {
 /// three threads run throughout, and each answers what the collection
 /// answers at rest in one of the states its span covers. The first
 /// close-up's build is held open until a search has answered inside it, and
-/// its swap until a search waits for the id store's guard. The first drop
+/// its swap until a search waits at a guard the swap holds. The first drop
 /// runs on the thread that made the first call, which waits in the drop's
 /// hook. The second close-up's build is held open until a search has
 /// answered inside it, so a search runs while the first drop is held and

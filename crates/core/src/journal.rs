@@ -13,9 +13,9 @@
 //! index's.
 //!
 //! A journal of format version 1 is one file, a 64 byte header and records
-//! with no framing, which releases from 0.11.0 to 0.13.0 wrote.
-//! [`read_legacy_journal`] reads one, so that its directory can be replayed
-//! and upgraded. Nothing writes one.
+//! with no framing, which is how a directory below format 5.0.0 keeps its
+//! journal. [`read_legacy_journal`] reads one, so that its directory can be
+//! replayed and upgraded. Nothing writes one.
 //!
 //! # Why not the artefact frame
 //!
@@ -122,7 +122,7 @@
 //! # What the reader of a journal of segments holds it to
 //!
 //! It is handed every segment in name order and the checkpoint the
-//! directory is, and holds the journal to these rules in this order.
+//! directory is, and holds the journal to these rules.
 //!
 //! 1. Every segment's header reads, names the sequence its file is named
 //!    for, and names the directory's collection. The last segment alone may
@@ -203,7 +203,7 @@ pub const JOURNAL_MAGIC: u64 = u64::from_le_bytes(*b"ZDBJOURN");
 /// The journal version this build writes, being a directory of segments.
 const JOURNAL_VERSION: u32 = 2;
 
-/// The journal version releases from 0.11.0 to 0.13.0 wrote, being one file,
+/// The journal version a directory below format 5.0.0 keeps, being one file,
 /// which this build reads and does not write.
 const LEGACY_JOURNAL_VERSION: u32 = 1;
 
@@ -437,8 +437,10 @@ pub enum JournalDamage {
     /// expected to carry.
     TornTail { at: u64, sequence: u64 },
     /// A record fails and a record after it parses at a later sequence, so
-    /// the bytes changed after the record was written. `at` and `sequence`
-    /// name the record that fails, and `detail` says how.
+    /// the bytes changed after the record was written, or a record fails in
+    /// a segment other than the last, or a journal read for a repair breaks
+    /// its own history in any other way. `at` and `sequence` name where the
+    /// journal breaks, and `detail` says how.
     Corrupt {
         at: u64,
         sequence: u64,
@@ -501,7 +503,8 @@ enum Parsed<'a> {
     Whole(JournalRecord<'a>),
     /// The file ends inside the record, or before its header is whole.
     Incomplete,
-    /// The record is whole and wrong, with how.
+    /// The record names a payload above the ceiling, or is whole and wrong,
+    /// with how.
     Failed(String),
     /// The record is whole, carries the expected sequence and passes its
     /// checksum, and names a kind this build does not know.
@@ -511,7 +514,7 @@ enum Parsed<'a> {
 /// Parse one record at `at`, expecting `expected` as its sequence. The
 /// framing kinds are known where `framing` says so, which is at format
 /// version 2. Every length is held before anything is read from it, and
-/// nothing allocates.
+/// only a failure allocates, for its message.
 fn parse_record(bytes: &[u8], at: usize, expected: u64, framing: bool) -> Parsed<'_> {
     let remaining = bytes.len().saturating_sub(at);
     if remaining < JOURNAL_RECORD_OVERHEAD_BYTES {
@@ -580,8 +583,8 @@ fn record_len(record: &JournalRecord<'_>) -> usize {
 /// Whether a whole record at a sequence above `expected` sits anywhere
 /// from `from` on. This is what separates a corrupt middle from a torn
 /// tail: a torn tail is followed by nothing that parses. The sequence is
-/// compared before anything else is read, so a run of zeros or of ones
-/// costs one comparison a byte.
+/// compared before anything else is read, so a run of zeros costs one
+/// comparison a byte.
 fn a_later_record_parses(bytes: &[u8], from: usize, expected: u64, framing: bool) -> bool {
     let mut at = from;
     while at + JOURNAL_RECORD_OVERHEAD_BYTES <= bytes.len() {
@@ -690,9 +693,9 @@ fn scan(
 pub struct LegacyHeader {
     /// The collection the journal belongs to.
     pub collection_id: u128,
-    /// The sequence of the first record in the file. After a truncation it
-    /// is the checkpoint's sequence plus one, which may be above the last
-    /// record's when the body is empty.
+    /// The sequence of the first record in the file. Where the body is empty
+    /// it is the sequence the next record would carry, which can be the
+    /// checkpoint's sequence plus one.
     pub first_sequence: u64,
 }
 
@@ -1056,7 +1059,8 @@ pub struct JournalContents<'a> {
     pub damage_file: Option<String>,
     /// The byte the last segment naming the checkpoint is cut at, and its
     /// length when nothing is cut. For a corrupt middle, the byte the damage
-    /// begins at in the segment `damage_file` names.
+    /// begins at in the segment `damage_file` names, except at a reading for
+    /// a repair, where it is the byte the cut is at.
     pub good_bytes: u64,
     /// The sequence the next record appended carries.
     pub next_sequence: u64,
@@ -1065,8 +1069,8 @@ pub struct JournalContents<'a> {
     /// one after it.
     pub active: Option<u64>,
     /// Where a repair cuts, where the journal holds a corrupt middle or, read
-    /// for a repair, breaks its own history in any other way. `records` then
-    /// holds only the records before the cut.
+    /// for a repair, breaks its own history in any other way. At a reading
+    /// for a repair, `records` then holds only the records before the cut.
     pub cut: Option<Cut>,
     /// The segments named at or below the directory's sequence whose header
     /// does not read or names another sequence than its file, which a
@@ -1225,8 +1229,8 @@ impl<'a> Settle<'a> {
         }
     }
 
-    /// Take one whole record, in sequence order. A framing record that
-    /// names the wrong first sequence is refused, with how.
+    /// Take one whole record, in sequence order. A framing record that does
+    /// not read, or that names the wrong first sequence, is refused, with how.
     fn feed(&mut self, record: JournalRecord<'a>, segment: usize) -> Result<(), String> {
         self.last = record.sequence;
         if let Some(tentative) = self.tentative.take() {
@@ -1390,10 +1394,14 @@ impl<'a> Settle<'a> {
 /// in sequence, held to the rules of the module documentation. `segments`
 /// are in name order. `journal` names the journal's directory in a message.
 ///
-/// A header that does not read, a segment from another collection or another
-/// history, a gap, an overlap or a framing record naming the wrong sequence
-/// is refused outright. Damage inside a segment is reported in the contents
-/// and the caller decides. A corrupt middle carries the cut a repair makes.
+/// A header that does not read or names another sequence than its file, a
+/// segment from another collection or another history, a stale segment
+/// following a live one, a gap, an overlap, an empty live segment that is
+/// not the last, a framing record that does not read or names the wrong
+/// sequence, records after the last commit in a sealed segment and a torn
+/// creation of the wrong number are refused outright. Damage inside a
+/// segment is reported in the contents and the caller decides. A corrupt
+/// middle carries the cut a repair makes.
 pub fn read_segments<'a>(
     segments: &[SegmentBytes<'a>],
     expected: &Expected,
@@ -1411,13 +1419,13 @@ pub fn read_segments<'a>(
 /// directory's. Every other way the journal breaks its own history stops the
 /// reading there and puts a [`Cut`] in the contents: a header that does not
 /// read or names another sequence than its file, an empty live segment that
-/// is not the last, a gap or an overlap, a framing record naming the wrong
-/// sequence, records after the last commit in a sealed segment, a torn
-/// creation of the wrong number, and a corrupt middle. `records` then holds
-/// the records of the calls before the cut and none after it, and
-/// `next_sequence` is the cut's sequence. A segment named at or below the
-/// directory's sequence whose header does not read or names another
-/// sequence than its file is stale by its name, so it is listed in
+/// is not the last, a gap or an overlap, a framing record that does not read
+/// or names the wrong sequence, records after the last commit in a sealed
+/// segment, a torn creation of the wrong number, and a corrupt middle.
+/// `records` then holds the records of the calls before the cut and none
+/// after it, and `next_sequence` is the cut's sequence. A segment named at
+/// or below the directory's sequence whose header does not read or names
+/// another sequence than its file is stale by its name, so it is listed in
 /// `stale_set_aside` instead and the reading goes on without it.
 pub fn read_segments_for_repair<'a>(
     segments: &[SegmentBytes<'a>],
@@ -1960,7 +1968,9 @@ impl Withdrawal {
     }
 
     /// `error`, the failure that made the call withdraw, with what the
-    /// withdrawal achieved said after it and one full stop between them.
+    /// withdrawal achieved said after it and one full stop between them. Only
+    /// an [`Error::JournalIoFailed`] takes the sentence; any other error comes
+    /// back as it is.
     pub fn attach_to(self, error: Error) -> Error {
         match error {
             Error::JournalIoFailed { path, what, error } => Error::JournalIoFailed {
@@ -2123,7 +2133,9 @@ impl JournalWriter {
     /// The first write is the one that can find the medium refuses writes,
     /// so it comes before anything is changed: removing a segment whose
     /// creation a crash interrupted, or opening the active segment, or
-    /// creating it where no segment names the checkpoint. The failure
+    /// removing a stale segment that carries the name the active segment is
+    /// to be created under, or creating it where no segment names the
+    /// checkpoint. The failure
     /// returned then carries the system's error whole, for the caller to
     /// classify. The torn tail is cut next and synced. An active segment
     /// that was opened has the journal's directory synced before the writer
@@ -2484,7 +2496,8 @@ impl JournalWriter {
 
     /// Write one record at the active segment's end. A write that fails is
     /// cut back to where the record began, and where the cut fails too the
-    /// writer takes nothing more.
+    /// writer takes nothing more until a withdrawal cuts the call back or a
+    /// checkpoint rolls it onto a new segment.
     fn write_record(&mut self, kind: OperationKind, payload: &[u8]) -> Result<u64, Error> {
         let file = self.usable()?;
         if payload.len() > JOURNAL_MAX_PAYLOAD {
@@ -2612,10 +2625,10 @@ impl JournalWriter {
     }
 
     /// Withdraw the records appended since the last boundary, being a call
-    /// whose commit failed: an abort record naming the call's first sequence,
-    /// synced, or where that fails the segment cut back to the boundary and
-    /// the cut synced. Where both fail the writer takes nothing more until a
-    /// checkpoint. Says which of these landed.
+    /// that failed to append or to commit: an abort record naming the call's
+    /// first sequence, synced, or where that fails the segment cut back to the
+    /// boundary and the cut synced. Where both fail the writer takes nothing
+    /// more until a checkpoint. Says which of these landed.
     pub fn withdraw(&mut self, reason: AbortReason) -> Withdrawal {
         let first = self.boundary + 1;
         if self.next_sequence <= first {

@@ -122,8 +122,8 @@ fn write_metadata(path: &Path, text: &str) {
     .unwrap();
 }
 
-/// What the fields of `records` records add to a load: the blocks a load of
-/// `with` allocates past those a load of `without` does.
+/// What the records' fields add to a load: the blocks a load of `with`
+/// allocates past those a load of `without` does.
 fn added_by_fields(with: &Path, without: &Path) -> u64 {
     // A load before either measured one, so a block a first load alone
     // takes, such as a lazily built table, falls outside both.
@@ -170,9 +170,9 @@ fn a_load_takes_a_block_for_a_records_fields_and_one_for_each_string() {
         "at 5.0.0 the fields of {records} records took {at_five} blocks"
     );
 
-    // Format 4.0.0, from a directory a release wrote, its metadata.json
+    // Format 4.0.0, from the fixture v4.0.0-raw-l2, its metadata.json
     // written twice: every record with the two fields, and every record
-    // with none, as a release before 5.0.0 named each record.
+    // with none, as a directory below format 5.0.0 names each record.
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures/formats/v4.0.0-raw-l2/index.zdb");
     let names: Vec<String> = match serde_json::from_slice::<Value>(

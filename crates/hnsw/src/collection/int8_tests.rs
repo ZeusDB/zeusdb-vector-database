@@ -5,8 +5,8 @@
 //! and against a raw index, the mutations that keep the codec, the
 //! artefacts with their bounds, the format version in this build's own
 //! direction, and the rebuild fallback from the rows. The older reader's
-//! direction of the version rule is held from Python against a wheel of
-//! the previous release, which this crate cannot hold.
+//! direction of the version rule needs the reader of an earlier build,
+//! which this crate cannot hold.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -465,9 +465,7 @@ fn a_scalar_cosine_page_is_scored_at_unit_length() {
 /// same space finds, against a brute force ranking under that space.
 ///
 /// The bound is loose on this synthetic corpus, whose inner product ranking
-/// is decided among near ties the decoding error can reorder; the
-/// admission of the two spaces rests on the corpora at 100,000 records,
-/// where the scalar graph sits within a few hundredths of the raw one.
+/// is decided among near ties the decoding error can reorder.
 #[test]
 fn dot_and_l1_scalar_indexes_search_like_their_raw_counterparts() {
     let vectors = clustered(1500, 16, 0x0157_0005);
@@ -852,7 +850,7 @@ fn every_scales_and_rows_bound_is_refused_by_name() {
     let payload = FRAME_HEADER_BYTES;
 
     // The scales: the wrong count, a scale of zero, a scale that is not
-    // finite, and a payload one scale short.
+    // finite, a payload one scale short, and no scales at all.
     let m = refused(&|t| edit(t, scales, &|b| frame_fuzz::set_entries(b, 17)));
     assert!(
         m.contains(scales) && m.contains("17 scales") && m.contains("dim 16"),

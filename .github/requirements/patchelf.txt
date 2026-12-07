@@ -1,11 +1,11 @@
 # The patchelf that maturin runs inside each Linux build image in
-# publish-pypi.yml, when it copies a library into a wheel and points the
-# extension's needed entry and run path at the copy. The linux and musllinux
-# jobs install it with maturin and mount it read only into the image. It is
-# pinned by hash and installed with --require-hashes, wheels only and no
-# dependency resolution. Generated with `uv pip compile --python-version
-# 3.10.22 --python-platform x86_64-unknown-linux-gnu --only-binary :all:
-# --generate-hashes`.
+# publish-pypi.yml and in ci.yml's test-python-musl, when it copies a library
+# into a wheel and points the extension's needed entry and run path at the
+# copy. The linux and musllinux jobs and test-python-musl install it with
+# maturin and mount it read only into the image. It is pinned by hash and
+# installed with --require-hashes, wheels only and no dependency resolution.
+# Generated with `uv pip compile --python-version 3.10.22 --python-platform
+# x86_64-unknown-linux-gnu --only-binary :all: --generate-hashes`.
 
 patchelf==0.19.1.0 \
     --hash=sha256:2ffad3734be73b83ac2f46709264a34dd2aee40a7dd5deccf84856684d606ec6 \

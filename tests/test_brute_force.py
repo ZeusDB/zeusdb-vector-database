@@ -2,48 +2,38 @@
 
 # Why this file exists
 
-Nothing in this suite compared the index against an independent implementation
-of the thing it computes. Every search test asserted a shape, a count, a filter
-or a relative ordering, and a traversal that returned plausible neighbours in
-the wrong order would have passed all of them.
+A search test that asserts a shape, a count, a filter or a relative ordering
+passes a traversal that returns plausible neighbours in the wrong order. This
+file compares the index against an independent implementation of the thing it
+computes.
 
 # The regime
 
 HNSW is approximate, so a comparison against brute force is only an equality
-inside a regime where the traversal is exact. This file uses two, and both were
-measured rather than assumed.
+inside a regime where the traversal is exact. This file uses two.
 
 **The traversal, at `ef_search` of at least the record count and `m` of at least
 16.** Two things have to hold. The beam has to be wide enough to hold every node
-it reaches, which `ef_search >= n` gives: raising it above `n` changes nothing,
-measured at `n = 1000` where `ef_search` of `n` and of `4n` returned the same
-page in every cell. And every node has to be reachable, which is a property of
-the graph rather than of the search. At `m = 2` it is badly false. Sixty of 500
-records at `dim=128` under `l2` are returned by no query at all, including a
-query that is the record's own vector, which is the mechanism behind the
-README's "loses recall that no search width recovers". Orphans were counted at
-five seeds across six metric-and-dimension cells for each of `m` in 8, 12, 16,
-24 and 32 at `n` of 25 through 800. The last orphan is at `m = 8`, `n = 400`.
-There were none at `m >= 12` anywhere, and none at any `m >= 8` for `n <= 200`.
-This file runs at `m >= 16` and `n <= 200`, inside both margins.
+it reaches, which `ef_search >= n` gives: raising it above `n` changes nothing.
+And every node has to be reachable, which is a property of the graph rather than
+of the search. At `m = 2` it is badly false: some records are returned by no
+query at all, including a query that is the record's own vector, which is the
+mechanism behind the README's "loses recall that no search width recovers".
+The traversal tests here run at `m >= 16` and `n <= 200`.
 `test_every_record_in_the_regime_is_reachable` holds the precondition, so a
 change that orphans a node fails there rather than intermittently here.
 
 **The exact-scan path, at any `m`.** A filter matching at or below
 `FULL_SCAN_THRESHOLD`, which is 5,000, scores every matching record and ranks
 them, so it never consults the graph. It is exact where the traversal is
-orphaned. At `m = 2`, `n = 500`, `dim = 128` under `l2` the scan matched brute
-force on all thirty queries where the traversal at the same `m` misses.
+orphaned.
 
 # What is excluded, and why
 
 `quantized_only` is not compared. It sheds the raw vectors at training, so
-there is nothing it holds to compare against. Measured at 1,200 records of 64
-dimensions with 8 subvectors, its recall at 10 against brute force over the
-inserted vectors is 0.420, and against brute force over the reconstructions
-`get_records()` hands back it is 0.667, because the ADC table quantizes the
-query as well. Neither number is an exactness claim, and pinning either would
-pin today's codebook.
+there is nothing it holds to compare against. Its recall against brute force,
+over the inserted vectors or over the reconstructions `get_records()` hands
+back, is not an exactness claim, and pinning it would pin today's codebook.
 
 # Ties
 
@@ -56,9 +46,9 @@ only where the corpus carries no tie within tolerance at the page boundary.
 
 # The budget and the deeper run
 
-The committed run is a few seconds. `ZEUSDB_BRUTE_SEEDS` raises the seed count
-for a soak by hand and is absent in CI, which is what `ZEUSDB_FUZZ_CASES` does
-for the dump fuzzer.
+The committed run takes three seeds a cell where a test loops over seeds.
+`ZEUSDB_BRUTE_SEEDS` raises the seed count for a soak by hand and is absent in
+CI, which is what `ZEUSDB_FUZZ_CASES` does for the dump fuzzer.
 """
 
 import os
@@ -77,11 +67,9 @@ SEEDS = int(os.environ.get("ZEUSDB_BRUTE_SEEDS", "3"))
 # rather than exactly.
 #
 # The tolerance carries a term in the magnitude because the disagreement is
-# relative. The worst measured across every traversal cell in this file is
-# 1.686e-05, on an l1 distance of 131.6 at dim 128, which is 1.3e-07 of the
-# value. An absolute tolerance sized for that would be loose at cosine, where
-# every distance is between 0 and 2. Measured worst against this function is a
-# factor of 14 inside it.
+# relative. An absolute tolerance sized for the disagreement at the largest
+# distances here, l1 at dim 128, would be loose at cosine, where every distance
+# is between 0 and 2.
 def tolerance(value):
     return 1e-6 + 1e-6 * abs(value)
 
@@ -89,7 +77,7 @@ def tolerance(value):
 # `dot` is here on the same terms as the other three. It is the one space whose
 # distance can be negative, since it returns `1 - dot` and an inner product
 # above one gives one, so it is also the one that exercises the ordering with a
-# sign the vendored traversal used to assert against.
+# negative distance.
 SPACES = ("cosine", "l2", "l1", "dot")
 
 
@@ -114,15 +102,16 @@ def brute_force(space, corpus, query):
 def assert_exact_page(page, ids, distances, top_k, where):
     """The page is a correct top-k under `distances`, tie included.
 
-    Four properties. The page holds no record twice, the scores come back in
+    Five properties. The page holds `top_k` records, or every record where
+    there are fewer, it holds no record twice, the scores come back in
     non-decreasing order, each score is the brute force distance of the record
     it is attached to, and nothing left out is nearer than the last record
     returned. The last is the one that catches a traversal that missed a
     neighbour, and it is stated as an inequality so a tie at the boundary is not
     a failure.
 
-    Where the boundary carries no tie the ordered id list is compared outright,
-    which the inequality alone would not catch.
+    Where no tie falls inside the page or at its boundary the ordered id list
+    is compared outright, which the inequality alone would not catch.
     """
     by_id = dict(zip(ids, distances))
     assert len(page) == min(top_k, len(ids)), f"{where}: page length {len(page)}"
@@ -304,7 +293,7 @@ def test_the_scan_matches_brute_force_at_any_m(space, m):
     n, dim, top_k = 400, 48, 10
     for seed in range(SEEDS):
         corpus = corpus_for(seed * 53 + 3, n, dim)
-        # Two thirds carry the field, so the scan ranks a subset rather than all.
+        # Two thirds match the filter, so the scan ranks a subset rather than all.
         keep = [i % 3 != 0 for i in range(n)]
         index = build(
             space,
@@ -333,7 +322,8 @@ def test_the_scan_and_the_traversal_agree_inside_the_regime(space):
     """The same query down both paths, where both are exact.
 
     A filter matching every record still takes the scan, so this compares the
-    two implementations against each other as well as against numpy.
+    two implementations against each other, where the tests above compare each
+    against numpy.
     """
     n, dim, top_k = 200, 32, 10
     corpus = corpus_for(99, n, dim)

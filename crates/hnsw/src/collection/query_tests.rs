@@ -1,14 +1,16 @@
 //! A query over one or more arms, against the single space searches and
-//! against the fusion by hand.
+//! against `fuse` over their pages.
 //!
 //! What is held. A one arm dense query returns the page the dense search
-//! returns, unfiltered and under each shape of filter, with the rerank the
+//! returns, unfiltered and under a filter's bitmap, with the rerank the
 //! space applies. A two arm query returns the reciprocal rank fusion of the
-//! two arms' pages computed by hand from those pages, cut to `k` with the
+//! two arms' pages computed by `fuse` from those pages, cut to `k` with the
 //! tie at the boundary ordered by external id, and `explain` reports the
 //! plan the page carries. A filter admitting every live record above the
 //! dense scan threshold is planned as no filter and returns the unfiltered
-//! page. And every rule a query has to satisfy refuses at the door.
+//! page. Every rule a query has to satisfy refuses at the door. And
+//! `records`, `list` and a query hand every record's metadata over with its
+//! names in code point order.
 
 use std::collections::HashMap;
 
@@ -57,8 +59,8 @@ fn corpus(n: usize, cats: usize) -> (Collection, Vec<ParsedRecord>) {
     let records: Vec<ParsedRecord> = (0..n)
         .map(|i| {
             let vector: Vec<f32> = (0..4).map(|_| rng.unit()).collect();
-            // Two to five distinct dimensions from a vocabulary of forty,
-            // so most pairs of records share a term and pages are long.
+            // Two to five draws from a vocabulary of forty, kept distinct, so
+            // records share terms and pages are long.
             let count = 2 + rng.below(4);
             let mut dims: Vec<u32> = (0..count).map(|_| rng.below(40) as u32).collect();
             dims.sort_unstable();
@@ -91,9 +93,9 @@ fn sparse_query() -> SparseVector {
     }
 }
 
-/// A one arm dense query is the dense search, unfiltered and under a
-/// bitmap, a walk that finished and a walk that gave up, id for id and
-/// score bit for bit.
+/// A one arm dense query is the dense search, unfiltered and under two
+/// filters on the declared field, each a bitmap, id for id and score bit for
+/// bit.
 #[test]
 fn a_one_arm_dense_query_is_the_dense_search() {
     let (collection, _) = corpus(400, 4);
@@ -155,7 +157,7 @@ fn a_one_arm_dense_query_is_the_dense_search() {
 }
 
 /// A two arm query is the reciprocal rank fusion of the two arms' pages,
-/// computed by hand from those pages at the fetch depth, cut to `k` with
+/// computed by `fuse` from those pages at the fetch depth, cut to `k` with
 /// the boundary tie ordered by external id, and `explain` reports the plan
 /// the page carries.
 #[test]

@@ -21,9 +21,9 @@ use zeusdb_vector_core::{farthest_if_nan, CodeKernel, PqMetric, PQ};
 /// A rerank fetch has to be deep enough to contain the true neighbours in the
 /// ADC ordering. What sets that depth is the number of records the codes
 /// cannot tell apart from the query, and that count is a property of the data
-/// rather than of the index. On clustered data it is the size of the query's
-/// own cluster, because a 128x code resolves which cluster a record belongs to
-/// and resolves very little inside it.
+/// rather than of the index. On clustered data whose codes resolve which
+/// cluster a record belongs to and very little inside it, it is the size of
+/// the query's own cluster.
 ///
 /// The depth is the cluster size in records and it is not a share of anything.
 ///
@@ -32,26 +32,14 @@ use zeusdb_vector_core::{farthest_if_nan, CodeKernel, PqMetric, PQ};
 /// record count is a property of the corpus and no index measurement settles
 /// it.
 ///
-/// At the largest record count measured, the divisor gives the smallest fetch
-/// that clears recall at 10 of 0.99 on every data model where that recall is
-/// reachable at all. A constant multiple of `top_k` falls short of it on the
-/// hardest of them, which is why this term is corpus proportional.
-///
-/// # Where no fetch works
-///
-/// Once the group of records the codes cannot separate is smaller than
-/// `top_k`, the true top ten span groups whose distances differ by less than
-/// the codes resolve, and no fetch reaches them. That is what a 128x code does
-/// to data with no resolvable structure and no rerank value repairs it.
+/// A constant multiple of `top_k` does not grow with the corpus and the depth
+/// does, which is why this term is corpus proportional.
 ///
 /// `DEFAULT_RERANK_MIN_CANDIDATES` is the floor, which holds the fetch up
-/// where the corpus term is too small to reach the neighbours. It governs up
-/// to `DEFAULT_RERANK_CORPUS_DIVISOR * DEFAULT_RERANK_MIN_CANDIDATES` records.
-/// It is the smallest fetch that reaches 0.99 at 10,000 records on every data
-/// model measured.
-///
-/// It changes only corpus sizes below 12,500 records, where a reranked
-/// quantized search is already faster than an unquantized one.
+/// where the corpus term is too small to reach the neighbours. Without a
+/// calibration it governs up to
+/// `DEFAULT_RERANK_CORPUS_DIVISOR * DEFAULT_RERANK_MIN_CANDIDATES` records,
+/// and so changes only corpus sizes below 12,500 records.
 ///
 /// `DEFAULT_RERANK_PAGE_FACTOR` is the page term, because the hundredth true
 /// neighbour sits deeper than the tenth. It is small, since the candidate
@@ -59,7 +47,8 @@ use zeusdb_vector_core::{farthest_if_nan, CodeKernel, PqMetric, PQ};
 /// size.
 ///
 /// On a calibrated index this term is a floor and nothing else. The page is
-/// handled by the page exponent the calibration measures. See
+/// handled by the page fetches the calibration measures, or by its page
+/// exponent where it measured fewer than two pages. See
 /// `RERANK_CALIBRATION_PAGES`.
 ///
 /// # Why the fetch is the whole cost, and why nothing narrows it
@@ -73,21 +62,16 @@ use zeusdb_vector_core::{farthest_if_nan, CodeKernel, PqMetric, PQ};
 /// rather than a choice, and it is why an `ef_search` below the fetch is
 /// discarded.
 ///
-/// A lower compression ratio mostly does not buy query time either. It puts
-/// the true neighbours shallower, so the fetch shrinks, and it lengthens the
-/// code, so each candidate costs more to score. Between 384x and 32x the two
-/// cancel. Only at 16x does the fetch collapse, and that ratio holds more
-/// memory than an unquantized index at 10,000 records and builds slower at
-/// 100,000, so it is documented rather than defaulted to.
+/// A lower compression ratio puts the true neighbours shallower, so the fetch
+/// shrinks, and it lengthens the code, so each candidate costs more to score.
 ///
 /// # The cost, stated where a user reads it
 ///
-/// The fetch grows with the corpus and the traversal grows with the fetch, so
-/// a reranked quantized search costs time proportional to the record count
-/// where an unquantized one costs time proportional to its logarithm. The two
-/// cross once, and above the crossing this default is slower than an
-/// unquantized search. No value of `subvectors` and no rerank expression that
-/// holds recall moves that crossing. See the README table.
+/// The fetch grows with the corpus until `rerank_fetch_ceiling` holds it, and
+/// the traversal grows with the fetch, so a reranked quantized search costs
+/// time that grows with the record count as the fetch does, where an
+/// unquantized one costs time proportional to its logarithm. See the README
+/// table.
 pub const DEFAULT_RERANK_CORPUS_DIVISOR: usize = 50;
 pub(crate) const DEFAULT_RERANK_MIN_CANDIDATES: usize = 250;
 pub(crate) const DEFAULT_RERANK_PAGE_FACTOR: usize = 5;
@@ -131,17 +115,14 @@ pub(crate) const DEFAULT_RERANK_PAGE_FACTOR: usize = 5;
 /// # Why the measurement does not transfer as a share
 ///
 /// The depth grows with the record count, and how fast it grows is a property
-/// of the corpus rather than of the codes. On three real datasets the depth
-/// falls as a share of the corpus as the corpus grows, so a share does not
-/// transfer. What transfers is a power law.
+/// of the corpus rather than of the codes. The depth can fall as a share of
+/// the corpus as the corpus grows, so a share does not transfer, and the
+/// search scales the measured fetch by a power of the record ratio instead.
 ///
-/// **That exponent is not a constant either.** Those three corpora are random
-/// subsamples of a fixed source, so the number of groups the codes cannot
-/// separate is fixed by the source and each group grows as a root of the
-/// record count. A corpus whose group count is fixed instead grows each group
-/// linearly, and two generators that hold 50 and 200 clusters at every size
-/// fit an exponent near one. One constant cannot serve both, and a constant
-/// chosen for the real datasets loses recall on the generators.
+/// **That exponent is not a constant either.** Where the number of groups the
+/// codes cannot separate is fixed, each group grows linearly with the record
+/// count, and where that number grows with the record count, each group grows
+/// more slowly. One constant cannot serve both.
 ///
 /// # The exponent is measured, not assumed
 ///
@@ -150,11 +131,9 @@ pub(crate) const DEFAULT_RERANK_PAGE_FACTOR: usize = 5;
 /// squares slope of the log fetch on the log record count. A doubling of the
 /// records that doubles the fetch is an exponent of one.
 ///
-/// A fit over two points, the sample and its first half, reads too steep on
-/// the corpus whose true exponent is shallowest and swings more widely on the
-/// others. The information is in the short fractions: a fit over the sample
-/// and its half spans a factor of two, and one over a quarter to the whole
-/// spans a factor of four.
+/// The information is in the short fractions: a fit over the sample and its
+/// half spans a factor of two, and one over a quarter to the whole spans a
+/// factor of four.
 ///
 /// The fit reads low on corpora whose exponent is steep, because a subset is
 /// small enough for the leave one out geometry to compress its ranks.
@@ -189,40 +168,19 @@ pub(crate) const DEFAULT_RERANK_PAGE_FACTOR: usize = 5;
 /// off the codes. A fetch is served by a traversal of the graph over the codes
 /// and a traversal of width F does not return the F nearest by code.
 ///
-/// # Why the ratio is not the same on the three
+/// # Why the ratio is not the same on every corpus
 ///
 /// The rule is `SAFETY * fetch * ratio.powf(slope + BIAS)`, and everything in it
 /// except `fetch` and `slope` is the same constant on every index. The
 /// correction those constants apply is 2.47 at a tenfold ratio, being 1.75 for
 /// the safety factor and 1.41 for the bias.
 ///
-/// The uncorrected extrapolation comes nearer the requirement on some corpora
-/// than on others, so the ratio of the calibrated fetch to the requirement
-/// differs between them. The correction is sized for the dataset whose
-/// calibration is least accurate and applied to every index. The correction
-/// each corpus needs differs by corpus and by size, and one constant cannot
-/// serve that.
-///
-/// Neither constant can come down. A constant that brought the corpus with the
-/// largest ratio down to the ratio of the corpus with the smallest would take
-/// the least accurate corpus's fetch below its requirement, and that corpus
-/// already sits below the target at some sizes, so it has nothing to give back.
-///
-/// What separates them is the ratio between the requirement read off a built
-/// index and the depth this calibration measures in the exact code ordering over
-/// the training sample. The sample understates the index on some corpora and
-/// overstates it on others. Nothing in the training sample measures that ratio,
-/// because the graph the fetch will traverse does not exist until the rebuild
-/// that follows the calibration. Measuring it there is the change that would let
-/// the safety factor come down, and it is a change to what training measures
-/// rather than to a constant.
-///
-/// A generator holding a fixed number of clusters at every size is the case
-/// that breaks a constant exponent. On fifty clusters the calibration holds the
-/// target where the corpus term falls below it. At a `training_size` of 1,000 on
-/// the same corpus neither reaches the target, because a codebook fitted to
-/// twenty records per cluster does not order those clusters and no fetch
-/// repairs that.
+/// The ratio of the calibrated fetch to the requirement turns on the ratio
+/// between the requirement read off a built index and the depth this
+/// calibration measures in the exact code ordering over the training sample.
+/// Nothing in the training sample measures that ratio, because the graph the
+/// fetch will traverse does not exist until the rebuild that follows the
+/// calibration.
 ///
 /// # The page
 ///
@@ -250,9 +208,8 @@ pub(crate) const DEFAULT_RERANK_PAGE_FACTOR: usize = 5;
 /// measured and what it cost. `quantized_only` never reranks, so it is not
 /// calibrated and pays nothing.
 ///
-/// An index trained before this existed carries no calibration, and its
-/// `quantization.json` has no field for one. It falls back to the three corpus
-/// terms above, which is what it was built against.
+/// An index whose `quantization.json` records no calibration carries none,
+/// and falls back to the three corpus terms above.
 pub(crate) const RERANK_CALIBRATION_TARGET: f64 = 0.99;
 pub(crate) const RERANK_CALIBRATION_SAFETY: f64 = 1.75;
 pub(crate) const RERANK_CALIBRATION_EXPONENT_BIAS: f64 = 0.15;
@@ -283,8 +240,7 @@ pub(crate) const RERANK_CALIBRATION_EXPONENT_MAX: f64 = 1.00;
 /// as the corpus grows, because the count of records the codes cannot separate
 /// from a query grows more slowly than the record count does.
 ///
-/// A tenth of the corpus sits above the requirement of every corpus it was
-/// measured on, at every size.
+/// The share is a tenth of the corpus.
 ///
 /// It is loose on purpose. A ceiling is a guard against a fetch out of
 /// proportion to the corpus, not a tuning knob, and every point of tightening
@@ -314,8 +270,8 @@ pub(crate) const RERANK_FETCH_CAP_DIVISOR: usize = 10;
 /// This is what stops that, and it binds only where a share of
 /// `RERANK_FETCH_CAP_DIVISOR` would still ask for more than this many
 /// candidates, which is above 250,000 live records at that divisor. Below it
-/// the share governs and this is never consulted, so it binds on nothing this
-/// was measured on. A corpus large enough whose codes rank badly needs a deeper
+/// the share governs and this binds nothing. A corpus large enough whose
+/// codes rank badly needs a deeper
 /// fetch than this, and gets this instead: `rerank_fetch_capped` is what says
 /// so, and an explicit `rerank` factor is not held under it.
 pub(crate) const RERANK_FETCH_CEILING: usize = 25_000;
@@ -324,9 +280,7 @@ pub(crate) const RERANK_FETCH_CEILING: usize = 25_000;
 ///
 /// The share alone binds at every corpus size, and on a small corpus it binds
 /// close to what the codes need while bounding nothing worth bounding. At
-/// 10,000 records a tenth of the corpus is 1,000 candidates, and on the corpus
-/// whose codes rank worst that sits closer to the requirement than the
-/// calibration's own safety factor does.
+/// 10,000 records a tenth of the corpus is 1,000 candidates.
 ///
 /// And there is nothing to bound. The cost this ceiling exists to bound is a
 /// fetch in proportion to the corpus, and a fetch of this many candidates over
@@ -378,11 +332,10 @@ pub const RERANK_CALIBRATION_TOP_K: usize = 10;
 /// # Why a page term is calibrated at all
 ///
 /// A fetch measured for a page of ten and not scaled gives a search at `top_k`
-/// 100 exactly what a search at `top_k` 10 fetches. `DEFAULT_RERANK_PAGE_FACTOR`
-/// at five times `top_k` sits below the calibrated fetch at every corpus this
-/// was measured on, so it never governs. Recall at a deep page then falls, and
-/// it falls further as the corpus shrinks, because a smaller corpus calibrates
-/// a smaller fetch.
+/// 100 exactly what a search at `top_k` 10 fetches, unless
+/// `DEFAULT_RERANK_PAGE_FACTOR` at five times `top_k` passes it. Recall at a
+/// deep page then falls, and it falls further as the corpus shrinks, because
+/// a smaller corpus calibrates a smaller fetch.
 ///
 /// # The page requirement is sublinear
 ///
@@ -400,16 +353,15 @@ pub const RERANK_CALIBRATION_PAGES: [usize; 3] = [1, 10, 100];
 /// Bounds on the fitted page exponent
 ///
 /// Zero is a fetch that ignores the page. One is a fetch proportional to the
-/// page, which is what every constant multiple of `top_k` assumes and which no
-/// measured corpus needs.
+/// page, which is what every constant multiple of `top_k` assumes.
 pub(crate) const RERANK_CALIBRATION_PAGE_EXPONENT_MIN: f64 = 0.0;
 pub(crate) const RERANK_CALIBRATION_PAGE_EXPONENT_MAX: f64 = 1.0;
 
 /// The page exponent an index that never measured one falls back to
 ///
-/// An index trained before the page term existed carries a `quantization.json`
-/// with no field for it, and a sample too small to compare two pages measures
-/// no slope. Both take this value rather than a flat fetch.
+/// A calibration whose `quantization.json` records no page exponent, and a
+/// sample too small to compare two pages, which measures no slope, both take
+/// this value rather than a flat fetch.
 ///
 /// It is a default and not a calibration, since it is not anything the index
 /// it applies to measured.
@@ -432,7 +384,7 @@ pub struct RerankCalibration {
     /// The same figure at each of `RERANK_CALIBRATION_FIT_FRACTIONS`, which is
     /// what `exponent` is fitted from. The last entry is `fetch`. Zero where a
     /// fraction was too small to measure, and all zero on a calibration read
-    /// back from a directory written before the fit was recorded.
+    /// back from a `quantization.json` that records no fit.
     #[serde(default)]
     pub fit_fetches: [usize; RERANK_CALIBRATION_FIT_FRACTIONS.len()],
     /// The power of the record count the fetch is scaled by. The least squares
@@ -442,13 +394,14 @@ pub struct RerankCalibration {
     /// The fetch at each of `RERANK_CALIBRATION_PAGES`, measured over the whole
     /// sample, which is what `page_exponent` is fitted from. Zero where the
     /// sample was too small for that page, and all zero on a calibration read
-    /// back from a directory written before the page term existed.
+    /// back from a `quantization.json` that records no page fetches.
     #[serde(default)]
     pub page_fetches: [usize; RERANK_CALIBRATION_PAGES.len()],
-    /// The power of the requested page the fetch is scaled by. The least
-    /// squares slope of the log fetch on the log page over `page_fetches`,
-    /// clamped. `RERANK_CALIBRATION_DEFAULT_PAGE_EXPONENT` on a calibration
-    /// that did not measure it.
+    /// The power of the requested page the fetch is scaled by where fewer than
+    /// two pages were measured. The least squares slope of the log fetch on
+    /// the log page over `page_fetches`, clamped.
+    /// `RERANK_CALIBRATION_DEFAULT_PAGE_EXPONENT` on a calibration that did not
+    /// measure it.
     #[serde(default = "default_page_exponent")]
     pub page_exponent: f64,
     /// Records `fetch` was measured over.
@@ -461,7 +414,7 @@ pub struct RerankCalibration {
     pub millis: u64,
 }
 
-/// Serde's fallback for a calibration written before the page term existed.
+/// Serde's fallback for a calibration that records no page exponent.
 fn default_page_exponent() -> f64 {
     RERANK_CALIBRATION_DEFAULT_PAGE_EXPONENT
 }
@@ -533,8 +486,8 @@ impl RerankCalibration {
     /// for more than a fetch proportional to the page.
     ///
     /// A calibration with fewer than two measured pages takes `page_exponent`,
-    /// which is the shipped default on an index trained before the page term
-    /// existed.
+    /// which is the shipped default on such a calibration this crate measured
+    /// and on one whose `quantization.json` records no page exponent.
     fn page_scale(&self, top_k: usize) -> f64 {
         let reference = RERANK_CALIBRATION_TOP_K.max(1) as f64;
         let page = top_k.max(1) as f64;
@@ -569,9 +522,9 @@ impl RerankCalibration {
     /// The measured fetch scaled by the record ratio raised to the fitted
     /// `exponent`, multiplied by the safety factor. This is the term that grows
     /// with the corpus and it is the term `rerank_fetch_ceiling` bounds. `None`
-    /// where the calibration carries no sample to scale from, or where the
-    /// product is not a positive finite number, neither of which can come from a
-    /// calibration this crate wrote.
+    /// where the calibration carries no sample to scale from, which no
+    /// calibration this crate wrote does, or where the product is not a
+    /// positive finite number, which a live record count of zero gives.
     fn depth_at(&self, live_records: usize) -> Option<f64> {
         if self.sample_records == 0 {
             return None;
@@ -676,9 +629,8 @@ pub fn requested_rerank_fetch(
 
 /// Whether this space's raw distance requires a unit vector
 ///
-/// One place decides it, so the exact scan, which has the space in hand, and
-/// the rerank plan, which carries the answer past it, cannot disagree about
-/// which spaces are in the set.
+/// One place decides which spaces are in the set, and the rerank plan
+/// carries its answer to every reconstruction a rescore scores.
 pub fn reconstruction_needs_unit(space: &str) -> bool {
     space == "cosine"
 }
@@ -694,7 +646,7 @@ pub fn reconstruction_needs_unit(space: &str) -> bool {
 /// squared L2.
 ///
 /// Normalising here is what `add` would have done to the same vector. The
-/// doctrine `rescore_candidate` states is that a rescored score is the number a
+/// doctrine `raw_distance_fn` states is that a rescored score is the number a
 /// raw index holding that vector would report, and a raw cosine index
 /// normalises on the way in, so this is that doctrine applied rather than an
 /// exception to it.
@@ -757,7 +709,7 @@ pub fn raw_distance_fn(space: &str) -> fn(&[f32], &[f32]) -> f32 {
 ///
 /// `pages` must be ascending. The returned vector is one fetch per page.
 /// `None` where the sample has no room for a rank distribution at the shallowest
-/// page, being fewer records than twice that page. A page the sample is too
+/// page, being at most twice that page in records. A page the sample is too
 /// small for returns zero in its slot.
 pub(crate) fn measure_rerank_fetches(
     pq: &Arc<PQ>,
@@ -776,9 +728,9 @@ pub(crate) fn measure_rerank_fetches(
     // The deepest page the sample can carry a rank distribution for.
     let top_k = top_k.min((records - 1) / 2).max(shallowest);
 
-    // Spread the queries over insertion order rather than taking a prefix,
-    // since a prefix of a corpus inserted in a meaningful order is a narrower
-    // slice of it than the sample as a whole.
+    // Spread the queries over the records measured rather than taking a
+    // prefix, so they are drawn from every part of them whatever order they
+    // are in.
     let stride = (records / RERANK_CALIBRATION_QUERIES).max(1);
     let query_ids: Vec<usize> = (0..records)
         .step_by(stride)
@@ -1060,7 +1012,7 @@ pub struct RerankPlan {
     /// calibration; see `SearchParams::fetch_k`.
     pub factor: Option<usize>,
     /// What training measured on this index's own data, where it ran. `None`
-    /// for an index trained before the calibration existed.
+    /// for an index whose `quantization.json` records no calibration.
     pub calibration: Option<RerankCalibration>,
     /// The space's raw vector distance.
     pub distance: fn(&[f32], &[f32]) -> f32,
@@ -1121,8 +1073,11 @@ impl SearchParams {
 /// is `requested_rerank_fetch`.
 ///
 /// What a search performs is that request with its depth term held under
-/// `rerank_fetch_ceiling`, and then under the live record count, since the
-/// graph cannot return more nodes than it holds. The ceiling is what stops a
+/// `rerank_fetch_ceiling`, the whole held under the largest of a quarter of
+/// the live records, the floor and the page term, as
+/// `RERANK_FETCH_WHOLE_DIVISOR` sets, and then under the live record count,
+/// since the graph cannot return more nodes than it holds. The ceiling is
+/// what stops a
 /// corpus whose codes rank badly from turning the default into a scan, and the
 /// request is reported beside this figure so that a caller can see when the two
 /// differ.
@@ -1283,7 +1238,7 @@ mod tests {
     }
 
     /// The plan a caller who named no factor gets on an index with no
-    /// calibration, which is one trained before the calibration existed.
+    /// calibration, such as one whose `quantization.json` records none.
     fn auto_plan() -> RerankPlan {
         RerankPlan {
             factor: None,
@@ -1348,12 +1303,12 @@ mod tests {
 
     /// The default fetch is a share of the corpus, so it grows with the index
     /// rather than staying at a fixed multiple of the page. That share is a
-    /// bound chosen to cover the coarsest structure measured rather than a
-    /// property of the codes; see `DEFAULT_RERANK_CORPUS_DIVISOR`.
+    /// bound rather than a property of the codes; see
+    /// `DEFAULT_RERANK_CORPUS_DIVISOR`.
     #[test]
     fn default_fetch_k_scales_with_the_corpus() {
         // The floor holds below 12,500 records, being where the corpus term
-        // reaches it, and 10,000 records is the size the floor is set from.
+        // reaches it.
         assert_eq!(params(10, Some(auto_plan())).fetch_k(10_000), 250);
         assert_eq!(params(10, Some(auto_plan())).fetch_k(5_000), 250);
         assert_eq!(params(10, Some(auto_plan())).fetch_k(12_500), 250);
@@ -1375,19 +1330,19 @@ mod tests {
 
     /// A calibrated index takes the fetch from what training measured, scaled
     /// to the live record count by the exponent training fitted, rather than
-    /// from the corpus term. The three arms below take the shapes three real
-    /// datasets calibrate to on 10,000 training records.
+    /// from the corpus term. The three arms below are three such calibrations
+    /// on 10,000 training records.
     #[test]
     fn a_calibration_governs_the_default_fetch() {
-        // ada-002 embeddings, a shallow depth at a shallow exponent.
+        // A shallow depth at a shallow exponent.
         let ada = calibrated_plan(164, 10_000, 0.432);
         assert_eq!(params(10, Some(ada)).fetch_k(10_000), 287);
         assert_eq!(params(10, Some(ada)).fetch_k(100_000), 776);
         // The corpus term would have asked for 2,000 at that size.
         assert_eq!(params(10, Some(auto_plan())).fetch_k(100_000), 2_000);
 
-        // GloVe word vectors, a deep depth at a steep exponent, which need
-        // more than the corpus term gives, not less. At 10,000 records the rule
+        // A deep depth at a steep exponent, which needs more than the corpus
+        // term gives, not less. At 10,000 records the rule
         // asks for 1,582 candidates, being 15.8 percent of the corpus, and the
         // ceiling holds it at its floor; see `RERANK_FETCH_CEILING_FLOOR`. At
         // 100,000 the ceiling is a tenth of the corpus and the request sits
@@ -1400,7 +1355,7 @@ mod tests {
         );
         assert_eq!(params(10, Some(glove)).fetch_k(100_000), 7_748);
 
-        // SIFT descriptors, a shallow depth at a middle exponent.
+        // A shallow depth at a middle exponent.
         let sift = calibrated_plan(111, 10_000, 0.487);
         assert_eq!(params(10, Some(sift)).fetch_k(100_000), 596);
 
@@ -1411,7 +1366,7 @@ mod tests {
     }
 
     /// The same plan carrying a page exponent and no measured page, which is
-    /// what an index trained before the page term existed looks like once the
+    /// what a calibration that records no page exponent looks like once the
     /// loader has filled the missing field in.
     fn paged_plan(
         fetch: usize,
@@ -1581,8 +1536,7 @@ mod tests {
         );
     }
 
-    /// A calibration that measured no page exponent takes the shipped default,
-    /// which is what a directory written before the page term existed carries.
+    /// A calibration that records no page exponent takes the shipped default.
     #[test]
     fn a_calibration_without_a_page_exponent_takes_the_default() {
         let json = r#"{"fetch":164,"fit_fetches":[109,124,152,164],"exponent":0.432,

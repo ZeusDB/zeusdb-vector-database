@@ -5,11 +5,12 @@
 //! a payload can be wrong. The wire releases before 4.0.0 wrote, held to the
 //! values it carries, to the last copy of a key, to a refusal for every
 //! prefix and every length its bytes cannot carry, and to whole directories
-//! this build saved and rewrote as an earlier release would have written
-//! them.
+//! this build saved and rewrote in the layout before format 4.0.0.
 //!
-//! The format version a directory declares, held to the form every release
-//! has written it in.
+//! The format version a directory declares, held to `MAJOR.MINOR.PATCH`. The
+//! fields of a 5.x manifest, the product quantized fields of
+//! `quantization.json`, the compact `metadata.json`, and the stores and
+//! counts a load holds a directory to.
 
 use super::memory::MemDir;
 use super::older::rewrite_before_five;
@@ -209,8 +210,8 @@ fn record(id: &str, vector: &[f32], cat: &str, rank: i64) -> ParsedRecord {
 }
 
 /// A collection of `n` clustered records at width 8, with a declared field,
-/// under product quantization of four subvectors at four bits where `mode`
-/// names a storage mode.
+/// under product quantization of four subvectors at four bits where
+/// `quantization` names a storage mode.
 fn filled(quantization: Option<StorageMode>, n: usize) -> Collection {
     let dim = 8;
     let declaration =
@@ -568,7 +569,7 @@ fn every_refusal_of_a_framed_mappings_is_named() {
 }
 
 /// Every way a framed `vectors.bin` can be wrong, refused by name, the
-/// finiteness refusal in the words the old one gave.
+/// finiteness refusal in the words the reader of the old wire gives.
 #[test]
 fn every_refusal_of_framed_vectors_is_named() {
     let ids = store(&[(1, "a"), (2, "b")]);
@@ -676,8 +677,8 @@ fn manifest_naming(files: &[&str]) -> IndexManifest {
 }
 
 /// `name` held alone in a directory in memory, under a manifest that records
-/// its length and digest as a save does, or the length and digest of `base`
-/// where `repaired` is false, so that the length or the digest refuses it.
+/// its length and digest, or the length and digest of `base` where
+/// `repaired` is false, so that the length or the digest refuses it.
 fn held_alone(name: &str, blob: &[u8], base: &[u8], repaired: bool) -> (MemDir, IndexManifest) {
     let recorded = if repaired { blob } else { base };
     let mut manifest = manifest_naming(&[name]);
@@ -710,8 +711,7 @@ fn named_entries(blob: &[u8], kind: FrameKind) -> u64 {
 /// sized from a count it has not yet checked against them, and a request
 /// past the bound ends the run naming its size. The two scalar artefacts
 /// are read through a directory in memory whose manifest records each
-/// mutated file's length and digest, as a save does, in seven cases of
-/// eight.
+/// mutated file's length and digest in seven cases of eight.
 #[test]
 fn no_mutation_of_a_framed_artefact_panics_its_reader() {
     let ids = store(&[(1, "r1"), (3, "r3"), (4, "\u{e9}"), (7, "r7")]);
@@ -964,8 +964,8 @@ fn the_old_wire_reads_back_every_shape_a_release_wrote() {
     assert_eq!(read, codebook);
 }
 
-/// A key a file holds twice is held once, its last copy, as the old decode's
-/// map held it, on every map of the wire.
+/// A key a file holds twice is held once, its last copy, on every map of
+/// the wire.
 #[test]
 fn a_key_held_twice_is_read_as_the_old_decode_held_it() {
     let vectors = old::vectors(&[("a", vec![1.0]), ("b", vec![2.0]), ("a", vec![3.0])]);
@@ -1147,7 +1147,7 @@ fn every_prefix_and_damaged_copy_of_an_old_file_is_read_or_refused() {
 }
 
 /// Bytes after the last entry are refused on each of the four, naming where
-/// they start, which the old decode left unread.
+/// they start.
 #[test]
 fn bytes_after_the_last_entry_are_refused() {
     let mut mappings = old::mappings(&[("a", 1)], &[(1, "a")]);
@@ -1355,8 +1355,7 @@ fn the_distinct_keys_are_counted_before_the_forward_map_is_built() {
 
 /// An internal id above the counter `config.json` records is refused before
 /// the store is reserved, in each layout's words, and a sparse id space at or
-/// below the counter, which removals without a compaction leave, is taken
-/// whole.
+/// below the counter, which removals leave, is taken whole.
 #[test]
 fn a_mappings_id_above_the_counter_is_refused_before_the_store_is_reserved() {
     let framed_file = |records: &[(usize, &str)]| {
@@ -1383,7 +1382,7 @@ fn a_mappings_id_above_the_counter_is_refused_before_the_store_is_reserved() {
 }
 
 /// An old file whose two maps disagree describes two record sets and is
-/// refused in the words the loader gave it.
+/// refused in the loader's words.
 #[test]
 fn an_old_mappings_whose_two_maps_disagree_is_refused() {
     let say = |forward: &[(&str, usize)], reverse: &[(usize, &str)]| {
@@ -1727,7 +1726,7 @@ type ManifestEdit = Box<dyn Fn(&mut Value)>;
 
 /// Each field of a 5.x manifest a save writes from the directory is held to
 /// it, one refusal a check, and the same edits on a directory before format
-/// 5.0.0 load as they did.
+/// 5.0.0 are not refused, so it loads.
 #[test]
 fn every_field_of_a_5_x_manifest_is_held_to_the_directory() {
     let temp = TempDir::new();
@@ -1842,7 +1841,7 @@ fn every_field_of_a_5_x_manifest_is_held_to_the_directory() {
         } else {
             assert_eq!(&detail, expected, "{label}");
         }
-        // The same edit before format 5.0.0 is not read.
+        // The same edit before format 5.0.0 is not refused.
         assert!(
             load_edited(&older, &format!("older-{label}.zdb"), |_, m| edit(m)).is_ok(),
             "{label}: a 4.0.0 directory refused"
@@ -1962,8 +1961,8 @@ fn every_field_of_a_5_x_manifest_is_held_to_the_directory() {
 
 /// `training_size` below 1,000 and `max_training_vectors` below it are
 /// refused as `create()` refuses them, at 5.0.0 and before it, and a file
-/// still holding `memory_stats` and `pq_config` is read with the two
-/// ignored.
+/// holding `memory_stats` and `pq_config`, which a save does not write, is
+/// read with the two ignored.
 #[test]
 fn the_product_quantized_training_fields_are_held_to_create() {
     let temp = TempDir::new();
@@ -2070,7 +2069,7 @@ fn compact_metadata_names_only_the_records_holding_a_field() {
 
 /// A compact `metadata.json` naming a record the mappings do not hold, or
 /// one record twice, is refused naming the record. Before format 5.0.0 an
-/// entry the mappings do not hold is dropped, as it was.
+/// entry the mappings do not hold is dropped.
 #[test]
 fn compact_metadata_naming_a_record_not_held_or_held_twice_is_refused() {
     let temp = TempDir::new();
@@ -2148,13 +2147,10 @@ fn include(path: &Path, name: &str) {
     write_json(&path.join("manifest.json"), &manifest);
 }
 
-/// A release before 0.12.0 whose id store was full issued ids past its last
-/// slot and moved its counter on with each, so a directory it wrote, below
-/// format 4.0.0, can record a counter past `u32::MAX`. Such a directory
-/// opens with every record, its counter held to the last id a collection
-/// issues, and refuses the next record as a collection at its last id
-/// refuses one. From format 4.0.0 no release wrote such a counter, and it is
-/// refused.
+/// A directory below format 4.0.0 can record a counter past `u32::MAX`.
+/// Such a directory opens with every record, its counter held to the last id
+/// a collection issues, and refuses the next record as a collection at its
+/// last id refuses one. From format 4.0.0 such a counter is refused.
 #[test]
 fn a_counter_past_the_last_id_is_held_to_it_below_format_4_and_refused_from_it() {
     let temp = TempDir::new();
@@ -2453,8 +2449,8 @@ fn the_old_stores_are_held_to_the_mappings_as_the_framed_ones_are() {
         );
     }
 
-    // A trained quantized_only directory of a release that kept its
-    // training records' vectors beside the codes, and only those.
+    // A trained quantized_only directory that keeps its training records'
+    // vectors beside the codes, and only those.
     let only = filled(Some(StorageMode::QuantizedOnly), 1050);
     let path = temp.at("only-training.zdb");
     only.save(path.to_str().unwrap()).unwrap();

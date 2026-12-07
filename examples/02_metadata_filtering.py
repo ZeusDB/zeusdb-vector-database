@@ -17,8 +17,7 @@ index does not recognise.
 
 Then it covers boolean composition, which is `$and`, `$or` and `$not`. Everything
 above that point is a conjunction, because a filter is a dict and all of its
-keys must hold. The filters at the end could not be written at all before those
-three keys existed.
+keys must hold.
 
 Run it with:
 
@@ -165,7 +164,8 @@ def main():
     # ------------------------------------------------------------------
     # Three behaviours that surprise people
     # ------------------------------------------------------------------
-    # A record that lacks the field never matches, whatever the operator. That
+    # A record that lacks the field matches no operator judged against a
+    # value, every operator but `exists`, `is_missing` and `is_null`. That
     # includes `ne`, so "not equal to acme" does not find records with no brand.
     index.add(
         {
@@ -197,8 +197,8 @@ def main():
     print()
 
     # An unrecognised operator raises before the search runs, rather than
-    # quietly matching nothing. Both rejections above are also logged at ERROR
-    # level, which is what the two lines on stderr are.
+    # quietly matching nothing. Every rejection in this file is also logged at
+    # ERROR level, which is what the lines on stderr are.
     try:
         hits({"price": {"less_than": 50}})
     except ValueError as exc:

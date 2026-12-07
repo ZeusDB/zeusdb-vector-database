@@ -151,7 +151,8 @@ pub(crate) const VERSION_2: Layout = Layout {
     ],
 };
 
-/// Values a field mutation writes, being the edges of every width in the file.
+/// Values a field mutation writes, among them the edges of every width a
+/// header field has.
 const HOSTILE: [u64; 15] = [
     0,
     1,
@@ -396,10 +397,11 @@ fn topology_targets(blob: &[u8]) -> Vec<usize> {
 
 /// Draw one mutation against a blob of `len` bytes.
 ///
-/// Two fifths of every draw is a header field write, since the header is
-/// where the arithmetic the reader defends itself with lives. On version 2 a
-/// draw in eleven rewrites a list entry to a node the dump holds, which
-/// reaches the graph's constructor with a topology every bound admits.
+/// Four draws in ten on version 1, and four in eleven on version 2, are a
+/// header field write, since the header is where the arithmetic the reader
+/// defends itself with lives. On version 2 a draw in eleven rewrites a list
+/// entry to a node the dump holds, which reaches the graph's constructor
+/// with a topology every bound admits.
 pub(crate) fn draw_op(rng: &mut Rng, len: usize, layout: &Layout) -> Op {
     let kinds = if layout.version == 1 { 10 } else { 11 };
     match rng.below(kinds) {

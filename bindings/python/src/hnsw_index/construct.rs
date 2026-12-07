@@ -3,10 +3,10 @@
 //!
 //! The rules a valid index has to satisfy live in `zeusdb_vector_hnsw`, on
 //! `Declaration`. What is here is the reading of the quantization mapping's
-//! keys, which is Python, interleaved with those rules in the order they have
-//! always applied, so the message a caller reads is the one for the first
-//! rule their declaration broke, and after them the reading of the sparse
-//! space's mapping.
+//! keys, which is Python, interleaved with those rules in a fixed order, so
+//! the message a caller reads is the one for the first rule their
+//! declaration broke, and after them the reading of the sparse space's
+//! mapping.
 
 use super::HNSWIndex;
 use crate::conversion::python_object_to_value;
@@ -38,9 +38,10 @@ const DEFAULT_SPARSE_NAME: &str = "sparse";
 
 /// Declare the sparse space a `create()` mapping describes.
 ///
-/// **One mapping, which is the sparse crate's own.** `unlink`, `weighting`
-/// and the tokenizer's name are read by the serde derive that reads
-/// `config.json`, so the spellings a caller writes are the spellings a
+/// **One mapping, which is the sparse crate's own.** `unlink` and
+/// `weighting` are read by the serde derive that reads `config.json`, and
+/// the tokenizer's name against `TokenizerConfig::name`, which spells it as
+/// `config.json` does, so the spellings a caller writes are the spellings a
 /// saved directory carries and there is no second table of them here. A
 /// field left out takes its default, which is what the derive gives it,
 /// with one exception made here: `weighting` left out beside a `tokenizer`
@@ -270,7 +271,7 @@ pub(super) fn warn_if_selection_disabled(
 /// mapping's `type` is read. Under `pq` the space is checked for
 /// quantization before any other key is read, then the keys are read one at
 /// a time and the product quantizer's own rules run on what they held, each
-/// rule once and in the order it always did. Under `int8` the keys the
+/// rule once and in a fixed order. Under `int8` the keys the
 /// scheme does not take are refused first, then `scale`, `training_size`,
 /// `max_training_vectors` and `storage_mode` are read and the scalar rules
 /// run on them; a scalar index takes all four spaces. The sparse space is
@@ -398,8 +399,9 @@ pub(super) fn build(
 }
 
 /// Refuse a key of the other scheme, where the mapping carries it with a
-/// value. A value of `None` is the key left out, as it is for every other
-/// key of the mapping.
+/// value. A value of `None` is the key left out, as it is for `scale` under
+/// `int8`, and `VectorDatabase.create()` drops every key whose value is
+/// `None` before the mapping reaches here.
 fn refuse_key(
     config: &Bound<PyDict>,
     key: &str,

@@ -8,12 +8,12 @@ authors = [
 ]
 # The floor and the abi3 target move together. The workspace's Cargo.toml
 # enables pyo3/abi3-py310, so the wheel is tagged cp310-abi3 and pip on 3.10 selects
-# it. Raising one without the other leaves a version with no wheel that pip
-# can match, which falls back to building the sdist from source.
+# it. Raising the abi3 target without the floor leaves a version with no wheel
+# that pip can match, which falls back to building the sdist from source.
 requires-python = ">=3.10"
 license = "Apache-2.0"
-# CPython only, and now literally so. A stable ABI wheel cannot be loaded by
-# PyPy or by a free-threaded build, so no wheel is produced for either.
+# CPython only. A stable ABI wheel cannot be loaded by PyPy or by a
+# free-threaded build, so no wheel is produced for either.
 # One version classifier for each minor release from the floor above to the
 # newest CPython release that CI runs the Python suite on, on Linux, macOS and
 # Windows. A release joins the list only once every Python job passes on it.
@@ -76,14 +76,14 @@ testpaths = ["tests"]
 # ubuntu runner, which is what the gate runs on.
 #
 # It lives here rather than in a workflow because four call sites run this
-# suite, ci.yml, lock-order.yml, publish-pypi.yml and the gate in
-# CLAUDE.md, and one setting reaches all four without any of them repeating
-# a flag.
+# suite, ci.yml, lock-order.yml, publish-pypi.yml and the gate run by hand
+# from the repository root, and one setting reaches all four without any of
+# them repeating a flag.
 #
 # `--dist loadfile` keeps every test from one file on one worker. The
 # alternative distributes test by test, which rebuilds each module scoped
 # fixture on every worker that draws a test from that module, and this suite
-# has sixteen of them.
+# has twenty-one of them.
 #
 # Pass `-n 0` to run in one process, which is what a debugger and a live `-s`
 # want.

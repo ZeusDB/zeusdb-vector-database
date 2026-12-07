@@ -1,23 +1,26 @@
 //! Running a search, on one query or on a batch.
 //!
 //! Four paths reach the dense index: one query, a batch of five or fewer run
-//! in turn, a larger batch fanned across rayon, and the benchmark. They
-//! differ only in how long they hold the storage guards, so what each does
-//! with a candidate is in `collect_hits`. What each hands back is a
+//! in turn, a larger batch fanned across rayon, and the benchmark. The first
+//! three differ only in how long they hold the storage guards, so what each
+//! does with a candidate is in `collect_hits`, and each hands back a
 //! [`QueryHits`] page of owned Rust, which the binding turns into the list
-//! of dicts Python receives. The two sparse searches at the end of this file
-//! are one arm queries, and a query over several arms is `query.rs`, which
-//! builds its admit set and its dense page with the same pieces these four
-//! paths use.
+//! of dicts Python receives. The benchmark takes no storage guard and builds
+//! no page. The two sparse searches at the end of this file are one arm
+//! queries, and a query over several arms is `query.rs`, which builds its
+//! admit set and its dense page with the same pieces the first three use.
 //!
 //! # What the collection decides and what the index decides
 //!
 //! The collection owns the metadata and the columns, so it decides which
 //! records a search may return, and it hands the index that decision as an
-//! admit set. A filter over declared fields is a bitmap. A filter mixing a
-//! declared field with an undeclared one is the bound the declared fields
-//! leave, walked here with the whole filter judged on each candidate. A
-//! filter over undeclared fields alone is a walk of every record's metadata.
+//! admit set. A filter over declared fields is a bitmap, or no filter at all
+//! where it admits every live record and matches more than
+//! [`FULL_SCAN_THRESHOLD`]. A filter mixing a declared field with an
+//! undeclared one is the bound the declared fields leave, or every record
+//! where that bound holds more than a third of them, walked here with the
+//! whole filter judged on each candidate. A filter over undeclared fields
+//! alone is a walk of every record's metadata.
 //! Where a walk finishes under [`FULL_SCAN_THRESHOLD`] its matches are the
 //! admit set, and where it gives up the admit set is the bound conjoined
 //! with the metadata predicate, or the predicate alone.
@@ -31,53 +34,46 @@
 //! # The page says which path produced it
 //!
 //! [`Scored`] carries `exact`, set by the index for a scored page and not for
-//! a traversal. The two order a tie differently. The scan takes its
-//! candidates in the metadata store's hash order or in bitmap order, so two
-//! records at exactly equal distance have to be ordered by something that is
-//! not where a hasher put a key, and that is the external id string. The
-//! traversal's order among equal distances is the heap's, which is a
-//! function of the graph, and it is returned as it comes: a traversal of a
-//! fixed graph is deterministic, and 1,208 of 64,800 recorded pages hold a
-//! tie the string order would reverse. So the tie break applies to exact
-//! pages and to nothing else, in one place, `Scored::cut`. The index keeps
-//! the whole tie group at an exact page's boundary so that rule can decide
-//! the cut.
+//! a traversal. The two order a tie differently. An exact page orders two
+//! records at exactly equal distance by the external id string, which is
+//! unique, so the order is total. The traversal's order among equal
+//! distances is the heap's, which is a function of the graph, and it is
+//! returned as it comes: a traversal of a fixed graph is deterministic, and
+//! the string order would reverse some of its ties. So the tie break applies
+//! to exact pages and to nothing else, in one place, `Scored::cut`. The index
+//! keeps the whole tie group at an exact page's boundary so that rule can
+//! decide the cut.
 //!
 //! # A filter decides the page rather than trimming it
 //!
-//! The filter used to run in `collect_hits`, which is after the graph
-//! has already cut to `top_k`. A filter matching one record in a hundred
-//! therefore discarded most of a ten result page and returned what was left,
-//! and one matching one record in a thousand returned nothing at all. That
-//! measured as post-filter recall of 0.0090 at one match in a hundred and 0.0000
-//! below it, on all three real sets.
+//! The filter decides the admit set the index searches under, before the
+//! graph cuts to `top_k`. Applied to the page after that cut, a filter
+//! matching one record in a hundred would discard most of a ten result page
+//! and return what was left, and one matching one record in a thousand would
+//! return nothing at all.
 //!
-//! The exact scan under a selective filter is what replaced it, and it gives
-//! up once the match count passes [`FULL_SCAN_THRESHOLD`], so a broad filter
-//! pays a bounded walk rather than a full one. Where the scan gives up, the
-//! traversal runs with the filter conjoined into the predicate it already
-//! carried for liveness. That is the correct answer for a broad filter and a
-//! latency pathology for a selective one, which is why the scan is not
-//! optional. A filter matching one record in 100,000 costs 128 to 359
-//! milliseconds through the traversal and 26 through the scan, both measured
-//! on this code.
+//! The exact scan serves a selective filter, and it gives up once the match
+//! count passes [`FULL_SCAN_THRESHOLD`], so a broad filter pays a bounded
+//! walk rather than a full one. Where the scan gives up, the traversal runs
+//! under the filter as its predicate. That is the correct answer for a broad
+//! filter and a latency pathology for a selective one, which is why the scan
+//! is not optional.
 //!
 //! **A filter over declared fields does not walk anything.** The fields named
-//! at `create(indexed_fields=[...])` each carry a column addressed by internal
-//! id, so a filter over them compiles to a bitmap and both paths read it: the
-//! exact scan takes the set bits and the traversal tests one bit per node.
+//! at `create(indexed_fields=[...])` each carry a column addressed by
+//! position, so a filter over them compiles to a bitmap and both paths read
+//! it: the exact scan takes the set bits and the traversal tests one bit per
+//! node.
 //!
-//! **The walk is what made a filtered search expensive.** It costs about 250
-//! nanoseconds a record, so a selective filter over 100,000 records cost about
-//! 25 milliseconds where an unfiltered search costs 0.3 to 1.2. See
-//! [`FULL_SCAN_THRESHOLD`] for the measurements and the column store in
-//! `zeusdb_vector_core` for what replaces it.
+//! **The walk is what makes a filtered search expensive.** Its cost is linear
+//! in the records it reads. See [`FULL_SCAN_THRESHOLD`] for the rule that
+//! bounds it and the column store in `zeusdb_vector_core` for a filter that
+//! needs none.
 //!
 //! **Lock order.** Every path takes the id store before the index and the
 //! storage maps after it, which is the order declared on `Collection` in the
 //! parent module. A search holds the id store for its whole traversal, so a
-//! mutation taking a storage map before it deadlocks against it, and that is
-//! the inversion `remove_point_internal` used to carry.
+//! mutation taking a storage map before it deadlocks against it.
 
 use super::{Arm, Collection, Query, QueryHits, StorageMode};
 use crate::{
@@ -96,7 +92,9 @@ use zeusdb_vector_core::{
     VectorIndex,
 };
 
-/// The target every record this file emits carries. See the parent module.
+/// The target every record this file emits carries, except the search
+/// configuration record, which carries the parent module's. See the parent
+/// module.
 const LOG_TARGET: &str = "zeusdb_vector_database::hnsw_index::search";
 
 /// Largest `top_k` a search may ask for.
@@ -104,9 +102,9 @@ const LOG_TARGET: &str = "zeusdb_vector_database::hnsw_index::search";
 /// `top_k` sizes the candidate search through the default `ef_search` of
 /// twice `top_k`, and `search_layer` sizes its two candidate heaps from that
 /// width, 8 bytes a slot, before it visits a node. The allocation is not
-/// fallible, so `search(top_k=2**40)` asked for 17,592,186,044,416 bytes and
-/// **aborted the process** with exit status 3221226505, and `top_k=2**33`
-/// died the same way asking for 137 GB. Nothing checked either argument.
+/// fallible, so without this bound `search(top_k=2**40)` would ask for
+/// 17,592,186,044,416 bytes and **abort the process**, and `top_k=2**33`
+/// would die the same way asking for 137 GB.
 ///
 /// The ceiling is far above any page a caller has reason to ask for, so no
 /// real caller is refused. At the ceiling the heaps are 2 MiB and the result
@@ -116,75 +114,50 @@ pub(super) const MAX_TOP_K: usize = 65_536;
 /// Largest `ef_search` a search may pass, being the default `ef_search` at
 /// the largest `top_k`.
 ///
-/// The same two heaps as `MAX_TOP_K`, reached directly. `search(ef_search=2**40)`
-/// asked for 8,796,093,022,208 bytes and aborted. At the ceiling the heaps are
-/// 2 MiB, and a search at that width on a corpus smaller than it is an
-/// exhaustive scan, which is the slowest thing a search can be and is bounded
-/// by the corpus.
+/// The same two heaps as `MAX_TOP_K`, reached directly. Without this bound,
+/// `search(ef_search=2**40)` would ask for 8,796,093,022,208 bytes and abort.
+/// At the ceiling the heaps are 2 MiB, and a search at that width on a corpus
+/// smaller than it is an exhaustive scan, which is the slowest thing a search
+/// can be and is bounded by the corpus.
 pub(super) const MAX_EF_SEARCH: usize = 2 * MAX_TOP_K;
 /// Records a filtered search may match before it stops scanning and traverses
 /// the graph instead.
 ///
 /// # What the two paths actually cost
 ///
-/// The crate was built twice, once with this at zero so every filtered
-/// search traverses and once with it above the corpus so every one scans, and
-/// measured both at each selectivity on all three real sets at 100,000 records.
-/// Microseconds per query, minimum of two passes over thirty queries.
+/// Below a crossover in the match count the scan is the cheaper path and is
+/// exact, and above it the traversal is the cheaper.
 ///
-/// | Matched | Traversal, sift | Scan, sift | Traversal, glove | Scan, glove | Traversal, dbpedia | Scan, dbpedia |
-/// |---:|---:|---:|---:|---:|---:|---:|
-/// | 50,000 | 1,141 | 45,664 | 1,166 | 44,543 | 4,658 | 79,511 |
-/// | 10,000 | 4,514 | 31,782 | 4,786 | 30,406 | 15,726 | 37,801 |
-/// | 1,000 | 36,023 | 25,954 | 35,641 | 26,113 | 74,143 | 27,175 |
-/// | 100 | 182,224 | 25,121 | 235,577 | 25,760 | 384,844 | 25,738 |
-/// | 10 | 77,422 | 27,954 | 303,811 | 26,241 | 313,549 | 26,612 |
-/// | 1 | 128,110 | 26,509 | 296,585 | 26,117 | 358,556 | 26,333 |
+/// # Why this figure
 ///
-/// **The crossover is between 1,000 and 10,000 matches, on all three sets.**
-/// Below it the scan wins by 1.4 to 15 times and is exact. Above it the
-/// traversal wins by 2.4 to 6.7 times. This sits inside that bracket.
-///
-/// # Why the upper half of the bracket
-///
-/// The scan's cost is the metadata walk and almost nothing else. Every scan row
-/// above sits at 25 to 28 milliseconds whatever matched, except the two broad
-/// ones where the matched records' own distances add to it, and 25 milliseconds
-/// is 100,000 records at about 250 nanoseconds each. **That walk, and not the
-/// distances, is what a filtered search pays for.**
+/// A filter naming no declared field walks every record's metadata to find
+/// its matches, and the walk gives up at the first match past this figure.
 ///
 /// A filter matching just over the threshold is therefore the worst case, since
 /// it walks the whole corpus, gives up, and then traverses as well. It pays the
-/// full walk plus `traversal(threshold)`, so the regret against having scanned
-/// is `traversal(threshold)` itself. At 5,000 that is roughly 9 milliseconds on
-/// top of 25. At 1,000 it would be 36 to 74 milliseconds on top of 25, because
-/// the traversal is far worse at 1,000 matches than at 5,000. **A lower
-/// threshold is worse, not safer**, which is the opposite of what the shape of
-/// the problem suggests.
+/// full walk plus `traversal(threshold)`, and the traversal costs more the
+/// fewer records the filter admits. **A lower threshold is worse, not safer**,
+/// which is the opposite of what the shape of the problem suggests.
 ///
-/// Nothing above the bracket is chosen because a broad filter is where the
-/// give-up saves most. A filter matching half the corpus reaches 5,001 matches
-/// after about 10,000 records, being 2.5 milliseconds, and then traverses in
-/// another 1.1 to 4.7. Doubling the threshold doubles that walk.
+/// Nothing higher is chosen because a broad filter is where the give-up saves
+/// most. A filter matching half the corpus reaches 5,001 matches after about
+/// 10,000 records and then traverses. Doubling the threshold doubles that
+/// walk.
 ///
 /// # What this does not settle
 ///
-/// Every figure above is at 100,000 records. The walk is linear in the corpus
-/// and the traversal is not, so the crossover moves with corpus size and where
-/// it moves to is not measured here. The threshold's value was first derived
-/// from the crossover between a scan and an **unfiltered** search, which is not
-/// the comparison that matters. It survives on the evidence above rather than on
-/// that derivation.
+/// The walk is linear in the corpus and the traversal is not, so the crossover
+/// moves with corpus size.
 ///
-/// It is not settable per search. Nothing measured here wants a different
-/// number, and a knob nobody has a reason to turn is a knob that goes wrong.
+/// It is not settable per search. A knob nobody has a reason to turn is a
+/// knob that goes wrong.
 ///
 /// The dense index reads it to decide between the exact scan and the
 /// traversal, and the two metadata walks here stop at it, so a walk that
 /// gives up hands the index a set it will traverse.
 pub(super) const FULL_SCAN_THRESHOLD: usize = 5_000;
 
-/// One search's candidates, each as its internal id and its external id
+/// One search's candidates, each as its position and its external id
 /// borrowed from the id store, paired with the score whichever path found
 /// them scored them at, and whether that path was exact.
 ///
@@ -193,7 +166,7 @@ pub(super) const FULL_SCAN_THRESHOLD: usize = 5_000;
 /// copied until the page is cut, so an over-fetched page pays to copy the
 /// metadata and the vector of the results it returns rather than of every
 /// candidate it considered, and nothing is looked up twice, since the
-/// internal id the metadata and the vectors are addressed by rides beside
+/// position the metadata and the vectors are addressed by rides beside
 /// the name.
 ///
 /// `exact` is true when every admitted record was scored, which is the scan
@@ -244,23 +217,15 @@ impl<'a> Scored<'a> {
     /// traversal's alone.
     ///
     /// An exact page is ordered by distance, and by external id where two
-    /// distances are equal. The tie break is what makes it reproducible. The
-    /// walk takes the metadata store in `HashMap` iteration order, which
-    /// `RandomState` seeds afresh in every process, so a stable sort on
-    /// distance alone would hand back two equally distant records in an order
-    /// that differed run to run. Two exactly equal distances are unordered by
-    /// distance, so ordering them by id is a choice rather than a correction,
-    /// and it is the only one available that does not depend on where a
-    /// hasher happened to put a key. It is also what makes the columns and
-    /// the walk return the same page: the bitmap arrives in increasing
-    /// internal id order and the walk arrives in hash order, and external ids
-    /// are unique, so this key is total and both inputs sort to the same
-    /// output.
+    /// distances are equal. Two exactly equal distances are unordered by
+    /// distance, so ordering them by id is a choice rather than a correction.
+    /// External ids are unique, so this key is total and the page does not
+    /// depend on the order the candidates arrived in.
     ///
     /// A traversal's page is returned as the traversal produced it, already
     /// at most `fetch_k` long. Its order among equal distances is the heap's,
     /// which is a function of the graph and is deterministic, and re-sorting
-    /// it by string would move a page that has never moved.
+    /// it by string would reorder its ties.
     pub(super) fn cut(mut self, fetch_k: usize) -> Self {
         if self.exact {
             self.items
@@ -277,8 +242,7 @@ impl<'a> Scored<'a> {
 /// reads the record's entry in the store by its position, which is the
 /// liveness check since a removed record holds none, and judges the filter on
 /// it. A
-/// record with no metadata entry does not match, which is the rule
-/// `collect_hits` applied when the filter ran there. It cannot count itself
+/// record with no metadata entry does not match. It cannot count itself
 /// and cannot enumerate itself, so the index asks it one node at a time.
 pub(super) struct MetadataAdmit<'a> {
     conditions: &'a Filter,
@@ -316,12 +280,14 @@ impl Admit for MetadataAdmit<'_> {
 /// What the collection decided a search may return, before the index is
 /// asked.
 ///
-/// Four shapes. Everything, for a search with no filter, which the index
-/// runs under its own live set. A bitmap, for a filter every field of which
-/// is declared. The matches of a walk that finished, in increasing internal
-/// id order. Or the walk's give-up, being the bound the declared fields left
-/// conjoined with the metadata predicate, or the predicate alone where they
-/// left none, which the index traverses under.
+/// Four shapes. Everything, for a search with no filter or a filter on
+/// declared fields that admits every live record and matches more than
+/// [`FULL_SCAN_THRESHOLD`], which the index runs under its own live set. A
+/// bitmap, for any other filter every field of which is declared. The
+/// matches of a walk that finished, in increasing internal id order. Or the
+/// walk's give-up, being the bound the declared fields left conjoined with
+/// the metadata predicate, or the predicate alone where they left none,
+/// which the index traverses under.
 pub(super) enum AdmitPlan<'a> {
     All,
     Bitmap(Bitmap),
@@ -348,7 +314,7 @@ impl AdmitPlan<'_> {
 pub type SparseHits = Vec<(String, f32)>;
 
 impl Collection {
-    // 2. SEARCH OPERATIONS (2 methods)
+    // SEARCH OPERATIONS
 
     /// Decide whether a search reranks, and how far it over-fetches
     ///
@@ -362,10 +328,7 @@ impl Collection {
     /// A `quantized_only` index holds no raw vectors once trained, the
     /// training records included, so the only thing available to rescore any
     /// candidate against is its reconstruction, and that carries exactly the
-    /// information the ADC distance already used. Measured at 10,000 records
-    /// of dimension 768, recall at `top_k` 10 over code held records moved
-    /// from 0.1320 to 0.1330 across one data seed and from 0.1440 to 0.1400
-    /// across another, which is noise in both directions.
+    /// information the ADC distance already used.
     ///
     /// `rerank = 0` from the caller turns it off and restores the ADC scores.
     pub(super) fn rerank_plan(&self, rerank: Option<usize>) -> Option<RerankPlan> {
@@ -398,11 +361,14 @@ impl Collection {
     ///
     /// **A filter every field of which is declared is a bitmap**, and the
     /// index scans it where it is small and traverses under it where it is
-    /// not, which is the threshold rule stated once in the index.
+    /// not, which is the threshold rule stated once in the index. One that
+    /// admits every live record and matches more than [`FULL_SCAN_THRESHOLD`]
+    /// is handed on as no filter at all.
     ///
     /// **A filter mixing a declared field with one that has no column** walks
     /// the bound the declared fields leave, judging the whole filter on each
-    /// candidate's metadata. The bound is a superset of the matching set, so
+    /// candidate's metadata, where that bound holds at most a third of the
+    /// records. The bound is a superset of the matching set, so
     /// what the columns bought is how few candidates there are. The walk
     /// gives up at [`FULL_SCAN_THRESHOLD`] matches and the index then
     /// traverses under the bound conjoined with the predicate, which admits
@@ -410,10 +376,9 @@ impl Collection {
     /// matches is inside the bound by construction. The bit test comes first
     /// in that conjunction, so a node outside the bound costs one word read.
     ///
-    /// **A filter naming no declared field** walks every record's metadata,
-    /// which is what every filtered search did before the columns existed,
-    /// and gives up at the same figure, after which the index traverses under
-    /// the predicate.
+    /// **A filter naming no declared field**, and a mixed one whose bound
+    /// holds more, walks every record's metadata and gives up at the same
+    /// figure, after which the index traverses under the predicate.
     ///
     /// **The distances are computed after the walk and not during it.** Every
     /// distance a fused walk evaluated before giving up would be thrown away,
@@ -456,10 +421,9 @@ impl Collection {
                     // unfiltered search. Handed on as a bitmap instead, a
                     // term weighted sparse scan would walk the query's
                     // lists to count a corpus it can read from its own
-                    // totals, a fifth of such a query, a dot product scan
-                    // would test a bit per posting, an eighth, and a dense
-                    // traversal would test a bit per node, which measures
-                    // as nothing. Only above the threshold, because below
+                    // totals, a dot product scan would test a bit per
+                    // posting, and a dense traversal would test a bit per
+                    // node. Only above the threshold, because below
                     // it the exact scan over the bitmap is the cheaper and
                     // the better page, and it would become a traversal.
                     // One word walk of the intersection against the live
@@ -474,9 +438,9 @@ impl Collection {
                 } else {
                     // Above the threshold the traversal runs, and the bitmap
                     // is the whole predicate. One bit test replaces the
-                    // entry, field lookup chain the walk had to make per
-                    // node, and it subsumes the liveness check because a slot
-                    // holding no record holds no bit.
+                    // entry, field lookup chain the metadata predicate makes
+                    // per node, and it subsumes the liveness check because a
+                    // slot holding no record holds no bit.
                     trace!(
                         target: LOG_TARGET,
                         operation = "filtered_columns",
@@ -541,9 +505,8 @@ impl Collection {
                     }
                 }
                 // The walk arrives in increasing internal id order, which is
-                // the sorted set the index expects. It used to arrive in a
-                // hash map's order and be sorted here, and the page is the
-                // same either way, since the index sorts an exact page by
+                // the sorted set the index expects. The page does not depend
+                // on that order, since the index sorts an exact page by
                 // distance and the collection breaks ties by external id.
                 debug_assert!(
                     matched.windows(2).all(|pair| pair[0] < pair[1]),
@@ -568,8 +531,8 @@ impl Collection {
     /// filter reading a hundred metadata entries and one reading a hundred
     /// thousand are not the same report.
     ///
-    /// Silent on an index that declared nothing, because there the walk is what
-    /// the index has always done and a warning on every filtered search would
+    /// Silent on an index that declared nothing, because there the walk is the
+    /// only path a filter has and a warning on every filtered search would
     /// be noise for every user who never asked for columns. On an index that
     /// declared some fields it is worth saying, because the user has met the
     /// declaration surface and the cost they are paying is invisible otherwise.
@@ -626,19 +589,17 @@ impl Collection {
 
     /// Score and cut one query's candidates
     ///
-    /// The single query path and the two batch paths each held their own copy
-    /// of this. The three copies agreed, and a rule that has to hold across
-    /// every search path is one that must not be stated three times.
+    /// The single query path and the two batch paths share it, so a rule that
+    /// has to hold across every search path is stated once.
     ///
     /// The guards are taken by the caller and passed in, because each path
     /// holds them for a different span. The single query path and the
     /// sequential batch path hold one set across every query, the parallel path
     /// takes its own per worker, and none of that is this function's business.
     ///
-    /// **The filter is not applied here.** It used to be, which is what made a
-    /// selective filter return an empty page, and it now decides the admit set
-    /// the index searched under. Every candidate arriving here has already
-    /// been admitted by whichever path produced it.
+    /// **The filter is not applied here.** It decides the admit set the index
+    /// searched under, so every candidate arriving here has already been
+    /// admitted by whichever path produced it.
     fn collect_hits(
         &self,
         candidates: Scored<'_>,
@@ -771,7 +732,7 @@ impl Collection {
             rerank: self.rerank_plan(rerank),
         };
 
-        // The record the entry point wrote, under the entry point's target.
+        // The search configuration record, under the entry point's target.
         trace!(
             target: super::LOG_TARGET,
             operation = "search_config",
@@ -819,8 +780,7 @@ impl Collection {
         // vector_metadata < columns`. The id store is what turns the nodes
         // the index returns into records, and it is held across the
         // traversal so the page resolves against the set the traversal ran
-        // under. The two id maps that used to sit here were one structure
-        // taken as two guards.
+        // under.
         let ids = self.ids.read().unwrap();
         let index = self.dense().index.read().unwrap();
         let pq_codes = self.dense().pq_codes.read().unwrap();
@@ -945,7 +905,6 @@ impl Collection {
             self.batch_search_parallel(vectors, filter_conditions, params)
         };
 
-        // ✅ ENTERPRISE: Add duration timing to hot path
         let duration_ms = start_time.elapsed().as_millis();
         debug!(
             target: LOG_TARGET,
@@ -985,7 +944,6 @@ impl Collection {
         let mut all_results = Vec::with_capacity(vectors.len());
 
         for vector in vectors {
-            // FIX: Process each query vector for space
             let processed_query = self.dense().process_vector_for_space(vector.clone());
 
             let hits = plan.run(|admit| index.search(&processed_query, fetch_k, admit, &budget))?;
@@ -1016,7 +974,6 @@ impl Collection {
             .par_iter()
             .map(|vector| -> Result<QueryHits, Error> {
                 let _entered = span.clone().entered();
-                // FIX: Process each query vector for space
                 let processed_query = self.dense().process_vector_for_space(vector.clone());
 
                 // Five read guards per worker, in the one documented order
@@ -1159,8 +1116,8 @@ mod tests {
         let a = Named { name: "a", slot: 7 };
         let b = Named { name: "b", slot: 2 };
         let c = Named { name: "c", slot: 5 };
-        // `b` before `a` at the same distance, which is the traversal's order
-        // on the 12,002 record l2 corpus the tie-break probe records.
+        // `b` before `a` at the same distance, an order a traversal can give
+        // and the string order would reverse.
         let items = vec![(b, 1.0f32), (a, 1.0), (c, 0.5)];
 
         let exact = Scored::exact(items.clone()).cut(2);

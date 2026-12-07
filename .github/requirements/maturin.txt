@@ -1,12 +1,13 @@
 # The maturin that builds every wheel and the source distribution in
-# publish-pypi.yml, with the tomli its build backend needs below Python 3.11.
-# Each is pinned by hash and installed with --require-hashes, wheels only and
-# no dependency resolution.
+# publish-pypi.yml and the musl wheels of ci.yml's test-python-musl, with the
+# tomli its build backend needs below Python 3.11. Each is pinned by hash and
+# installed with --require-hashes, wheels only and no dependency resolution.
 #
 # Generated from uv.lock with `uv export --frozen --extra dev`, keeping the
-# maturin and tomli entries, so ci.yml and lock-order.yml build the extension
-# with the same maturin through uv.lock. The lint job in ci.yml fails when
-# this file and uv.lock name different versions.
+# maturin and tomli entries, so the other Python jobs of ci.yml and
+# lock-order.yml build the extension with the same maturin through uv.lock.
+# The lint job in ci.yml fails when this file and uv.lock name different
+# versions.
 
 maturin==1.16.0 \
     --hash=sha256:131fcc17ddb3ccc48aa183d2172ebf994c322b858e1b9694fb8744d783df66f6 \

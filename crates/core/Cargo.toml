@@ -15,16 +15,18 @@ documentation.workspace = true
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-# Nothing in this workspace is published to crates.io. The wheel is the only
-# artefact.
+# Nothing in this workspace is published to crates.io. The crates ship
+# compiled in the wheels and as source in the sdist.
 publish = false
 
 [features]
-# The test data and the small test graph, for a test in another crate that
-# measures against them, and the points of `pause-points`. Off in every build
-# that is not a test, so the wheel carries none of them. The index crate and
-# the sparse crate turn it on through their dev-dependencies on this crate,
-# which cargo applies to their test targets and to nothing else.
+# What a test in another crate reaches in this one, such as the test data it
+# measures against, the test build's bounded allocator, the fuzz mutators and
+# the ceilings a test lowers, and the points of `pause-points`. Off in every
+# build that is not a test, so the wheel carries none of them. The binding,
+# the index crate, the sparse crate and the text crate turn it on through
+# their dev-dependencies on this crate, which cargo applies to their test
+# targets and to nothing else.
 test-support = ["pause-points"]
 # The points a test panics or pauses at inside a mutation, and nothing else of
 # this crate; see src/panic_point.rs. Off in every build that does not name
@@ -32,8 +34,7 @@ test-support = ["pause-points"]
 # of this crate, for the extension the interpreter checks run against.
 pause-points = []
 
-# Every version is the workspace's, declared once in the root Cargo.toml with
-# the reason for each pin.
+# Every version is the workspace's, declared once in the root Cargo.toml.
 [dependencies]
 rand = { workspace = true }
 rand_chacha = { workspace = true }

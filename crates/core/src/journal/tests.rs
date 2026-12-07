@@ -50,7 +50,7 @@ fn payload(seed: u32, len: usize) -> Vec<u8> {
 }
 
 /// A valid version 1 journal of `n` records with varied kinds and sizes, and
-/// the offset and length of each record's payload.
+/// each record's offset, payload length, sequence and kind.
 fn legacy_corpus(n: usize) -> (Vec<u8>, Vec<Entry>) {
     let mut bytes = encode_legacy_header(0x1234_5678_9abc_def0_0fed_cba9_8765_4321, 1).to_vec();
     let mut table = Vec::new();
@@ -2157,8 +2157,8 @@ fn a_withdrawal_follows_a_refusal_after_one_full_stop() {
     );
 }
 
-/// A writer with two records appended after a committed one, which every
-/// failed-commit test starts from. The call's first sequence is 3.
+/// A writer with two records appended after a committed one, which the
+/// withdraw and hold tests start from. The call's first sequence is 3.
 fn two_pending(dir: Box<dyn JournalDir>) -> JournalWriter {
     let mut writer = started(dir);
     writer.append(OperationKind::Insert, b"r0").unwrap();
@@ -2168,7 +2168,7 @@ fn two_pending(dir: Box<dyn JournalDir>) -> JournalWriter {
     writer
 }
 
-/// Withdraw and hold, rule 1. A commit whose sync fails is withdrawn by an
+/// Withdraw and hold. A commit whose sync fails is withdrawn by an
 /// abort record, which the error says, and a reader finds the call's records
 /// withdrawn and the calls before it committed.
 #[test]
@@ -2204,7 +2204,7 @@ fn a_failed_sync_is_withdrawn_by_an_abort() {
     assert_eq!(contents.next_sequence, 7);
 }
 
-/// Withdraw and hold, rule 1. Where the abort's sync fails, or its write,
+/// Withdraw and hold. Where the abort's sync fails, or its write,
 /// the segment is cut back to the boundary, the sequence is taken back, and
 /// a reader finds no byte of the call.
 #[test]
@@ -3482,9 +3482,9 @@ fn restamp_and_note(
 
 /// Apply one to three mutations to a valid version 1 journal, over the
 /// header's fields, a record's length, kind, sequence, flags, checksum and
-/// payload, and the file's length. `body_only` keeps the header whole except
-/// for its first sequence, so the classification can be judged against the
-/// record table.
+/// payload, and the file's length. `body_only` holds the header field write
+/// to its first sequence and restamps the header after it, so the
+/// classification can be judged against the record table.
 fn mutate_legacy(
     rng: &mut Rng,
     base_bytes: &[u8],
@@ -3800,7 +3800,8 @@ fn segment_corpus() -> (Built, Expected) {
 enum Predicted {
     /// Refused at the last segment's header.
     Header,
-    /// Refused for a framing record naming the wrong first sequence.
+    /// Refused for a framing record that does not decode, names the wrong
+    /// first sequence or covers no record.
     Refused,
     /// Read, with these records and states, this damage, these good bytes,
     /// this next sequence, this many aborts, this torn creation and this
@@ -4317,7 +4318,8 @@ fn no_mutation_of_a_journal_of_segments_panics_the_reader() {
 /// segment's body is classified as the corpus's known records say it should
 /// be, withdrawn regions among the cases, with the same records in the same
 /// states, the same damage at the same byte and sequence, the same good
-/// bytes and the same next sequence.
+/// bytes, the same next sequence, the same aborts and the same torn
+/// creation, and a corrupt middle with the same damage alone.
 #[test]
 fn the_segment_classification_matches_an_oracle_under_mutation() {
     let (built, expected) = segment_corpus();

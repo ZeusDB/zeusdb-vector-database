@@ -4,8 +4,8 @@
 //! by its name unless the directory marks it compatible or read_only, one
 //! marked compatible opened and not kept, one marked read_only opened read
 //! only, a record that does not describe its directory refused, what a
-//! directory below 4.0.0 or one saved before the record existed does, and the
-//! words of the refusals.
+//! directory below 4.0.0 or a 4.x one whose manifest carries no features
+//! record does, and the words of the refusals.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -250,7 +250,7 @@ fn every_save_lists_exactly_the_features_it_holds() {
         assert_eq!(ids(&load(&path).unwrap()), ids(&collection), "{name}");
     }
 
-    // A journal, and a journal beside a scalar space and a sparse one.
+    // A journal, and a journal beside a sparse space that takes text.
     let journaled = temp.at("journaled.zdb");
     let collection = dense(30);
     collection
@@ -517,9 +517,9 @@ fn the_listed_features_are_the_held_ones() {
 // DIRECTORIES THAT LIST NO FEATURES, AND DIRECTORIES BELOW 4.0.0
 // ============================================================================
 
-/// A 4.0.0 directory saved before the record existed lists no features and
-/// opens as it did, and its next save lists them. At 5.x a manifest that
-/// lists none is refused, which `journal_tests` holds.
+/// A 4.0.0 directory whose manifest carries no features record opens, and
+/// its next save lists the features it holds. At 5.x a manifest that
+/// carries no features record is refused, which `journal_tests` holds.
 #[test]
 fn a_directory_listing_no_features_opens_and_lists_them_at_its_next_save() {
     let temp = TempDir::new();
@@ -539,9 +539,9 @@ fn a_directory_listing_no_features_opens_and_lists_them_at_its_next_save() {
     }
 }
 
-/// Below 4.0.0 no release listed features, so a record there is read for a
-/// feature this build does not know and is not held to the directory, whose
-/// version decides what it holds, as it did.
+/// Below 4.0.0 the format lists no features, so a record there is read for
+/// a feature this build does not know and is not held to the directory,
+/// whose version decides what it holds.
 #[test]
 fn below_the_fourth_major_the_version_decides() {
     let temp = TempDir::new();
@@ -795,7 +795,7 @@ fn a_feature_marked_read_only_opens_a_journaled_directory_read_only() {
 /// directory holding a feature marked read_only, is the feature's and
 /// refuses the load naming the feature, the kind and the sequence, under a
 /// repair too, while the checkpoint alone opens. In a directory holding no
-/// such feature the same record is damage, a torn tail, as before.
+/// such feature the same record is damage, a torn tail.
 #[test]
 fn a_journal_record_of_a_read_only_feature_refuses_the_load() {
     let temp = TempDir::new();

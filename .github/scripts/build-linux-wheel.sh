@@ -13,9 +13,9 @@
 # The first argument is the Rust target triple. The second is the wheel's
 # compatibility, either a value for maturin's --compatibility or "auto", which
 # leaves maturin to choose the tag from what the build links, as the manylinux
-# images have always done. The third, which may be left out, names the cargo
-# features maturin builds with beside pyproject.toml's, as ci.yml's musl job
-# passes test-support. publish-pypi.yml passes no third argument, so every
+# builds of publish-pypi.yml do. The third, which may be left out, names the
+# cargo features maturin builds with beside pyproject.toml's, as ci.yml's musl
+# job passes test-support. publish-pypi.yml passes no third argument, so every
 # wheel it publishes is built with pyproject.toml's features alone.
 set -euo pipefail
 

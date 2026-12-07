@@ -3,8 +3,9 @@
 //! A journal under [`Durability::PerInterval`](crate::Durability::PerInterval)
 //! commits with the bytes in the kernel and nothing on the device, and this
 //! thread is what puts them there. It holds a handle that syncs the file and
-//! does nothing else, so it never takes the sink's guard, and it wakes only
-//! when there is something to sync.
+//! does nothing else, so it never takes the sink's guard, and it is woken
+//! by a commit that dirties a clean file, the end of a checkpoint's roll and
+//! the drop.
 //!
 //! # What it does
 //!
@@ -31,13 +32,12 @@
 //! # A sync that fails
 //!
 //! Is logged at `error`, held, and handed to the sink at its next commit,
-//! which fails with it. A failed commit is the one thing the seam refuses
-//! records over, so a device that will not flush stops the collection taking
-//! mutations until a checkpoint commits, exactly as it does under the
-//! per-call policy; see `Collection::commit_records`. A later sync that
-//! succeeds clears nothing, the sink's own sync for a backup or for a
-//! checkpoint among them, since it does not show that the records the failed
-//! sync covered reached the device.
+//! which fails with it. After a failed commit the seam refuses records, so a
+//! device that will not flush stops the collection taking mutations until a
+//! checkpoint commits, exactly as it does under the per-call policy; see
+//! `Collection::commit_records`. A later sync that succeeds clears nothing,
+//! the sink's own sync for a backup or for a checkpoint among them, since it
+//! does not show that the records the failed sync covered reached the device.
 //!
 //! # The roll of a checkpoint
 //!
@@ -56,9 +56,9 @@
 //! registry. The registry orders the collection's guards against each other,
 //! and this mutex is held by no collection guard's holder for longer than a
 //! flag flip: the sink takes it under the collection's sink guard, which is
-//! the last leaf of the declared order, and the thread takes it holding
-//! nothing. A rank would state that it sits below the last leaf, which is
-//! what a leaf already means. The registry cannot wrap it in any case,
+//! a leaf of the declared order, and the thread takes it holding nothing. A
+//! rank would state that it sits below the sink's guard, and no guard is
+//! taken under it. The registry cannot wrap it in any case,
 //! because a condition variable waits on the standard guard alone. A roll
 //! waits for the thread's sync holding the sink's guard, and the thread takes
 //! no guard of the collection's, so the wait closes no cycle.

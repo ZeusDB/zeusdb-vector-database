@@ -1,24 +1,23 @@
-"""Saved directories older releases wrote, and the format this build writes.
+"""Saved directories at earlier formats, and the format this build writes.
 
-The fixtures under tests/fixtures/formats are journaled directories real
-releases wrote: a raw index at 3.0.0 and one trained with scalar quantization
-at 3.1.0, both by 0.11.0, and one with a text space at 4.0.0 by 0.13.0. Each
-holds records above its checkpoint in a journal of format version 1 that
-ends in a torn tail, and an expected.json naming every record a recovery
-must hold, with its vector as the hexadecimal of its float32 bytes. A load
-replays the journal and writes the directory again at 5.0.0, so every test
-loads a copy.
+Three of the fixtures under tests/fixtures/formats are journaled directories:
+a raw index at 3.0.0, one trained with scalar quantization at 3.1.0, and one
+with a text space at 4.0.0. Each holds records above its checkpoint in a
+journal of format version 1 that ends in a torn tail, and an expected.json
+naming every record a recovery must hold, with its vector as the hexadecimal
+of its float32 bytes. A load replays the journal and writes the directory
+again at 5.0.0, so every test loads a copy.
 
-Fifteen more are unjournaled directories, one at each format an earlier
-release wrote and one at 4.0.0 for each graph kind 0.13.0 writes: a raw
-index at 1.0.0 by 0.4.1, whose two-file dump no build reads, product and
-scalar quantized ones at 1.1.0 and 1.2.0 and text spaces at 2.0.0 and 2.1.0
-by 0.11.0, and the four raw spaces, product quantized cosine and l2 and the
-four scalar spaces at 4.0.0 by 0.13.0. Each holds `index.zdb` and an
-expected.json recording its records, every one of them for a fixture of up
-to 120 records and a digest of them with one in fifty in full for a fixture
-of 1,000. A load reads each version 1 dump rather than rebuilding it, and a
-save writes the directory at 5.0.0, each row in its dump once.
+Fifteen more are unjournaled directories, one at each of five earlier
+formats and one at 4.0.0 for each graph kind: a raw index at 1.0.0, whose
+two-file dump no build reads, product and scalar quantized ones at 1.1.0 and
+1.2.0, text spaces at 2.0.0 and 2.1.0, and the four raw spaces, product
+quantized cosine and l2 and the four scalar spaces at 4.0.0. Each holds
+`index.zdb` and an expected.json recording its records, every one of them for
+a fixture of up to 120 records and a digest of them with one in fifty in full
+for a fixture of 1,000. A load reads each version 1 dump rather than
+rebuilding it, and a save writes the directory at 5.0.0, each row in its dump
+once.
 
 A 5.0.0 manifest also keeps the fields every release from 0.5.0 to 0.13.0
 parses before its version check, so those releases refuse the directory with
@@ -156,7 +155,7 @@ def test_a_version_1_journal_counts_only_its_records_above_the_checkpoint(tmp_pa
 def test_the_fixtures_are_as_the_releases_wrote_them():
     """No load has written to a fixture: each holds its file at journal format
     version 1 of the recorded length, no journal of segments and no lock
-    file, and declares the version its release wrote."""
+    file, and declares the format version its expected.json records."""
     for name in NAMES:
         folder = FIXTURES / name
         expected = expected_of(name)
@@ -264,9 +263,9 @@ def pages(index):
 
 @pytest.mark.parametrize("name", DIRECTORIES)
 def test_every_directory_fixture_opens_with_every_record_it_recorded(tmp_path, name):
-    """Each fixture opens at the format its release wrote with every record
-    it recorded. Its version 1 dump is read rather than rebuilt, but for the
-    1.0.0 fixture's two-file dump, which no build reads."""
+    """Each fixture opens at the format its expected.json records with every
+    record it recorded. Its version 1 dump is read rather than rebuilt, but
+    for the 1.0.0 fixture's two-file dump, which no build reads."""
     expected = expected_of(name)
     index = VectorDatabase().load(str(index_copy(name, tmp_path)))
     holds_recorded(index, expected)
@@ -302,9 +301,9 @@ def test_every_directory_fixture_saves_at_5_0_0_with_the_same_pages(tmp_path, na
 
 
 def test_the_directory_fixtures_are_as_the_releases_wrote_them():
-    """No load has written to a fixture: each declares the version its
-    release wrote, every file its manifest names is present at the length the
-    manifest records, and nothing sits beside the directory."""
+    """No load has written to a fixture: each declares the format version its
+    expected.json records, every file its manifest names is present at the
+    length the manifest records, and nothing sits beside the directory."""
     for name in DIRECTORIES:
         folder = FIXTURES / name
         assert sorted(p.name for p in folder.iterdir()) == ["expected.json", "index.zdb"], name
@@ -606,12 +605,12 @@ def a_dump_row_of_norm_1e19(path):
     ("v4.0.0-journaled-text", a_dump_row_of_norm_1e19),
 ])
 def test_a_directory_holding_a_value_past_the_bound_opens_read_only(tmp_path, name, edit):
-    """A directory 0.13.0 writes from vectors past the bound on a vector's
-    norm, here holding a scale, a codebook value or a raw vector past what
-    vectors within it give, every value finite, opens read only, whether or
-    not it is journaled: nothing on disk changes, a RuntimeWarning names the
-    value, the file and the bound, and every change, checkpoint() and save
-    is refused in the same words. Its searches run."""
+    """A directory holding a value past the bound on a vector's norm, here a
+    scale, a codebook value or a raw vector past what vectors within it give,
+    every value finite, opens read only, whether or not it is journaled:
+    nothing on disk changes, a RuntimeWarning names the value, the file and
+    the bound, and every change, checkpoint() and save is refused in the same
+    words. Its searches run."""
     path = opened_copy(name, tmp_path)
     pattern, values = edit(path)
     before = files_of(path.parent)
@@ -673,8 +672,6 @@ def test_a_refused_write_into_another_directory_creates_nothing_there(tmp_path, 
     assert index.journal_path is None
 
 
-# r5's node in the three raw fixtures, which 0.13.0 kept with its vector when
-# it removed r5.
 def set_in_version_2_row(directory, node, values):
     """The leading values of node `node`'s row in the version 2 dump of
     `directory` set to `values`, each region and the header sealed again and
@@ -767,11 +764,12 @@ REMOVED_NODE = 5
 
 @pytest.mark.parametrize("name", ["v4.0.0-raw-l2", "v4.0.0-raw-dot", "v4.0.0-raw-l1"])
 def test_a_removed_records_vector_past_the_bound_opens_the_directory_read_only(tmp_path, name):
-    """0.13.0 kept the node of a record it removed, with its vector, and a
-    load keeps that node in the graph. Where that vector's Euclidean norm
-    passes 2^62, the directory holds a value past the bound as one holding a
-    live record's does: it opens read only with a RuntimeWarning naming the
-    vector, and no save writes it again."""
+    """The version 1 dump of each raw fixture this runs on keeps the node of a
+    record its directory does not hold, with its vector, and a load keeps that
+    node in the graph. Where that vector's Euclidean norm passes 2^62, the
+    directory holds a value past the bound as one holding a live record's
+    does: it opens read only with a RuntimeWarning naming the vector, and no
+    save writes it again."""
     path = opened_copy(name, tmp_path)
     set_in_version_1_row(path, REMOVED_NODE, 4, 1e19)
     index, messages = loaded_with_warnings(path)
@@ -831,12 +829,11 @@ def a_term_weighting_k1_of_2e12(path):
     ("v4.0.0-journaled-text", a_term_weighting_k1_of_2e12),
 ])
 def test_a_directory_holding_a_sparse_value_past_the_bound_opens_read_only(tmp_path, name, edit):
-    """A directory 0.13.0 writes holding a sparse value whose magnitude
-    passes 2^40, or a term weighting k1 past 2^40, every value finite, opens
-    read only, whether or not it is journaled: nothing on disk changes, a
-    RuntimeWarning names the value, the file and the bound, and every change,
-    checkpoint() and save is refused in the same words. Its searches run, a
-    text arm among them."""
+    """A directory holding a sparse value whose magnitude passes 2^40, or a
+    term weighting k1 past 2^40, every value finite, opens read only, whether
+    or not it is journaled: nothing on disk changes, a RuntimeWarning names the
+    value, the file and the bound, and every change, checkpoint() and save is
+    refused in the same words. Its searches run, a text arm among them."""
     path = opened_copy(name, tmp_path)
     pattern, value = edit(path)
     before = files_of(path.parent)
@@ -1075,9 +1072,9 @@ def a_text_directory(tmp_path):
 def test_a_saved_weighting_is_read_whatever_keys_it_records(tmp_path, name):
     """The refusal of a weighting's key that its weighting does not read
     applies to a declaration read from a caller alone. A directory whose
-    config.json records such a key opens, whether an earlier release or this
-    build saved it: the weighting's own keys are read, the others ignored,
-    and a save writes the weighting it read."""
+    config.json records such a key opens, at an earlier format or at 5.0.0:
+    the weighting's own keys are read, the others ignored, and a save writes
+    the weighting it read."""
     path = a_text_directory(tmp_path) if name == "fresh" else opened_copy(name, tmp_path)
     config = json.loads((path / "config.json").read_text(encoding="utf-8"))
     weighting = config["spaces"][0]["index"]["weighting"]
@@ -1120,9 +1117,10 @@ LEADS_OUTSIDE = (
 def named(path, name):
     """The sparse space of the directory `path` renamed `name`, its files
     moved where the system puts the folder of that name under spaces/, which
-    is made as a save makes it, and the manifest made to agree, as a release
-    that took the name saved it. The folder spaces stays, since Linux and
-    macOS resolve a part '..' of a path through the folder before it."""
+    is made as a save makes it, and the manifest made to agree, so config.json
+    and the manifest name the space and its files by that name. The folder
+    spaces stays, since Linux and macOS resolve a part '..' of a path through
+    the folder before it."""
     config = json.loads((path / "config.json").read_text(encoding="utf-8"))
     [space] = config["spaces"]
     old = f"spaces/{space['name']}/"
@@ -1179,12 +1177,11 @@ def a_journaled_text_directory(tmp_path):
 @pytest.mark.parametrize("name", ["v2.0.0-text", "fresh"])
 def test_a_directory_whose_sparse_space_name_leads_outside_it_opens_and_writes_nothing(
         tmp_path, name, space):
-    """A directory saved under a sparse space name that leads outside it, as
-    a release that took the name saved one, opens and reads: every record, a
-    text arm, and a change taken. Every save, backup and
-    journal_to() of it, into its own path and into another, is refused with
-    RuntimeError before anything is written, so no file under the folder
-    changes, the lock files among them, and nothing is created. Both
+    """A directory whose sparse space carries a name that leads outside it
+    opens and reads: every record, a text arm, and a change taken. Every save,
+    backup and journal_to() of it, into its own path and into another, is
+    refused with RuntimeError before anything is written, so no file under the
+    folder changes, the lock files among them, and nothing is created. Both
     separators lead outside on every system."""
     path = a_text_directory(tmp_path) if name == "fresh" else opened_copy(name, tmp_path)
     named(path, space)
@@ -1309,10 +1306,9 @@ def test_a_repair_at_5_0_0_whose_sparse_space_name_leads_outside_it_opens_read_o
 
 @pytest.mark.parametrize("space", ["../inside", "a/../../inside"])
 def test_a_directory_whose_sparse_space_name_stays_inside_it_saves(tmp_path, space):
-    """A directory saved under a sparse space name that is not one folder
-    name and stays inside the directory, as a release that took the name
-    saved one, opens and saves, its space's files where that name puts them
-    inside the copy."""
+    """A directory whose sparse space carries a name that is not one folder
+    name and stays inside the directory opens and saves, its space's files
+    where that name puts them inside the copy."""
     path = a_text_directory(tmp_path)
     named(path, space)
     index = VectorDatabase().load(str(path))

@@ -37,14 +37,15 @@
 //!
 //! # Determinism
 //!
-//! The seed is [`SEED`] and the generator is inline, so a failure reproduces
-//! byte for byte from the commit alone. Nothing here reads the clock. The
-//! environment is read for `ZEUSDB_FUZZ_CASES`, which sets the budget of the
-//! property tests and the reference tests for a run by hand,
-//! `ZEUSDB_FUZZ_TRACE` and `ZEUSDB_FUZZ_HISTOGRAM`.
+//! The seed is [`SEED`] and the generator is the splitmix64 in `dump_fuzz`,
+//! so a failure reproduces byte for byte from the commit alone. Nothing here
+//! reads the clock. The environment is read for `ZEUSDB_FUZZ_CASES`, which
+//! sets the budget of the property tests and the reference tests for a run by
+//! hand, `ZEUSDB_FUZZ_TRACE` and `ZEUSDB_FUZZ_HISTOGRAM`.
 //!
-//! The harness runs in the ordinary test gate rather than under cargo-fuzz,
-//! so it explores by volume rather than by coverage feedback.
+//! The harness runs in the ordinary test gate rather than under a
+//! coverage-guided fuzzer, so it explores by volume rather than by coverage
+//! feedback.
 
 use super::dump::{
     read_dump, read_dump_at, read_dump_reference, write_dump, DumpElement, DumpRead, DumpRefusal,
@@ -158,7 +159,7 @@ impl Dir for MemDir {
 ///
 /// L1 over the codes, which is the shape `DistPQ` has once its table is
 /// filled, so the entries carry a topology a real one could carry rather
-/// than the star a constant distance builds.
+/// than the one a constant distance builds.
 struct CodeDist;
 
 impl Distance<u8> for CodeDist {
@@ -179,9 +180,8 @@ enum Element {
 }
 
 /// The distance a scalar dump is read back through. The codec's width is the
-/// dump's, its scales are one over the code range so a code decodes to the
-/// value it was encoded from, and the metric is one whose row is the codes
-/// alone.
+/// dump's, its scales are one over 127, the largest magnitude a code holds,
+/// and the metric is one whose row is the codes alone.
 fn int8_dist(dim: usize) -> Int8Dist {
     Int8Dist::new(
         Arc::new(Int8Codec::from_scales(vec![1.0 / 127.0; dim]).unwrap()),
@@ -269,13 +269,13 @@ where
     }
 }
 
-/// Every graph the crate writes, at nine shapes, written at the layout's
-/// version.
+/// Nine graphs, being every raw and product quantized kind and the dot and
+/// l2 scalar quantized kinds, written at the layout's version.
 ///
 /// `min_nodes` is zero throughout, which is the loosest the reader accepts,
-/// so a case is refused on the file rather than on a record count. The `m`
-/// values bracket the range: 2 is the floor, 16 is the default, and 64 is
-/// wide enough that a list-length mutation has somewhere to go.
+/// so a case is refused on the file rather than on a record count. Of the
+/// `m` values, 2 is the floor of the range, 16 and 32 are the defaults, and
+/// 64 is wide enough that a list-length mutation has somewhere to go.
 fn corpus(layout: &Layout) -> Vec<Entry> {
     let code = |v: f32| ((v + 0.5) * 255.0) as u8;
     let int8 = |v: f32| (v * 254.0) as i8;
@@ -791,12 +791,12 @@ fn repairs_carry(layout: &Layout) {
 // THE CORPUS AND THE NAMES
 // ============================================================================
 
-/// A file under either name an earlier release wrote reaches no parser, at
+/// A file under either name in `LEGACY_DUMP_FILENAMES` reaches no parser, at
 /// either version.
 ///
-/// A directory saved by 0.6.0 or earlier still holds the two legacy names.
-/// The reader opens only the dump's own name, so with the legacy files alone
-/// it finds no dump, and with the dump beside them it reads the dump.
+/// A directory can hold files under the two legacy names. The reader opens
+/// only the dump's own name, so with the legacy files alone it finds no dump,
+/// and with the dump beside them it reads the dump.
 #[test]
 fn a_file_under_a_legacy_name_reaches_no_parser() {
     for (layout, absent) in [

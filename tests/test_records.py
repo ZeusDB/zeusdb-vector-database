@@ -134,7 +134,7 @@ def test_list_records():
 # Test 91: A removed point stops appearing in search results
 # ------------------------------------------------------------
 def test_remove_point_removes_from_search_results():
-    """Removal was only ever checked through contains, never through search."""
+    """Removal is checked through search as well as through contains."""
     vdb = VectorDatabase()
     index = vdb.create("hnsw", dim=16, expected_size=500)
 
@@ -161,26 +161,26 @@ def test_remove_point_removes_from_search_results():
     assert index.get_vector_count() == count - 1
     assert index.get_records("doc_7") == []
 
-    # The removed id is gone from the ranking. This is the part that holds.
+    # The removed id is gone from the ranking.
     after = index.search(query, top_k=10)
     assert all(hit["id"] != "doc_7" for hit in after)
 
-    # The page is full. remove_point_internal still cannot delete the graph
-    # node, so the removed point keeps its vector and both directions of its
-    # adjacency, but search now passes a live-record predicate into the
-    # traversal, so that node routes the search without consuming a result
-    # slot. A search over 199 remaining records returns a full page of 10.
-    # Without that predicate the page would come back one short.
+    # The page is full. Removal strands the graph node rather than deleting it,
+    # so the removed point keeps its vector and both directions of its
+    # adjacency, and search passes a live-record predicate into the traversal,
+    # so that node routes the search without consuming a result slot. A search
+    # over 199 remaining records returns a full page of 10. Without that
+    # predicate the page would come back one short.
     assert len(after) == 9 + 1
     assert len(index.search(query, top_k=5)) == 5
     assert len(index.search(query, top_k=20)) == 20
 
-    # ef_search is no longer load bearing here, and was never able to backfill
-    # the slot when the shortfall existed.
+    # ef_search is not load bearing here, since the default width fills the
+    # page as a wider one does.
     assert len(index.search(query, top_k=10, ef_search=200)) == 10
 
-    # A query whose candidate window never reaches the removed node was
-    # unaffected before the fix, which is what made the shortfall easy to miss.
+    # A query whose candidate window never reaches the removed node returns a
+    # full page with or without the predicate.
     assert len(index.search(vectors[150].tolist(), top_k=10)) == 10
 
     # Re-adding the same id still does not reclaim the dead node, which is what
@@ -203,10 +203,9 @@ def test_remove_point_removes_from_search_results():
 
     wide = index.search(vectors[15].tolist(), top_k=50)
     assert removed.isdisjoint({hit["id"] for hit in wide})
-    # A wider removal is not visible in a wider search either, and now it is not
-    # visible because nothing is lost rather than because the loss is hidden.
-    # The dead nodes inside the candidate window no longer take slots, so the
-    # page is full. Without that, the page was merely non-empty.
+    # A wider removal is not visible in a wider search either, because nothing
+    # is lost: the dead nodes inside the candidate window take no slots, so the
+    # page is full.
     assert len(wide) == 50
 
     # The batch path agrees with the single path.
@@ -375,7 +374,7 @@ def test_update_metadata_refuses_a_value_metadata_does_not_hold():
 def test_a_float_in_metadata_comes_back_bit_for_bit_after_a_replay_and_a_load(tmp_path):
     """Every float a record's metadata holds is read back as the float
     written, from the journal by a replay and from metadata.json by a load,
-    over floats across twelve decades."""
+    over floats across twenty-eight decades."""
     rng = np.random.default_rng(230)
     values = [float(x) for x in rng.random(2000) * 10.0 ** rng.integers(-6, 22, 2000)]
     ids = [f"f{i}" for i in range(len(values))]

@@ -19,10 +19,10 @@
 //! guards held: a thread holding the lock and waiting for the dictionary's
 //! guard, against a thread holding that guard and waiting for the lock,
 //! would wait forever. `Collection::tokenize` is where that rule lives, and
-//! the binding tokenizes every text before it releases the lock, in `add`
-//! and in `query`, so the callable runs under the lock the caller already
-//! holds and the engine's guards are taken afterwards on terms already
-//! collected. A load never runs the tokenizer at all; it stores it.
+//! the binding tokenizes every text before it releases the lock, in `add`,
+//! `query` and `explain`, so the callable runs under the lock the caller
+//! already holds and the engine's guards are taken afterwards on terms
+//! already collected. A load never runs the tokenizer at all; it stores it.
 //!
 //! # What a failure becomes
 //!

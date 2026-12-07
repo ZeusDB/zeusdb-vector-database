@@ -1,9 +1,7 @@
 """Layer capacity reservation.
 
 Regression tests for the creation-time reservation, which the graph takes
-against expected_size and caps in bytes. The vendored crate this replaced
-reserved every layer at the full declared size, which committed hundreds of
-times the memory an index needed.
+against expected_size and caps in bytes.
 
 Memory is read as psutil memory_info().vms rather than rss. The reservation is
 committed but never written, so on Windows rss reports almost nothing and on
@@ -44,10 +42,6 @@ def test_empty_index_at_a_large_declared_size_stays_under_the_bound(m):
 
     Every reservation an index takes from expected_size is capped, so an empty
     index declared at five million records commits under the two bounds below.
-
-    Without patch 5 this reserves 136 * ln(m) * 8 bytes per declared record,
-    which for the size used here is 14,455 MB at m 16 and 21,657 MB at m 64, so
-    the bound below is missed by more than two orders of magnitude.
     """
     declared = 5_000_000
     vdb = VectorDatabase()
@@ -69,16 +63,15 @@ def test_empty_index_at_a_large_declared_size_stays_under_the_bound(m):
 
 
 # ------------------------------------------------------------
-# Test 2: A declared size that used to abort the process
+# Test 2: A declared size at the bound does not abort the process
 # ------------------------------------------------------------
 def test_declared_size_that_previously_aborted_the_process():
     """expected_size 100,000,000 must not kill the interpreter.
 
-    Before patch 5 this reserved roughly 302 GB across the 16 layers and the
-    process died with 0xC0000409 on the failed allocation, with no Python
-    exception raised and no chance for a caller to handle it. A Python level
-    error is an acceptable outcome here, a process abort is not, and reaching
-    the assertions at all proves the abort is gone.
+    A reservation whose allocation failed would abort the process, with no
+    Python exception raised and no chance for a caller to handle it. A Python
+    level error is an acceptable outcome here, a process abort is not, and
+    reaching the assertions at all proves the process did not abort.
     """
     declared = 100_000_000
     vdb = VectorDatabase()
@@ -155,9 +148,8 @@ def test_index_exceeding_its_declared_size_still_works():
 def test_recall_at_a_fixed_configuration_is_unchanged():
     """A capacity hint cannot reach the graph, so recall must not move.
 
-    m is 4 rather than the shipped default on purpose. At 16 this configuration
-    returns 1.0000 and would absorb a real regression without moving, while at 4
-    it sits at 0.8890 and any change to the graph shows up.
+    m is 4 rather than the shipped default on purpose, so the recall sits below
+    its ceiling, at the pinned 0.8890, and any change to the graph shows up.
     """
     n, dim, nq, top_k = 3_000, 32, 100, 10
 

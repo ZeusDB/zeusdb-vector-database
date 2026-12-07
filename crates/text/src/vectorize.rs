@@ -4,9 +4,9 @@
 //! run the tokenizer and count in one pass, allocating no term, for a
 //! caller holding a tokenizer it can run anywhere. `tokenize` collects the
 //! terms so that a caller can run the tokenizer under nothing and hand the
-//! terms to `count_record` or `count_query` under the dictionary's guard,
-//! which is what the collection does, since a tokenizer may be the caller's
-//! own and need what the caller needs to run.
+//! terms to `count_record`, `count_record_with` or `count_query` under the
+//! dictionary's guard, which is what the collection does, since a tokenizer
+//! may be the caller's own and need what the caller needs to run.
 
 use zeusdb_vector_core::{Error, SparseVector};
 

@@ -1,12 +1,14 @@
 //! A panic inside a call on a collection, and what every later call sees.
 //!
-//! Each test panics inside a call made through `Collection::run`, as the
-//! binding makes every call, at a point armed on the test's thread or in a
-//! closure of its own, and holds every later call to the rule the `stop`
-//! module states: the call that panicked and every call after it are refused
-//! with the refusal naming the first call, none of them runs, the stopped
-//! collection drops and lets its directory go, and a journaled directory
-//! reopens with every call its journal committed.
+//! Each test but the last two panics inside a call made through
+//! `Collection::run`, as the binding makes every call, at a point armed on
+//! the test's thread or in a closure of its own, and holds every later call
+//! to the rule the `stop` module states: the call that panicked and every
+//! call after it are refused with the refusal naming the first call, none of
+//! them runs, the stopped collection drops and lets its directory go, and a
+//! journaled directory reopens with every call its journal committed. The
+//! last two hold a call that does not panic, which passes through and stops
+//! nothing, and a call with no index, which is refused where it panics.
 
 use std::cell::Cell;
 use std::collections::HashMap;

@@ -21,9 +21,9 @@ def _build_rust(dim=16, space="cosine", m=16, ef_construction=200,
                 expected_size=1000, quantization_config=None):
     """Call the extension factory directly, bypassing the Python factory.
 
-    Several rules used to live in VectorDatabase.create alone while the Rust
-    constructor stayed reachable, so a rule enforced only there was not a rule.
-    This is the path those rules have to hold on.
+    The extension's constructor is reachable without VectorDatabase.create, so
+    a rule enforced only there is not a rule. This is the path those rules
+    have to hold on.
     """
     return _create_hnsw_index(
         dim=dim,
@@ -39,7 +39,7 @@ def _build_rust(dim=16, space="cosine", m=16, ef_construction=200,
 # ------------------------------------------------------------
 def test_create_index_hnsw_default():
     vdb = VectorDatabase()
-    # index_type still defaults to hnsw. dim does not default, so it is given.
+    # index_type defaults to hnsw. dim does not default, so it is given.
     index = vdb.create(dim=1536)
     assert index is not None
     assert index.info() is not None
@@ -183,9 +183,8 @@ def test_dim_property():
     index.add({"id": "a", "values": [0.1] * 384, "metadata": {}})
     assert index.dim == 384
 
-    # dim is required as of 0.8.0. It defaulted to 1536, so vdb.create()
-    # silently built an index for one vendor's model family and then rejected
-    # every vector of any other width.
+    # dim has no default, since an index built at a width the caller did not
+    # choose rejects every vector of any other width.
     with pytest.raises(TypeError, match="requires 'dim'"):
         vdb.create()
     with pytest.raises(TypeError, match="requires 'dim'"):
@@ -210,13 +209,11 @@ def test_dim_property():
 # Test 89: version reporting
 # ------------------------------------------------------------
 def test_version_reporting():
-    """The build counter is gone and the package version is the only version.
+    """The package version is the only version.
 
-    get_version_number and get_code_version reported a hand incremented build
-    counter that no release note, documentation page or consumer ever read.
-    What the previous test was really asserting is that there is one version
-    identifier and that it does not vary between indexes, which the package
-    version satisfies.
+    The index carries no get_version_number and no get_code_version. There is
+    one version identifier and it does not vary between indexes, which the
+    package version satisfies.
     """
     vdb = VectorDatabase()
     index = vdb.create("hnsw", dim=4)
@@ -234,12 +231,11 @@ def test_version_reporting():
 # Test 90: get_performance_info reports only what the code does
 # ------------------------------------------------------------
 def test_get_performance_info_reports_only_real_behaviour():
-    """langchain-zeusdb calls this method, so it stays and the fields are fixed.
+    """An adapter calls this method, so it stays and its fields are fixed.
 
-    The three fields that described a parallel insert path are gone, because
-    add() runs one record at a time through add_single_vector on every
-    unquantized index. The concurrent and batched search claims were verified
-    and stay.
+    add() inserts one record at a time on every index, so the info reports a
+    sequential insertion path and carries no field describing a parallel
+    insert. The fields on concurrent and batched search are kept.
     """
     vdb = VectorDatabase()
     index = vdb.create("hnsw", dim=4)
@@ -262,12 +258,10 @@ def test_get_performance_info_reports_only_real_behaviour():
 
     # A quantized index adds the two quantization keys and nothing else.
     #
-    # quantization_memory_savings was the third. It carried
-    # 1 - 1/compression_ratio as a percentage, which is the share of a vector a
-    # code replaces rather than the memory the index saves, and under
-    # quantized_with_raw the index saves nothing on the vectors because it keeps
-    # every one of them. quantization_compression is the same number in the form
-    # that is true, so the field went rather than being qualified.
+    # No key reports memory saved. 1 - 1/compression_ratio is the share of a
+    # vector a code replaces rather than the memory the index saves, and under
+    # quantized_with_raw the index keeps every raw vector, so the ratio is
+    # reported as quantization_compression alone.
     quantized = vdb.create(
         "hnsw",
         dim=16,
@@ -304,27 +298,25 @@ def test_get_performance_info_reports_only_real_behaviour():
 def test_hnsw_index_has_no_public_constructor():
     """The class is importable and uninstantiable.
 
-    It carried a PyO3 #[new] reachable from three import paths, and building
-    through it skipped every rule that lives in the Python factory. The class
-    stays exported so isinstance checks and return annotations work.
+    It carries no #[new], so no import path builds an index around the rules
+    the Python factory applies. The class is exported so isinstance checks and
+    return annotations work.
     """
     vdb = VectorDatabase()
     index = vdb.create("hnsw", dim=4)
 
     assert isinstance(index, HNSWIndex)
 
-    # PyO3 owns this message and changed it at 0.29. Up to 0.25 it raised its
-    # own "No constructor defined". From 0.28 the module uses PEP 489 multi
-    # phase initialisation and the class is built from a type spec carrying no
-    # tp_new, so CPython raises the refusal itself and words it its own way.
-    # The exception type, the refusal and the two call shapes are unchanged.
+    # CPython raises this refusal itself and words it its own way, since the
+    # class is built from a type spec carrying no tp_new. The exception type,
+    # the refusal and the two call shapes are what the assertions below hold.
     with pytest.raises(TypeError, match="cannot create .*HNSWIndex"):
         HNSWIndex(dim=4, space="cosine", m=16, ef_construction=200, expected_size=10)
 
     with pytest.raises(TypeError, match="cannot create .*HNSWIndex"):
         HNSWIndex(4, "cosine", 16, 200, 10)
 
-    # The registry no longer holds a constructor for a caller who finds it.
+    # The registry holds no constructor for a caller who finds it.
     assert not hasattr(VectorDatabase, "_index_constructors")
     assert VectorDatabase._index_types["hnsw"]
     assert isinstance(VectorDatabase._index_types["hnsw"], str)
@@ -333,11 +325,11 @@ def test_hnsw_index_has_no_public_constructor():
 # Test 94: every exported name resolves at package level
 # ------------------------------------------------------------
 def test_public_exports():
-    """The README logging recipe raised AttributeError on line three.
+    """Every name in __all__ resolves at package level, so the README logging
+    recipe runs.
 
-    __all__ was ["VectorDatabase"] and nothing else was bound here, so
-    zeusdb_vector_database.init_logging did not resolve. The names come from
-    the #[pyfunction(name = ...)] attributes in bindings/python/src/logging.rs.
+    The logging names come from the #[pyfunction] attributes in
+    bindings/python/src/logging.rs.
     """
     assert zeusdb_vector_database.__all__ == [
         "AddResult",
@@ -378,12 +370,11 @@ def test_public_exports():
 def test_m_lower_bound():
     """m below 2 builds a degenerate graph and is refused.
 
-    Zero gave every node zero neighbour capacity. One is worse than it looks:
+    Zero gives every node zero neighbour capacity. One is worse than it looks:
     the layer scale is 1 / ln(m), which is infinity at 1, so every point
     overflows the layer cap and is redispatched uniformly across all 16 layers
-    rather than following the exponential distribution. Measured on 3,000
-    records of 32 dimensions, recall at 10 was 0.0220 at m 1 against 0.6880 at
-    m 2. Both are refused, and the message says why.
+    rather than following the exponential distribution. Both are refused, and
+    the message says why.
     """
     vdb = VectorDatabase()
 
@@ -406,9 +397,8 @@ def test_m_lower_bound():
 def test_max_training_vectors_floor():
     """A max below the threshold produces an index that can never train.
 
-    The rule lived in the Python factory alone, and the Rust constructor was
-    reachable directly, so it could be skipped. It is now enforced in the
-    Rust builder that both paths go through, which is what _build_rust asserts.
+    The rule is enforced in the Rust builder that both paths go through, which
+    is what _build_rust asserts.
     """
     vdb = VectorDatabase()
 
@@ -462,9 +452,9 @@ def test_max_training_vectors_floor():
 def test_subvector_rules(subvectors, message):
     """Python keeps the friendlier message and Rust holds the rule.
 
-    Python rejects first, so create() reports the message it always did. The
-    Rust builder is checked separately, because it is the layer that has to
-    hold when the Python factory is not in the path.
+    Python rejects first, so create() reports the Python message. The Rust
+    builder is checked separately, because it is the layer that has to hold
+    when the Python factory is not in the path.
     """
     vdb = VectorDatabase()
 
@@ -498,19 +488,17 @@ def test_subvector_rules(subvectors, message):
     (1, 16),
     (1_000, 16),
     (10_000, 16),
-    (25_000, 16),          # last size measured adequate at m 16
+    (25_000, 16),          # the largest size the default m of 16 covers
     (25_001, 32),
     (100_000, 32),
     (1_000_000, 32),
-    (100_000_000, 32),     # the ladder stops at 32, where the measurements stop
+    (100_000_000, 32),     # the ladder stops at 32
 ])
 def test_default_m_scales_with_expected_size(expected_size, expected_m):
-    """A fixed m of 16 capped recall on any index past about 25,000 records.
+    """The default m is 16 up to an expected_size of 25,000 and 32 above it.
 
-    At 100,000 records on clustered 768 dimensional data, recall at 10 at the
-    default search width was 0.8025 at m 16 against 0.9870 at m 32, and no
-    search width recovered the difference. m is the parameter that has to
-    scale, and expected_size is the size the user already declares.
+    m is the parameter that has to scale, and expected_size is the size the
+    user already declares.
 
     The expression is checked directly rather than through create() for every
     size. The sizes that are built are checked below.
@@ -550,8 +538,8 @@ def test_explicit_m_overrides_the_scaled_default():
     with pytest.raises(ValueError, match="less than or equal to 256"):
         vdb.create("hnsw", dim=4, m=257, expected_size=10)
 
-    # An index created with no expected_size keeps the historical m 16, so the
-    # smallest indexes see no change at all.
+    # An index created with no expected_size takes the default of 10,000, and
+    # so m 16.
     assert vdb.create("hnsw", dim=4).get_stats()["m"] == "16"
 
     # A non-integer expected_size is left for the Rust layer to reject, rather
@@ -642,16 +630,16 @@ def test_neighbour_selection_heuristic_warning():
 
 
 def test_ef_construction_has_a_ceiling_and_the_ceiling_is_inclusive():
-    """`ef_construction` was the last creation parameter with no upper bound.
+    """`ef_construction` has an upper bound, and the bound is inclusive.
 
     It sizes the two candidate heaps every insertion allocates, 8 bytes a slot,
-    so create(ef_construction=2**40) succeeded and the first add() asked for
-    8 TB and killed the interpreter with exit status 3221226505. The bound
-    lives in the validator dim, m and expected_size share, so create(),
-    rebuild() and load() refuse the same value with the same message.
+    so an unbounded value lets the first add() ask for more memory than the
+    process holds. The bound lives in the validator dim, m and expected_size
+    share, so create(), rebuild() and load() refuse the same value with the
+    same message.
 
     No subprocess here, unlike the dim case in test_hostile_files.py. create()
-    never allocated from this value, so a broken bound creates an index rather
+    never allocates from this value, so a broken bound creates an index rather
     than dying, and the raises below fail in-process.
     """
     vdb = VectorDatabase()

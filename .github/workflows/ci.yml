@@ -25,11 +25,12 @@
 # names, which no test reads and no job here builds from. README.md and
 # examples/ are deliberately NOT among them, and must not be added.
 # tests/test_readme_examples.py executes every fenced python block in README.md
-# and compares the captured stdout against the output the document claims, and
-# tests/test_examples.py runs every file under examples/ the same way. A commit
-# touching only README.md therefore can and does break this gate, which is the
-# whole reason both modules exist. A change the script cannot compare with its
-# base, such as a push that creates a branch, runs everything.
+# that carries no skip marker and compares the captured stdout against the
+# output the document claims, and tests/test_examples.py runs each numbered
+# script under examples/ the same way. A commit touching only README.md
+# therefore can and does break this gate, which is the whole reason both
+# modules exist. A change the script cannot compare with its base, such as a
+# push that creates a branch, runs everything.
 #
 # The workspace manifest is at the repository root, so every cargo step runs
 # from there, and rust-cache's workspaces input names that root. Its key also
@@ -69,7 +70,7 @@
 # or windows-2025-vs2026, rather than a label such as ubuntu-latest that
 # GitHub moves to a newer image on its own schedule. A change of image is a
 # change to this file.
-# lint uses the image's own python3 for two checks, so the label fixes that
+# lint uses the image's own python3 for three checks, so the label fixes that
 # version too.
 name: CI
 
@@ -180,7 +181,7 @@ jobs:
         # on the core crate's test-support, and neither builds the release
         # profile. This step checks each library in the dev profile without
         # test-support, as `cargo build -p` compiles it alone, and the wheel's
-        # release configuration for the three targets no job here builds,
+        # release configuration for three targets the runs above do not check,
         # Windows and both musl targets. No crate turns on a feature of
         # another through a normal dependency, so `--workspace --lib` compiles
         # each library as it compiles alone and as the wheel compiles it.
@@ -202,9 +203,9 @@ jobs:
       # cargo-deny the deny.toml in the directory it runs from, so a second
       # copy of either replaces the root file for that crate. A wrappers entry
       # in deny.toml guards only the direct edge to a banned crate, so a member
-      # reaching pyo3 through another member passes cargo-deny. And a member
-      # that spells its own version is invisible to the release gate in
-      # publish-pypi.yml, which reads [workspace.package].
+      # reaching pyo3 through another member passes cargo-deny. And the release
+      # gate in publish-pypi.yml refuses a member that spells its own version
+      # only when that workflow runs.
       - name: Check that clippy.toml and deny.toml exist once each, at the root
         if: steps.scope.outputs.documentation-only != 'true'
         run: |
@@ -306,11 +307,10 @@ jobs:
         if: steps.scope.outputs.documentation-only != 'true'
         with:
           workspaces: ". -> target"
-          # Its own key. This and test-python-floor are the only jobs that
-          # build the release profile, which is what the wheel is. Under the
-          # shared key it restored the lint job's debug artefacts, which a
-          # release build cannot use, and then declined to save its own because
-          # the key was already taken.
+          # Its own key, since this job builds the release profile, which is
+          # what the wheel is. Under the shared key it would restore the lint
+          # job's debug artefacts, which a release build cannot use, and save
+          # none of its own, because the key is already taken.
           shared-key: workspace-release
           # See the lint job.
           env-vars: ImageOS ImageVersion

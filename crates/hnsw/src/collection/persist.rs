@@ -1,12 +1,15 @@
-//! The face the persistence layer speaks to, and the two operations that
-//! reach it.
+//! The face the persistence layer speaks to, and the operations that reach
+//! it.
 //!
-//! `persistence.rs` reads and writes the directory; this file is the only way it
-//! reaches the index. Every private field it needs is behind an accessor here
-//! and every field it restores is behind a setter, so the storage layer names no
-//! field of `Collection` and cannot leave one in a state the index did not
-//! choose. `save` and `load` are the two doors, and the binding calls both
-//! with the interpreter lock released.
+//! `persistence.rs` reads and writes the directory, and reaches the index
+//! through accessors and setters on `Collection`, many of them declared here.
+//! Every private field it needs is behind an accessor and every field it
+//! restores is behind a setter, so the storage layer names no field of
+//! `Collection` and cannot leave one in a state the index did not choose.
+//! `save`, `backup`, `journal_to` and `checkpoint` write a directory, and
+//! `load`, `load_with`, `recover`, `recover_with` and `load_checkpoint_only`
+//! read one. The binding reaches `save`, `backup`, `journal_to`,
+//! `checkpoint` and `recover_with`, each with the interpreter lock released.
 
 use super::{
     generated_number, Collection, DenseIndex, DenseOpen, DenseRestored, Identity, IdentityRecord,
@@ -110,9 +113,10 @@ impl Written {
     }
 }
 
-/// Refuse a target that is a file, or a folder holding entries and no
-/// `manifest.json`, which a save would replace whole. Asked before anything
-/// is written, the lock file included.
+/// Refuse a target that is a file, or a folder holding entries or one this
+/// process cannot list, where its `manifest.json` is absent, unreadable or
+/// one no save wrote, which a save would replace whole. Asked before
+/// anything is written, the lock file included.
 fn refuse_foreign_target(storage: &dyn Storage, path: &str) -> Result<(), Error> {
     match storage.foreign_target() {
         Some(holds) => Err(Error::TargetNotAnIndex {
@@ -159,11 +163,10 @@ const LOG_TARGET: &str = "zeusdb_vector_database::hnsw_index::persist";
 /// Set to any non-empty value other than `0` to skip the saved graph and
 /// rebuild it by re-inserting every record.
 ///
-/// The rebuild is what upgrades an index whose graph was built by a release
-/// carrying a defect the vendored patches have since fixed, since restoring the
-/// dump restores the graph exactly as it was written, defects included. Without
-/// this there is no way to ask for that upgrade on a directory whose dump is
-/// perfectly readable.
+/// The rebuild is what replaces a saved graph with one this build constructs,
+/// since restoring the dump restores the graph exactly as it was written,
+/// defects included. Without this there is no way to ask for that rebuild on
+/// a directory whose dump is perfectly readable.
 const REBUILD_ENV: &str = "ZEUSDB_LOAD_REBUILD_GRAPH";
 /// Whether the caller has asked for the rebuild rather than the saved graph
 fn rebuild_requested() -> bool {
@@ -192,8 +195,8 @@ pub(crate) enum DumpOutcome {
 }
 
 /// What the manifest recorded about the graph dump, as the inventory the
-/// dense index checks before it reads the dump. A directory written before
-/// the manifest carried lengths records none, and nothing is checked.
+/// dense index checks before it reads the dump. A manifest that records no
+/// length for the dump leaves it empty, and nothing is checked.
 struct DumpLength(Option<u64>);
 
 impl Inventory for DumpLength {
@@ -210,11 +213,12 @@ impl Inventory for DumpLength {
 impl Collection {
     /// Count the records the index actually holds
     ///
-    /// The union of the raw vectors and the PQ codes, because `quantized_only`
-    /// keeps a record added after training in the codes alone. This is derived
-    /// from the stored data rather than from the counter, so it is what the
-    /// counter is checked against after a load. Crate private, since the
-    /// only caller is the load path in `persistence`.
+    /// The union of the raw vectors, the PQ codes and a scalar graph's rows,
+    /// because `quantized_only` keeps a record added after training in the
+    /// codes alone and a scalar graph keeps each record in its row alone. This
+    /// is derived from the stored data rather than from the counter, so it is
+    /// what the counter is checked against after a load. Crate private, since
+    /// the only caller is the load path in `persistence`.
     pub(crate) fn count_stored_records(&self) -> usize {
         let ids = self.ids.read().unwrap();
         let index = self.dense().index.read().unwrap();
@@ -429,7 +433,7 @@ impl Collection {
     ///
     /// Asked by the loader after the graph is back and before the vectors are
     /// placed, which is the one moment the graph is quantized and the store is
-    /// still empty, so `raws_need_their_own_file` would answer no.
+    /// still empty, so `writes_raw_vectors` would answer no.
     pub(crate) fn raw_store_is_expected(&self) -> bool {
         let quantized = self.dense().index.read().unwrap().graph().is_quantized();
         quantized
@@ -555,13 +559,11 @@ impl Collection {
     /// to `serde_json`, the engine's frame, `graph::dump` and the storage the
     /// directory is kept in, which is `zeusdb_vector_core::FsStorage`.
     pub fn save(&self, path: &str) -> Result<(), Error> {
-        // A save reads the mappings, the metadata, the codes, the vectors and
-        // the graph in five separate passes, so it needs the index to hold
-        // still. PyO3's exclusive borrow used to guarantee that by keeping every
-        // mutating method away from it. Relaxing the receivers removes that, and
-        // a save overlapping an add would write a directory whose mappings and
-        // vectors came from different instants. This takes the mutation lock
-        // instead, which blocks a concurrent write and no reader at all.
+        // A save reads the mappings, the metadata, the graph and the other
+        // artefacts in separate passes, so it needs the index to hold still. A
+        // save overlapping an add would write a directory whose mappings and
+        // vectors came from different instants, so this takes the mutation
+        // lock, which blocks a concurrent write and no reader at all.
         let _writers = self.writers.lock().unwrap();
         self.save_locked(path)
     }
@@ -603,7 +605,7 @@ impl Collection {
     }
 
     /// [`Collection::save_locked`], as the save or as the checkpoint that
-    /// upgrades a directory read at an older format, which passes three kill
+    /// upgrades a directory read at an older format, which passes two kill
     /// points of its own besides the save's.
     pub(crate) fn save_locked_as(&self, path: &str, kind: CheckpointKind) -> Result<(), Error> {
         let storage = FsStorage::at(Path::new(path))?;
@@ -650,9 +652,10 @@ impl Collection {
             }
         }
         refuse_foreign_target(&storage, path)?;
-        // A collection read only for a value past the bound, or at the
-        // largest generation, writes nothing into any directory, so it is
-        // refused before the target's lock, which a save into a new
+        // A collection read only for a value past the bound, one at the
+        // largest generation and one whose sparse space's name leads outside
+        // the directory a save writes write nothing into any directory, so
+        // they are refused before the target's lock, which a save into a new
         // directory creates with the folders the directory sits in.
         self.refuse_every_directory()?;
         // The directory's lock. A journal holds it for the collection's life,
@@ -755,8 +758,9 @@ impl Collection {
     fn save_to(&self, storage: &dyn Storage, written: Written) -> Result<IdentityRecord, Error> {
         let points = written.points();
         // A collection read only for a value past the bound on a vector's
-        // norm writes nothing, into any directory, since this build writes no
-        // such value. Every save, backup and checkpoint passes here.
+        // norm or on a sparse value writes nothing, into any directory, since
+        // this build writes no such value. Every save, backup and checkpoint
+        // passes here.
         if let Some(refusal) = self.sink_bound_refusal() {
             return Err(refusal);
         }
@@ -774,7 +778,7 @@ impl Collection {
         // cannot survive. See `Storage::stage`.
         let staging = storage.stage()?;
 
-        // Phase 1: Save all ZeusDB components (already tested to work)
+        // Phase 1: Save all ZeusDB components
         debug!(target: LOG_TARGET, operation = "save_phase1", "Saving ZeusDB components");
         let mut ledger = crate::persistence::save_index(self, staging.dir())?;
         if let Some(point) = points.artefacts {
@@ -786,9 +790,9 @@ impl Collection {
         self.save_hnsw_graph(staging.dir(), &mut ledger)?;
         zeusdb_vector_core::kill_at(points.dump);
 
-        // Phase 3: The manifest, last, because it records a length and a digest
-        // for every artefact above and the directory size all of them add up
-        // to.
+        // Phase 3: The manifest, last, because it records a length for every
+        // artefact above, a digest for every JSON one, and the directory size
+        // all of them add up to.
         debug!(target: LOG_TARGET, operation = "save_phase3", "Writing the manifest");
         let saved_at = zeusdb_vector_core::Timestamp::now().to_rfc3339();
         let record = crate::persistence::ManifestRecord {
@@ -833,8 +837,9 @@ impl Collection {
     /// sits beside or a read-only collection was read from, a directory with
     /// a journal of either version beside it, a path that is not an index
     /// directory, and a directory another holder locks. A collection read
-    /// only for a value past the bound, one at the largest generation and a
-    /// child forked from the process that opened the journal are refused
+    /// only for a value past the bound, one at the largest generation, one
+    /// whose sparse space's name leads outside the directory a save writes and
+    /// a child forked from the process that opened the journal are refused
     /// before the target's lock too, so nothing is created there. The
     /// journal is synced as a checkpoint syncs it, and a failure is logged
     /// and leaves the fault, since the copy is written from memory and holds
@@ -972,8 +977,8 @@ impl Collection {
         // rather than a digest, for the reason `persistence::ArtefactDigest`
         // gives: the dump streams itself and seeks back to write its header,
         // so hashing it whole would mean reading the largest artefact in the
-        // directory back off the disk for a guarantee its own two checksums
-        // already give.
+        // directory back off the disk for a guarantee its own checksums, over
+        // its header and over each of its regions, already give.
         let index = self.dense().index.read().unwrap();
         match index.write("", dir, ledger) {
             Ok(()) => {
@@ -992,13 +997,13 @@ impl Collection {
         }
     }
 
-    // 6. PERSISTENCE INTEGRATION METHODS (2 methods)
+    // PERSISTENCE INTEGRATION METHODS
 
     /// Load an index from a .zdb directory. See `persistence::load_index`.
     ///
-    /// The binding calls this with the interpreter lock released, so the
-    /// whole load, the graph rebuild it may fall back to included, runs
-    /// without it.
+    /// The binding loads through [`Collection::recover_with`], with the
+    /// interpreter lock released, so the whole load, the graph rebuild it may
+    /// fall back to included, runs without it.
     ///
     /// A directory whose text layer recorded a tokenizer of the caller's own
     /// refuses to open this way, since the engine cannot reproduce one; see
@@ -1039,8 +1044,8 @@ impl Collection {
     /// The order matters and is the whole of recovery. The index a save was
     /// killed between its two renames left aside is put back first where the
     /// load may write, because otherwise there is no directory to open, and
-    /// read where it stands where the load may not. The checkpoint is read as
-    /// it always was. The journal beside it is held to the checkpoint by
+    /// read where it stands where the load may not. The checkpoint is read
+    /// next. The journal beside it is held to the checkpoint by
     /// collection id and by sequence. Every record above the sequence the
     /// checkpoint holds is applied, in order, at the internal id and the
     /// level it names. Only then is a sink attached, because
@@ -1077,7 +1082,7 @@ impl Collection {
     /// The escape hatch for a directory copied without its sibling, which is
     /// what [`Error::JournalMissing`] tells the caller about. Every mutation
     /// after the sequence the checkpoint holds is in the journal and is not
-    /// applied here, the file is neither read nor reopened, and no sink is
+    /// applied here, the journal is neither read nor reopened, and no sink is
     /// attached, so the collection this returns records nothing until one is.
     /// A record is written to the log at `warn` saying so.
     pub fn load_checkpoint_only(
@@ -1097,11 +1102,11 @@ impl Collection {
     /// nothing without one. A collection that has never been saved has no
     /// `config.json` to replay onto, and a journal opened beside a directory
     /// that does not exist would record a million inserts that no recovery
-    /// could apply. So turning the journal on writes the empty checkpoint
-    /// itself, and from that moment the directory and the file beside it are
-    /// a pair. A caller who never calls [`Collection::save`] again keeps a
-    /// directory holding the empty checkpoint and a journal holding every
-    /// mutation, which opens and replays in full; what they pay for never
+    /// could apply. So turning the journal on writes the checkpoint itself,
+    /// and from that moment the directory and the journal beside it are a
+    /// pair. A caller who never calls [`Collection::save`] again keeps a
+    /// directory holding that checkpoint and a journal holding every mutation
+    /// after it, which opens and replays in full; what they pay for never
     /// checkpointing is an open that runs at insert speed, which any later
     /// save collapses.
     ///
@@ -1137,8 +1142,8 @@ impl Collection {
     /// one.
     ///
     /// A process killed between the journal's directory and the save leaves
-    /// an empty journal with no directory, which nothing opens and the next
-    /// call empties again. A checkpoint that fails before the save moves its
+    /// an empty journal beside whatever stood at the path, and the next call
+    /// empties it again. A checkpoint that fails before the save moves its
     /// directory into place undoes the call: the sink is detached, the
     /// journal's directory is removed where this call created it and it
     /// holds nothing, and the lock is let go, so the collection takes changes
@@ -1222,7 +1227,7 @@ impl Collection {
     ///
     /// Nothing runs this on its own but a load, which takes one for an upgrade,
     /// an abort or a repair. A checkpoint holds the mutation guard
-    /// for the whole of a save, which is seconds at scale, and an engine
+    /// for the whole of a save, and an engine
     /// that ran one inside an `add` would make one call in some thousands
     /// stall for that long at a moment the caller did not choose. The
     /// caller who opened the journal chooses when to pay it, and what they
@@ -1265,16 +1270,17 @@ impl Collection {
     /// Restore the graph the save wrote, instead of rebuilding it
     ///
     /// For persistence loading only, and only after `restore_data_fields` has
-    /// installed the id mappings and the product quantizer, because both decide
-    /// what the dump is checked against. `positions` is the internal id of the
+    /// installed the id mappings and the product quantizer or the scalar
+    /// codec, because each decides what the dump is checked against.
+    /// `positions` is the internal id of the
     /// record at each position, which the mappings gave, and the reader files
     /// each node at the position of the id it carries. `version` is the dump
     /// version the directory's format requires.
     ///
     /// Below format 5.0.0 every reason the dump cannot be used is a fallback
     /// rather than a failure: the caller rebuilds from the separate row
-    /// stores, so a directory whose dump is absent, was written by a release
-    /// whose distance types were named differently, or is damaged still
+    /// stores, so a directory whose dump is absent, is one this build cannot
+    /// read, or is damaged still
     /// loads. At 5.0.0 the dump holds the only copy of each record's row, so a
     /// dump refused on its header, its identity or its rows refuses the load
     /// with [`Error::GraphDumpInvalid`], naming the check, and one whose
@@ -1322,9 +1328,9 @@ impl Collection {
         // manifest.json recorded is checked there before the dump is read,
         // since the dump's own checksums say the file is internally
         // consistent and the length says it is the file this directory's
-        // save wrote. A trained product quantizer is what makes the saved
-        // graph a quantized one, so it is what decides which element type
-        // the dump must carry.
+        // save wrote. A trained product quantizer or a fitted scalar codec is
+        // what makes the saved graph a quantized one, so it is what decides
+        // which element type the dump must carry.
         let dense = self.dense();
         let open = DenseOpen {
             metric: dense.metric.clone(),
@@ -1365,8 +1371,9 @@ impl Collection {
         // Every record the mappings hold has a node in a dump this index
         // wrote, and the reader refused a dump that names no node for one, so
         // every position takes a node here. The count is held anyway, and a
-        // dump short of one is refused before it is installed, and the caller
-        // rebuilds, as it does for every other refusal of a dump.
+        // dump short of one is refused before it is installed, as every other
+        // refusal of a dump is: below format 5.0.0 the caller rebuilds, and at
+        // 5.0.0 the load is refused.
         let unplaced = {
             let ids = self.ids.read().unwrap();
             index.set_live(ids.slots())
@@ -1433,8 +1440,6 @@ impl Collection {
                 extra.push((id.clone(), codes));
             }
         }
-        // Sorted so the internal ids the missing records are about to be handed
-        // are handed in a fixed order rather than in hash map order.
         extra.sort_by(|a, b| a.0.cmp(&b.0));
 
         let mut new_hnsw = VectorGraph::new_pq(
@@ -1504,8 +1509,9 @@ impl Collection {
         Ok((batch.len(), extra.len()))
     }
 
-    /// Rebuild the graph of a trained scalar index from the rows artefact,
-    /// the counterpart of `rebuild_graph_from_codes`.
+    /// Rebuild the graph of a trained scalar index from its rows, being the
+    /// rows artefact below format 5.0.0 and the graph dump's rows at it, the
+    /// counterpart of `rebuild_graph_from_codes`.
     ///
     /// The rows are what the saved graph held, so the rebuild inserts them
     /// into a fresh scalar graph under the codec the loader installed, in
@@ -1594,8 +1600,7 @@ impl Collection {
     /// see `persistence::load_ids`. It is taken whole.
     pub(crate) fn set_id_store(&mut self, store: IdStore) {
         *self.ids.write().unwrap() = store;
-        // The dense index's live set is the mappings' key set, so a rebuild
-        // that replays every record removes ids the index holds.
+        // The dense index's live set is the mappings' key set.
         self.sync_dense_live();
     }
 
@@ -1620,8 +1625,9 @@ impl Collection {
     /// store comes whole, read straight from `metadata.json` with every
     /// record at the position the mappings give it, which no rebuild moves,
     /// since a rebuild refuses a record the mappings do not name. An entry
-    /// naming an id the mappings do not hold had no position to go in and
-    /// was dropped by the read. Writing the codes back, taking the store and
+    /// naming an id the mappings do not hold had no position to go in: below
+    /// format 5.0.0 the read dropped it, and at 5.0.0 it refused the file.
+    /// Writing the codes back, taking the store and
     /// building the columns from it leaves the loaded index holding exactly
     /// what was saved. Every read that builds the codes inserts and never
     /// removes, so the buckets their table holds are taken from its capacity.
@@ -1640,14 +1646,12 @@ impl Collection {
     /// **Nothing on disk holds a column.** The declaration comes back from
     /// `config.json` and the values come back from `metadata.json`, so the
     /// columns are derived here in one pass over the records rather than read.
-    /// That is what keeps the directory format unchanged, keeps a directory
-    /// written by this build readable by an older one, and means a directory
-    /// written before the declaration existed simply loads with no columns.
+    /// A `config.json` that declares no field loads with no columns.
     ///
     /// Runs after the graph is restored and after `restore_storage_maps` has
     /// written the metadata back, so the id store holds the position every
-    /// column entry is addressed by. It is a no-op on an index that declared
-    /// nothing, which is every directory saved before this existed.
+    /// column entry is addressed by. It writes no column on an index that
+    /// declared nothing.
     /// It clears before it writes, so this is the one authority on what the
     /// columns hold rather than a second writer over an earlier one's
     /// leftovers.
@@ -1722,9 +1726,11 @@ impl Collection {
     /// Rebuild the graph from records read off disk, under the internal ids
     /// the mappings name.
     ///
-    /// This is the load path's fallback, taken where the saved graph dump is
-    /// absent, damaged, or written by a release this build cannot read. The
-    /// records arrive as owned Rust, one per record the directory holds.
+    /// This is the load path's rebuild of a raw graph, taken below format
+    /// 5.0.0 where the saved graph dump is absent, damaged or one this build
+    /// cannot read, at 5.0.0 where the dump's topology cannot be used, and at
+    /// either where `ZEUSDB_LOAD_REBUILD_GRAPH` asks for it. The records
+    /// arrive as owned Rust, one per record the directory holds.
     ///
     /// **Every record keeps the internal id the mappings give it.** A fresh
     /// graph is built off to the side, each record inserted under its mapped
@@ -1733,11 +1739,7 @@ impl Collection {
     /// take. The id maps, the metadata, the columns, the counters and the
     /// sparse space are left as the directory restored them, so the loaded
     /// collection holds the ids `mappings.bin` names and the counter
-    /// `config.json` records. It used to route every record through `add`
-    /// with overwrite, which removed each record and reissued its id above
-    /// the saved counter, so a directory loaded this way disagreed with its
-    /// own mappings, with the quantized fallback, and with anything outside
-    /// the directory keyed on internal ids.
+    /// `config.json` records.
     ///
     /// A record the mappings do not name is refused, as the quantized
     /// fallback refuses one, since its internal id is not known; the least
@@ -1747,12 +1749,13 @@ impl Collection {
     /// the rebuild is as close to the original build as a rebuild can get,
     /// and two rebuilds of one directory are one graph.
     ///
-    /// What is reproduced exactly from the path this replaced is
-    /// `extract_single_vector_safe`'s validation and its call to
-    /// `process_vector_for_space`. A stored vector is already normalized for
-    /// a cosine index, and normalizing it a second time is what `add` did, so
-    /// it is what this does. Skipping it would build a different graph, which
-    /// on this path means giving a user's index different answers. A refused
+    /// Each record is held to the declared width and to finite values, two of
+    /// the checks `extract_single_vector_safe` makes on a vector `add` is
+    /// handed, and passed through `process_vector_for_space`, as that function
+    /// passes it. A stored vector is already normalized for a cosine index,
+    /// and normalizing it a second time is what `add` does to it, so it is
+    /// what this does. Skipping it would build a different graph, which on
+    /// this path means giving a user's index different answers. A refused
     /// record fails the whole rebuild rather than being dropped, since a
     /// graph short of a record the storage maps still report is an index
     /// every query silently misses on. So is a record the replacement has no
@@ -1838,8 +1841,9 @@ impl Collection {
 
     /// Restore the creation timestamp from the saved manifest
     ///
-    /// For persistence loading only. `new_empty` stamps the load time, which is
-    /// what `manifest.json` used to record as `created_at` on the next save.
+    /// For persistence loading only. `new_empty` stamps the load time, and the
+    /// next save records the value this holds as `created_at` in
+    /// `manifest.json`.
     pub(crate) fn set_created_at(&mut self, created_at: String) {
         *self.created_at.write().unwrap() = created_at;
     }
@@ -1864,9 +1868,10 @@ impl Collection {
     /// Restore the generated id counter, never below what the records need
     ///
     /// `floor` is the highest N among the ids of the form `vec_N` the directory
-    /// actually holds. A directory written before this field existed carries a
-    /// zero and would otherwise reissue every generated id it holds, so the
-    /// records themselves supply the floor. A directory that carries the field
+    /// actually holds. A directory whose `config.json` does not record the
+    /// field loads with a zero and would otherwise reissue every generated id
+    /// it holds, so the records themselves supply the floor. A directory that
+    /// carries the field
     /// is at or above its own floor already and the max changes nothing. The
     /// saved value is held to [`GENERATED_ID_CEILING`] as the floor is, so a
     /// counter a load restores never wraps.
@@ -1952,7 +1957,7 @@ impl Collection {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// What training measured, where it ran. See `Space::rerank_calibration`.
+    /// What training measured, where it ran. See `DenseSpace::rerank_calibration`.
     pub(crate) fn rerank_calibration(&self) -> Option<RerankCalibration> {
         self.dense().rerank_calibration()
     }

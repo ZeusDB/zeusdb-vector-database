@@ -1,5 +1,5 @@
-"""Removal and overwrite leave a node in the graph. These tests cover the two
-halves of the fix, excluding those nodes from traversal and reclaiming them.
+"""Removal and overwrite leave a node in the graph. These tests cover excluding
+those nodes from search results and reclaiming them.
 
 A removed record clears from every storage map but its graph node stays, keeping
 its vector and both directions of adjacency. `add(overwrite=True)` is a removal
@@ -96,8 +96,7 @@ def test_search_after_deletes_returns_full_top_k():
     returned = set(ids_of(results))
     assert returned.isdisjoint({f"doc_{i}" for i in doomed})
 
-    # The same claim at half the index removed, where a page of 10 was measured
-    # returning 4.83 results before the live-record predicate.
+    # The same claim at half the index removed.
     for i in range(N // 2, N):
         index.remove_point(f"doc_{i}")
     for probe in range(20):
@@ -157,7 +156,8 @@ def test_repeatedly_overwritten_record_still_returns():
         current = unit((current + 0.05 * drift / np.linalg.norm(drift))[None, :])[0]
         index.add({"id": "doc_7", "values": current.tolist()}, overwrite=True)
 
-    # A query at the original location is the one that used to return zero.
+    # A query at the original location lands among the stranded copies, where a
+    # search that let them take result slots would return a short page.
     for query in (original, current):
         results = index.search(query.tolist(), top_k=TOP_K)
         assert len(results) == TOP_K
@@ -255,15 +255,8 @@ def test_compact_leaves_search_quality_intact():
 #
 # The predicate reaches the quantized search through the same call sites, and
 # these tests hold it to the same invariants as the raw path. They stop short of
-# the raw path's full-page assertions under churn, and the reason is a separate
-# pre-existing limitation rather than anything this change did. On a clean
-# quantized index of 10,000 records a query asking for 1,000 results gets 34,
-# unchanged by `ef_search` at any value up to 4,000, so the ADC traversal reaches
-# only a few dozen nodes whatever the search is told to do. That caps how much of
-# a churned page the predicate can refill. Measured at 10,000 records, dimension
-# 256 and 50 percent delete churn, results returned rose from 4.12 of 10 to 7.98
-# of 10, and `compact()` then took it to 10.0 with a minimum of 10. So the tests
-# below assert the invariants under churn and the full page after compaction.
+# the raw path's full-page assertions under churn, and assert the invariants
+# under churn and the full page after compaction.
 # ------------------------------------------------------------
 def test_quantized_clean_index_returns_full_top_k(quantized_fixture):
     index, vectors = quantized_fixture
@@ -347,8 +340,9 @@ def test_quantized_compact_reclaims_and_preserves():
     stranded = graph_nodes(index) - live
     assert stranded == 200
 
-    # Quantization survives the rebuild. The other rebuild path clears the codes
-    # this depends on, so the two are asserted separately.
+    # Quantization survives the rebuild, and so do the codes it reads. A graph
+    # that scores against codes does not show the codes were kept, so the two
+    # are asserted separately.
     assert index.compact() == stranded
     assert index.is_quantized()
     assert graph_nodes(index) == live
@@ -356,9 +350,6 @@ def test_quantized_compact_reclaims_and_preserves():
 
     for probe in range(300, 315):
         assert len(index.search(vectors[probe].tolist(), top_k=TOP_K)) == TOP_K
-    # `contains` reports on the raw vector store, and under this storage mode a
-    # record written after training has codes but no raw vector, so the record
-    # itself is checked through get_records.
     for doc_id in current:
         assert len(index.get_records(doc_id, return_vector=False)) == 1
     for doc_id in removed:
@@ -372,11 +363,11 @@ def test_quantized_compact_is_a_no_op_on_a_clean_index(quantized_fixture):
 
 
 # ------------------------------------------------------------
-# Boundary arguments the filter made reachable
+# Boundary arguments under the live-record predicate
 # ------------------------------------------------------------
 def test_degenerate_search_widths_do_not_crash():
-    """The filtered path in the vendored graph panicked at a resolved search width
-    of zero and returned nothing at a width of one. Both are legal arguments."""
+    """The filtered path at a resolved search width of zero and of one. Both are
+    legal arguments: zero returns an empty page and one returns a result."""
     index, vectors = build_raw(n=200, seed=9)
     for i in range(0, 200, 2):
         index.remove_point(f"doc_{i}")

@@ -29,14 +29,13 @@ const LOG_TARGET: &str = "zeusdb_vector_database::hnsw_index::construct";
 ///
 /// `dim` is the width of one vector buffer, so sizing that buffer from the
 /// declared width is the first allocation either creation or loading makes.
-/// `create(dim=2**40)` asked the allocator for 4,398,046,511,104 bytes and
-/// **aborted the process** with exit status 3221226505. An allocation failure
+/// Without this bound, `create(dim=2**40)` would ask the allocator for
+/// 4,398,046,511,104 bytes and **abort the process**. An allocation failure
 /// does not unwind, so no `catch_unwind` sees one and a Python caller gets a
 /// dead interpreter with no traceback.
 ///
-/// The loader carried this bound first, on the reasoning that bounding it here
-/// would change `create()`'s documented contract. It changes it, and the README
-/// row now says so, which is what makes the two doors refuse the same values.
+/// `validate_index_parameters` holds `create()` and the loader to the same
+/// bound, which is what makes the two doors refuse the same values.
 ///
 /// The ceiling is derived rather than measured. One vector at this width is
 /// 262,144 bytes, and the widest embedding any published model produces is an
@@ -62,13 +61,13 @@ const MAX_EXPECTED_SIZE: usize = 100_000_000;
 /// Largest `ef_construction` a caller may declare, and the largest a saved
 /// index may name.
 ///
-/// `ef_construction` is the width of the candidate search every insertion
+/// `ef_construction` is the width of the candidate search an insertion
 /// runs, and `search_layer` in `graph/traverse.rs` sizes its two candidate
 /// heaps from that width before it visits a node, 8 bytes a slot. The
-/// allocation is not fallible and it happens on the first `add()` rather than
-/// at creation, so `create(ef_construction=2**40)` succeeded and the first
-/// insertion asked for 8,796,093,022,208 bytes and **aborted the process**
-/// with exit status 3221226505. The same width is reached by `rebuild()` and
+/// allocation is not fallible and it happens on an `add()` rather than
+/// at creation, so without this bound `create(ef_construction=2**40)` would
+/// succeed and the second insertion would ask for 8,796,093,022,208 bytes and
+/// **abort the process**. The same width is reached by `rebuild()` and
 /// by a `config.json` naming it, which is why the bound lives in
 /// `validate_index_parameters` with the other three rather than in `build`.
 ///
@@ -83,28 +82,28 @@ const MAX_EXPECTED_SIZE: usize = 100_000_000;
 /// refused. The ceiling sits far above any beam width a graph search
 /// benefits from, so it bounds a mistake rather than a workload.
 ///
-/// What it costs at the ceiling, measured on 20,000 records of 64
-/// dimensions. 2.28 s to build at 200 and 30.0 s at 4,096, thirteen times the
-/// default, against 47.4 s at 8,192. At the ceiling the two heaps are 64 KiB,
-/// which is an allocation the process can refuse rather than one it dies on.
+/// At the ceiling the two heaps are 64 KiB, which is an allocation the
+/// process can refuse rather than one it dies on.
 pub(crate) const MAX_EF_CONSTRUCTION: usize = 4_096;
 
 /// Every rule a valid index declaration has to satisfy, returning the
 /// normalised space.
 ///
-/// Extracted from `build` so that the loader enforces the same rules on the
-/// same values rather than a copy of them. `build` takes its declaration from
-/// a caller and `load_config` takes it from `config.json`, and a directory is
-/// only trusted to the extent that something checked it: a config naming a
-/// zero `dim` or a zero `m` used to reach `Backend::sized`, which clamps both
-/// silently, so the index came back at a width or a degree the directory never
-/// held. The messages are the ones `build` raised, because the invalid value is
-/// the same value whichever door it came through.
+/// `Declaration::validate` calls it on the values a caller passes and
+/// `load_config` on the values `config.json` holds, so the loader enforces
+/// the same rules on the same values rather than a copy of them. A directory
+/// is only trusted to the extent that something checked it: a config naming
+/// a zero `dim` or a zero `m` would otherwise reach `Backend::sized` and
+/// `Backend::unreserved`, which clamp both silently, so the index would come
+/// back at a width or a degree the directory never held. The messages are
+/// the same at both doors, because the invalid value is the same value
+/// whichever door it came through.
 ///
-/// `source` prefixes every message and is empty for `build`, whose caller is
-/// looking at the argument they passed. The loader passes the path of the file
-/// the value came out of, because a caller reading `dim must be positive` off a
-/// `load()` has no argument of their own to look at.
+/// `source` prefixes every message. It is empty for `create()` and
+/// `rebuild()`, whose caller is looking at the argument they passed. The
+/// loader passes the path of the file the value came out of, because a
+/// caller reading `dim must be positive` off a `load()` has no argument of
+/// their own to look at.
 pub(crate) fn validate_index_parameters(
     dim: usize,
     space: &str,
@@ -241,7 +240,7 @@ pub(crate) fn validate_index_parameters(
 ///
 /// For l2 the sum is the distance itself before the root, so the ordering is
 /// the declared one and only the reported number needs converting;
-/// `sqrt_adc_page` does that. For cosine the conversion needs each record's own
+/// `rooted` does that. For cosine the conversion needs each record's own
 /// reconstruction length, which is a second sum over the same codes against a
 /// table of squared centroid norms, so `PqMetric::Cosine` accumulates both and
 /// returns the cosine distance from the scorer. That moves the ordering as well
@@ -258,28 +257,15 @@ pub(crate) fn validate_index_parameters(
 /// outrank a long one pointing further the same way.
 ///
 /// The norm table `PqMetric::Cosine` reads makes that middle term recoverable,
-/// and exactly: over a real trained codebook,
-/// `(norm(q)^2 + norm(c)^2 - adc) / 2` task-measured within 9e-5 of `|q||c|`
-/// against the directly computed inner product to the reconstruction, on
-/// vectors whose lengths span three orders of magnitude. The scorer is
-/// therefore not the obstacle. The codebook is. k-means places its centroids
-/// to minimise squared L2, and ranking by the recovered inner product was
-/// task-measured by brute force over the codebook's own reconstructions,
-/// before any graph loss, on sift-128, glove-100 and dbpedia-openai-1536 at
-/// the shipped defaults, both as the corpora come and with stored lengths
-/// rescaled to controlled spreads of one to three orders of magnitude. Recall
-/// at 10 against an exact inner product ranking never exceeded 0.37 and sat
-/// 0.35 to 0.82 below an unquantized dot index on the same data. Where
-/// lengths are near uniform the recovered product ranked below the plain ADC
-/// sum, 0.18 against 0.40 on sift-128, because the true lengths carry no
-/// signal there while the recovered term faithfully adds the reconstruction's
-/// own norm error as ranking noise. Where lengths spread the length signal is
-/// real and recall still plateaued near 0.3, because the squared L2 objective
-/// spends its centroids on the longest vectors and resolves no vector's
-/// length finely enough to rank by. The two regimes fail in opposite
-/// directions, so the pair is refused on the codebook rather than on a
-/// missing scorer. Serving it would take a codebook fitted to an inner
-/// product objective, which is a training change with its own measurement.
+/// and exactly: `(norm(q)^2 + norm(c)^2 - adc) / 2` is the inner product of
+/// the query and the reconstruction. The scorer is therefore not the
+/// obstacle. The codebook is. k-means places its centroids to minimise
+/// squared L2, and where stored lengths are near uniform the true lengths
+/// carry no signal while the recovered term faithfully adds the
+/// reconstruction's own norm error as ranking noise. So the pair is refused
+/// on the codebook rather than on a missing scorer. Serving it would take a
+/// codebook fitted to an inner product objective, which is a training change
+/// with its own measurement.
 ///
 /// **Manhattan distance.** L1 and squared L2 do not induce the same order, and
 /// the counterexample needs no approximation to reach. Against the query
@@ -287,43 +273,21 @@ pub(crate) fn validate_index_parameters(
 /// `[1.1, 1.1]` is at L1 2.2 and squared L2 2.42, so the two rank the pair in
 /// opposite orders. `the_l1_counterexample_is_ordered_by_squared_l2` in
 /// `distance.rs` holds that arithmetic against the live scorer. A quantized l1
-/// index therefore ranked by a quantity it never declared and reported a score
-/// on it as well, and an l1 and an l2 index over one corpus returned the same
-/// page as each other, 1,000 of 1,000 pages identical on SIFT-128 at 25,000
-/// and at 100,000 records.
+/// index would therefore rank by a quantity it never declared and report a
+/// score on it as well, and an l1 and an l2 index over one corpus would
+/// return the same page as each other.
 ///
 /// The tables are not the obstacle. L1 is separable across subvectors exactly
 /// as squared L2 is, so an L1 query table and an L1 symmetric table are the
-/// same shape as the ones this build fills. The codebook is not the obstacle
-/// either. Lloyd's algorithm assigns by squared L2 and takes a mean, which
-/// minimises squared error, and the k-medians that minimises absolute error,
-/// assigning by L1 and updating to the per dimension median under the same
-/// seeded initialisation, was task-measured beside it. By brute force over
-/// each codebook's own reconstructions, on sift-128, glove-100 and
-/// dbpedia-openai-1536 at 100,000 records, at the default `subvectors` and at
-/// twice it, ranking by L1 to a k-medians reconstruction reached recall at 10
-/// against an exact L1 ranking of 0.17 to 0.65, which is 0.03 to 0.08 below
-/// what the shipped quantized l2 mode reaches against exact L2 on the same
-/// records and code length, and at the default `subvectors` it ranked below
-/// the squared L2 ordering it would replace on every corpus, by 0.007, 0.014
-/// and 0.025. The codebook objective moved recall by under 0.01 against L1
-/// tables over the shipped k-means codebook at every cell, although the two
-/// codebooks differ, the k-medians centroids sitting 0.5 to 0.8 of a centroid
-/// spacing from their nearest k-means centroid and lowering L1 distortion by
-/// 3 to 7 percent. An L1 table over a reconstruction estimates the L1
-/// distance to the record with a bias the squared L2 table does not carry,
-/// and in the grid the L1 ordering won only at subvectors of 5 and 8 values
-/// and lost at 10, 16 and 32. So the pair stays refused on the measured
+/// same shape as the ones this build fills. The codebook is fitted by Lloyd's
+/// algorithm, which assigns by squared L2 and takes a mean, and so minimises
+/// squared error rather than absolute error. The pair stays refused on the
 /// ordering rather than on a missing table.
 ///
-/// Refusing costs a configuration that measures well. Measured on SIFT-128 at
-/// 25,000 records, `quantized_with_raw` with the default rerank reached recall
-/// at 10 of 0.9924 against an exact L1 ranking over 1,000 held-out queries,
-/// because rerank rescores against the raw vectors and hides the graph's
-/// ordering. The pair is still refused, because the graph underneath it is
-/// ordered by the wrong quantity and `rerank=0` exposes that at any time, and
-/// because holding that recall on glove-100 at 100,000 records took a
-/// calibrated fetch of 12,336 candidates, 12 percent of the corpus.
+/// Refusing costs a configuration whose rerank hides the graph's ordering:
+/// `quantized_with_raw` rescores against the raw vectors. The pair is still
+/// refused, because the graph underneath it is ordered by the wrong quantity
+/// and `rerank=0` exposes that at any time.
 ///
 /// Called at `create()` and again at load, because a hand edited `config.json`
 /// reaches the same constructors.
@@ -369,8 +333,7 @@ pub(crate) fn validate_space_supports_quantization(space: &str, source: &str) ->
 /// at a time, then [`Declaration::quantization`] holding the parsed values to
 /// the product quantizer's own rules. Each rule runs exactly once, and the
 /// message a caller reads is the one for the first rule their declaration
-/// broke, which is the order `build` applied them in when it read the mapping
-/// itself.
+/// broke.
 #[derive(Debug, Clone)]
 pub struct Declaration {
     dim: usize,
@@ -381,7 +344,7 @@ pub struct Declaration {
     indexed_fields: Vec<String>,
     /// A sparse space beside the dense one, by name, with a tokenizer
     /// where it takes text. Declared through [`Declaration::with_sparse`]
-    /// or [`Declaration::with_text`], which nothing in the binding calls.
+    /// or [`Declaration::with_text`].
     sparse: Option<SparseDeclaration>,
 }
 
@@ -588,11 +551,9 @@ impl Declaration {
     /// `training_size` is at least 1,000 and `max_training_vectors`, where
     /// given, is at or above it, as for a product quantized space. The
     /// storage mode is `quantized_only`: `quantized_with_raw` exists to rerank
-    /// a page against the raw vectors it keeps, and a scalar quantized graph
-    /// sits between 0.006 and 0.018 of recall at 10 below a raw graph on the
-    /// three corpora it was measured on at 100,000 records, so a raw vector
-    /// kept beside every row would cost four bytes a value to recover less
-    /// than that, and the mode is refused with that reason.
+    /// a page against the raw vectors it keeps, a raw vector kept beside every
+    /// row would cost four bytes a value, and the mode is refused with that
+    /// reason.
     pub fn scalar_quantization(
         &self,
         scale: &str,
@@ -680,9 +641,12 @@ impl Collection {
     /// Build a collection from a validated declaration.
     ///
     /// Every rule has already run, in `Declaration::validate` and, for a
-    /// quantized space, in `Declaration::quantization`, so nothing here can
-    /// fail. What happens here is the quantizer instance, the empty raw graph
-    /// and the assembly of the two structs.
+    /// quantized space, in `Declaration::quantizable` and
+    /// `Declaration::quantization` or in `Declaration::scalar_quantization`,
+    /// and, for a sparse space, in `Declaration::with_sparse` or
+    /// `Declaration::with_text`, so nothing here can fail. What happens here
+    /// is the quantizer instance, the empty raw graph and the assembly of the
+    /// two structs.
     pub fn build(declaration: Declaration, quantization: Option<QuantizationConfig>) -> Self {
         let start_time = Instant::now();
         let Declaration {
@@ -738,7 +702,8 @@ impl Collection {
             "Using fixed max_layer"
         );
 
-        // Create initial raw HNSW index (will be rebuilt as PQ after training)
+        // Create initial raw HNSW index (rebuilt over codes or scalar rows
+        // after training)
         let hnsw = VectorGraph::new_raw(
             &space_normalized,
             dim,
@@ -779,7 +744,7 @@ impl Collection {
     }
 
     // ============================================================================
-    // PERSISTENCE Minimal Empty Constructor and SETTERS
+    // PERSISTENCE Minimal Empty Constructor
     // ============================================================================
     /// The constructor the loader uses, being an empty collection under the
     /// configuration `config.json` recorded. The loader validates every
@@ -837,8 +802,9 @@ impl Collection {
     ///
     /// The dense space is first, under [`DEFAULT_SPACE`], and takes the
     /// first space's four ranks. A sparse space, where one was declared,
-    /// is second and takes the second space's index rank. Every lock is
-    /// given its rank here, beside the field it guards.
+    /// is second and takes the second space's index rank, and its
+    /// dictionary, where it takes text, the second space's codes rank. Every
+    /// lock is given its rank here, beside the field it guards.
     ///
     /// `reserve` is the records the metadata, id and column stores reserve
     /// for, which is the declared size for a collection built to be filled by

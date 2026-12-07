@@ -1,10 +1,10 @@
 """The sparse space, the text layer and the query surface.
 
 `create(sparse=...)`, the `sparse` and `text` keys of every `add` shape,
-`query`, `explain`, `load(path, tokenizer=...)`, and the five legacy `add`
-shapes held explicitly beside them. Every method under every shape it
-accepts and every rule it refuses, and a round trip of every space shape
-through a save and a load, the external tokenizer included.
+`query`, `explain`, `load(path, tokenizer=...)`, and the five `add` shapes
+without a sparse half held explicitly beside them. Every method under every
+shape it accepts and every rule it refuses, and a round trip of every space
+shape through a save and a load, the external tokenizer included.
 
 A one arm dense `query` is held equal to `search` id for id and score bit
 for bit, a one arm sparse page to the dot product by hand, a text page under
@@ -228,8 +228,8 @@ def test_create_refuses_a_sparse_declaration_that_is_not_a_mapping():
 
 
 def test_create_refuses_the_dense_rules_before_reading_the_sparse_declaration():
-    """The message a caller reads is the one for the first rule broken, in
-    the order the rules have always applied."""
+    """The message a caller reads is the one for the first rule broken, the
+    dense rules applying before the sparse declaration is read."""
     with pytest.raises(ValueError, match="dim must be positive"):
         CREATE(dim=0, space="l2", m=8, ef_construction=50, expected_size=50,
                sparse={"nope": 1})
@@ -359,8 +359,8 @@ def test_add_batch_dict_under_the_values_spelling_takes_the_sparse_arrays():
 
 def test_add_bare_shapes_fill_the_dense_space_alone():
     # A bare vector is a tuple or a one dimensional array, since a bare list
-    # has always been read as a list of records; a bare two dimensional
-    # array is a batch; a list of vectors is a list of records.
+    # is read as a list of records; a bare two dimensional array is a batch;
+    # a list of vectors is a list of records.
     index = with_sparse()
     assert index.add(tuple(vec(1))).is_success()
     assert index.add(np.array(vec(2), dtype=np.float32)).is_success()
@@ -625,7 +625,7 @@ def test_add_refuses_a_record_naming_both_and_a_text_that_is_not_a_str():
 
 
 def test_add_reports_a_bad_vector_before_a_bad_sparse_half():
-    """The vector's rule comes first, as it did before the sparse half existed."""
+    """The vector's rule comes first."""
     index = with_sparse()
     message = one_error(index, {"id": "a", "vector": [1.0], "sparse": "nope"})
     assert message == "Vector a: Vector dimension mismatch: expected 4, got 1"
@@ -698,7 +698,7 @@ def test_a_callable_tokenizer_counts_as_it_returns_and_a_generator_will_do():
 
 
 # ============================================================================
-# THE FIVE LEGACY SHAPES, UNCHANGED
+# THE FIVE SHAPES WITHOUT A SPARSE HALF
 # ============================================================================
 
 
@@ -1215,7 +1215,8 @@ def test_a_tokenizer_failure_in_a_query_is_the_callers_own_exception():
 
 
 def test_search_is_untouched_by_the_sparse_space():
-    """`search` takes what it took and returns the dict it returned."""
+    """`search` takes the same arguments and returns the same dict on an
+    index with a sparse space as on one without."""
     index = with_text()
     index.add({"id": "a", "vector": vec(1), "text": "x"})
     page = index.search(vec(1), top_k=1)
@@ -1605,8 +1606,8 @@ def test_a_text_query_never_returns_a_record_that_never_held_the_term_under_conc
     the last round. A query for that record's term returns it, on a machine
     of any speed. Counting hits taken during the race instead is a count of
     how often the querying thread got in between an insert and the clear
-    after it, which is a property of the machine: on four cores that count
-    reached zero in 8 of 200 runs with nothing wrong.
+    after it, which is a property of the machine and can be zero with
+    nothing wrong.
     """
     index = with_text(expected_size=1000)
     index.add({"id": "r0", "vector": vec(0), "text": "only0"})

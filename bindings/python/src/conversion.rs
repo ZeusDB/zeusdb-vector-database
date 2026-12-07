@@ -114,12 +114,11 @@ fn refuse_numpy_complex(value: &Bound<PyAny>) -> PyResult<()> {
 
 /// How deeply a Python object may nest on the way in.
 ///
-/// **This is a stack guard and not a schema rule.** The conversion below
-/// recurses once per level of a nested mapping or list, and it used to do so
-/// without a bound. A filter nested about four thousand deep killed the process
-/// outright with a stack overflow, which is a crash rather than an error and
-/// takes the interpreter with it. Deeper input now raises `ValueError` from the
-/// level that would have been the next frame.
+/// **This is a stack guard.** The conversion below recurses once per level of
+/// a nested mapping or list, so a recursion without a bound would overflow
+/// the stack, which is a crash rather than an error and takes the
+/// interpreter with it. Deeper input raises `ValueError` from the level that
+/// would have been the next frame.
 ///
 /// The number is the engine's `METADATA_MAX_DEPTH`, the depth to which the
 /// read of `metadata.json` and the journal's read of a record's metadata take
@@ -164,14 +163,16 @@ pub(crate) fn python_dict_to_value_map(
 /// mapping, so the entry is held to the depth of a field's value.
 ///
 /// A metadata value is `None`, a `bool`, an integer from -2^63 to 2^63 - 1,
-/// a finite float, a `str`, a list of metadata values or a dict of `str`
-/// keys to metadata values, nested at most [`MAX_VALUE_DEPTH`] levels,
-/// counting the record's mapping as level one. Each
-/// comes back as the value it was, so any other value is refused, naming
-/// where it sits: a type JSON does not hold with `TypeError`, and a float
-/// that is not finite, an integer outside that range or a float a float64
-/// holds only rounded with `ValueError`. A `numpy` integer, float or bool and
-/// a `str` subclass are read by their value, which comes back exact.
+/// a finite float, a `str` holding no lone surrogate, a list of metadata
+/// values or a dict of `str` keys to metadata values, nested at most
+/// [`MAX_VALUE_DEPTH`] levels, counting the record's mapping as level one.
+/// Each comes back as the value it was, so any other value is refused: a
+/// type JSON does not hold or a key that is not a `str` with `TypeError`,
+/// and a float that is not finite, an integer outside that range, a float a
+/// float64 holds only rounded, or a `str` or a key holding a lone surrogate
+/// with `ValueError`, each naming where it sits, and a value nested past the
+/// bound with `ValueError` naming the bound. A `numpy` integer, float or bool
+/// and a `str` subclass are read by their value, which comes back exact.
 pub(crate) fn metadata_value(py_obj: &Bound<PyAny>) -> PyResult<Value> {
     convert_value(py_obj, 2, Rule::Metadata).map_err(|refused| refused.into_error(Rule::Metadata))
 }
@@ -393,8 +394,8 @@ fn declaration_error(place: &str, what: &str) -> PyErr {
 
 /// A mapping's key as a `String` under `rule`. Under the metadata rule a key
 /// that is not a `str`, or a `str` holding a lone surrogate, is refused with
-/// the key as Python writes it, and a declaration's key is read as PyO3
-/// reads a `str`.
+/// the key as Python writes it, or by its type alone where writing it raises
+/// `ValueError`, and a declaration's key is read as PyO3 reads a `str`.
 fn key_of(key: &Bound<PyAny>, rule: Rule) -> Result<String, Refused> {
     if rule == Rule::Declaration {
         return Ok(key.extract::<String>()?);
@@ -570,8 +571,7 @@ pub(crate) fn value_map_to_python(
 /// One `Value` as a Python object.
 ///
 /// A number that is neither an `i64` nor an `f64` comes back as its decimal
-/// string, which is the only lossless answer for an integer wider than the two
-/// and is what both copies of this did before they were merged.
+/// string.
 pub(crate) fn value_to_python_object(value: &Value, py: Python<'_>) -> PyResult<Py<PyAny>> {
     let py_obj = match value {
         Value::Null => py.None(),
@@ -658,8 +658,8 @@ pub(crate) fn hits_to_python(hits: QueryHits, py: Python<'_>) -> PyResult<Vec<Py
         dict.set_item(score_key, hit.score())?;
         dict.set_item(metadata_key, metadata)?;
         if let Some(vector) = hit.vector() {
-            // A list of Python floats, as every release has returned. Both
-            // adapters read it as a list, and one of them tests for it.
+            // A list of Python floats. Both adapters read it as a list, and one
+            // of them tests for it.
             dict.set_item(vector_key, vector)?;
         }
         output.push(dict.unbind());

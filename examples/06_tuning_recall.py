@@ -78,7 +78,7 @@ def main():
     # ------------------------------------------------------------------
     # ef_search is the size of the candidate list a query keeps as it descends,
     # so search time grows with it. The default is max(2 * top_k, 100) for cosine
-    # and max(2 * top_k, 150) for l1 and l2.
+    # and dot and max(2 * top_k, 150) for l1 and l2.
     index = VectorDatabase().create("hnsw", dim=DIM, expected_size=RECORDS, m=16)
     index.add({"ids": ids, "embeddings": vectors})
     baseline = None

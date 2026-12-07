@@ -3,8 +3,9 @@
 //! [`Collection`] is the record set with its vector spaces over it, and every
 //! operation the binding exposes is a method on it: building, adding,
 //! searching, removing, rebuilding, saving and loading. The dense space is
-//! this crate's graph behind the seam `zeusdb_vector_core` declares, and the
-//! sparse space is `zeusdb_vector_sparse` behind the same seam. Beside them
+//! this crate's index over the graph `zeusdb_vector_core` holds, behind the
+//! seam that crate declares, and the sparse space is `zeusdb_vector_sparse`
+//! behind the same seam. Beside them
 //! are the rerank rule, being how far a quantized search over-fetches before
 //! it rescores against raw vectors and how that depth is measured on the
 //! index's own data, the lock rank registry, being every lock the index
@@ -30,10 +31,10 @@
 //! # Log records
 //!
 //! Every module here that emits a `tracing` record names its target as
-//! `zeusdb_vector_database::...`, the module path it carried in the binding,
-//! rather than taking this crate's name from `module_path!()`, for the reason
-//! the crate root of zeusdb-vector-core gives. See `LOG_TARGET` at the top of
-//! each file under `collection/`, in `persistence.rs`, in `journal.rs` and in
+//! `zeusdb_vector_database::...`, rather than taking this crate's name from
+//! `module_path!()`, for the reason the crate root of zeusdb-vector-core
+//! gives. See `LOG_TARGET` at the top of each file under `collection/` that
+//! emits one, in `persistence.rs`, `persistence/repair.rs`, `journal.rs` and
 //! `flusher.rs`.
 //!
 //! # Tests

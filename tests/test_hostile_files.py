@@ -12,12 +12,12 @@ defect.
 
 The forged files are written by hand rather than by the library, because the
 library cannot write them. A directory this build saves holds `mappings.bin`,
-`vectors.bin` and `pq_centroids.bin` inside a frame, and one a release from
-4.0.0 to 0.13.0 saved holds `pq_codes.bin` there too, so a forged count or
-width is written into the payload and the frame is built again around it,
-which carries the forgery past both of its checksums to the payload's reader.
-The forgeries of a row store run on a copy of a saved directory rewritten as
-4.0.0, which holds every record's row in its store. A directory a release before 4.0.0 saved holds the same four in
+`vectors.bin` and `pq_centroids.bin` inside a frame, and one at format 4.x
+holds `pq_codes.bin` there too, so a forged count or width is written into the
+payload and the frame is built again around it, which carries the forgery past
+both of its checksums to the payload's reader. The forgeries of a row store run
+on a copy of a saved directory rewritten as 4.0.0, which holds every record's
+row in its store. Below format 4.0.0 a directory can hold the same four in
 bincode's wire, where a container length is a varint this file encodes itself,
 and those forgeries run on a copy of a saved directory rewritten in that wire.
 `config.json` and `quantization.json` are JSON and are edited in place.
@@ -37,7 +37,7 @@ from helpers import (FRAME_KINDS, artefact_digest, as_before_five, as_old_wire, 
                      reframe, repair_manifest, unframe)
 from zeusdb_vector_database import VectorDatabase
 
-# A length no file could carry and every unbounded container aborted on.
+# A length no file could carry, and one an allocation sized from it aborts on.
 HUGE = 1 << 40
 
 LOAD_TIMEOUT_S = 120
@@ -48,8 +48,8 @@ LOAD_TIMEOUT_S = 120
 # ============================================================================
 #
 # `bincode::config::standard()` writes lengths as a varint: a value up to 250 is
-# one byte, and above that a marker byte names the width that follows. Only the
-# marker for a u64 is needed here, since every forged length is 2^40.
+# one byte, and above that a marker byte names the width that follows, a u16, a
+# u32 or a u64. `varint` writes all four forms.
 
 
 def varint(value):
@@ -106,8 +106,8 @@ def quantized_index(tmp_path_factory):
 
 @pytest.fixture(scope="module")
 def framed_raw_index(raw_index, tmp_path_factory):
-    """The raw index as a release from 4.0.0 to 0.13.0 wrote it, with
-    `vectors.bin` in its frame."""
+    """The raw index rewritten at format 4.0.0, with `vectors.bin` in its
+    frame."""
     path = tmp_path_factory.mktemp("framed-raw") / "index"
     shutil.copytree(raw_index, path)
     as_before_five(path, "4.0.0")
@@ -116,8 +116,8 @@ def framed_raw_index(raw_index, tmp_path_factory):
 
 @pytest.fixture(scope="module")
 def framed_quantized_index(quantized_index, tmp_path_factory):
-    """The quantized index as a release from 4.0.0 to 0.13.0 wrote it, with
-    `pq_codes.bin` in its frame."""
+    """The quantized index rewritten at format 4.0.0, with `pq_codes.bin` in
+    its frame."""
     path = tmp_path_factory.mktemp("framed-quantized") / "index"
     shutil.copytree(quantized_index, path)
     as_before_five(path, "4.0.0")
@@ -126,7 +126,7 @@ def framed_quantized_index(quantized_index, tmp_path_factory):
 
 @pytest.fixture(scope="module")
 def old_raw_index(raw_index, tmp_path_factory):
-    """The raw index as a release before 4.0.0 wrote it, at 1.1.0."""
+    """The raw index rewritten at format 1.1.0, in bincode's wire."""
     path = tmp_path_factory.mktemp("old-raw") / "index"
     shutil.copytree(raw_index, path)
     as_old_wire(path, "1.1.0")
@@ -135,7 +135,7 @@ def old_raw_index(raw_index, tmp_path_factory):
 
 @pytest.fixture(scope="module")
 def old_quantized_index(quantized_index, tmp_path_factory):
-    """The quantized index as a release before 4.0.0 wrote it, at 1.1.0."""
+    """The quantized index rewritten at format 1.1.0, in bincode's wire."""
     path = tmp_path_factory.mktemp("old-quantized") / "index"
     shutil.copytree(quantized_index, path)
     as_old_wire(path, "1.1.0")
@@ -157,14 +157,13 @@ except BaseException as exc:
 def load_in_child(path, tmp_path):
     """Load a directory in a subprocess and report how the child ended.
 
-    Returns the child's exit status and the one line it prints. A death shows up
-    as a non-zero status with no line, which is what every case here produced
-    before the bounds existed.
+    Returns the child's exit status, the one line it prints and the completed
+    process. A death shows up as a non-zero status with no line.
     """
     script = tmp_path / "load_probe.py"
     script.write_text(CHILD, encoding="utf-8")
-    # save() and load() print a progress banner carrying non-ASCII, which the
-    # default child encoding on Windows cannot decode.
+    # The child writes its stdout as UTF-8, the encoding the parent decodes it
+    # in, whatever the platform's default.
     child_env = dict(os.environ, PYTHONIOENCODING="utf-8")
     result = subprocess.run(
         [sys.executable, str(script), str(path)],
@@ -182,10 +181,12 @@ def load_in_child(path, tmp_path):
 # REPAIRING THE MANIFEST DIGEST
 # ============================================================================
 #
-# manifest.json records a length and a digest for every artefact it names, and
-# the loader checks both before anything parses the file. A forged artefact
-# therefore stops at the digest and never reaches the field validator the case
-# is about, so every forge below repairs the entry it broke.
+# manifest.json records a length for every artefact it names, and a digest for
+# each one that is neither framed nor the graph dump, which carry checksums of
+# their own. The loader checks both before anything parses the file. A forged
+# artefact whose length or digest differs from the recorded one therefore stops
+# at the manifest's check and never reaches the field validator the case is
+# about, so every forge below repairs the entry it broke.
 #
 # This is the same rule the graph dump fuzzer follows. A mutator that cannot
 # repair a digest proves the digest works and reaches no parsing code.
@@ -267,8 +268,8 @@ def test_the_digest_repairer_agrees_with_the_saved_manifest(
 
 
 def test_a_forged_file_whose_digest_is_not_repaired_is_refused(old_raw_index, tmp_path):
-    """The digest check itself, which every forgery of an old directory has to
-    get past."""
+    """The digest check itself, which every forgery of a directory in bincode's
+    wire has to get past."""
     target = tmp_path / "unrepaired"
     shutil.copytree(old_raw_index, target)
     raw = bytearray((target / "vectors.bin").read_bytes())
@@ -315,13 +316,13 @@ def test_an_untouched_quantized_directory_still_loads(
 
 
 # ============================================================================
-# THE FOUR ARTEFACTS IN THE OLD WIRE
+# THE FOUR ARTEFACTS IN BINCODE'S WIRE
 # ============================================================================
 #
-# Four files, ten container lengths, in a directory a release before 4.0.0
-# wrote. The reader of that wire holds every length to the bytes the file has
-# left, at the fewest bytes one entry can occupy, before anything is sized from
-# it.
+# Four files, ten container lengths, in bincode's wire, which a directory below
+# format 4.0.0 can hold. The reader of that wire holds every length to the bytes
+# the file has left, at the fewest bytes one entry can occupy, before anything
+# is sized from it.
 
 
 @pytest.mark.parametrize(
@@ -371,12 +372,11 @@ def test_a_vectors_bin_holding_one_id_twice_is_read_as_a_map_holds_it(
     old_raw_index, tmp_path, payload, opens
 ):
     """No save writes an id twice, since the map it encodes cannot hold one,
-    so this is a file a hand made. Every release read the file into a map,
-    which held one entry for the id, the last copy, and counted it once. The
-    loader walks the file without building the map and gives the same
-    answer: two records, and a refusal only when the copy that came last is
-    the one that is not finite, naming the id once. A framed file names each
-    record by internal id in increasing order, so it cannot hold one twice.
+    so this is a file a hand made. The loader reads it as a map holds it, one
+    entry for the id, the last copy, counted once, and walks the file without
+    building the map: two records, and a refusal only when the copy that came
+    last is the one that is not finite, naming the id once. A framed file names
+    each record by internal id in increasing order, so it cannot hold one twice.
     """
     path = forged(old_raw_index, tmp_path, "vectors.bin", write_bytes(payload))
     status, verdict, _ = load_in_child(path, tmp_path)
@@ -406,10 +406,10 @@ _TWO = varint(2) + wire_str("a") + varint(1) + wire_str("b") + varint(2)
 )
 def test_a_mappings_file_whose_two_maps_disagree_is_refused(old_raw_index, tmp_path, payload):
     """A mappings.bin whose reverse map is not the inverse of its forward map
-    describes two record sets, and the loader refuses it naming the file. The
-    two maps used to be installed as they were read, and such a file loaded
-    with `len` and `search` answering from different sets. A framed file holds
-    one list, so it has no second map to disagree."""
+    describes two record sets, and the loader refuses it naming the file. A
+    load that installed the two maps as they were read would answer `len` and
+    `search` from different sets. A framed file holds one list, so it has no
+    second map to disagree."""
     path = forged(old_raw_index, tmp_path, "mappings.bin", write_bytes(payload))
     assert_refused(path, tmp_path, naming="mappings.bin")
 
@@ -490,8 +490,8 @@ def test_the_densest_file_this_build_writes_still_opens(tmp_path):
     """A bound derived from a file's length has to still admit a real file.
 
     The densest legitimate case is short ids and narrow vectors, which is where
-    an entry's bytes are fewest. A bound that refused this would have made the
-    bound a regression rather than a fix, in either layout.
+    an entry's bytes are fewest. A bound that refused this would refuse a real
+    file, in either layout.
     """
     count = 2000
     ids = [f"{i:04d}" for i in range(count)]
@@ -508,8 +508,8 @@ def test_the_densest_file_this_build_writes_still_opens(tmp_path):
     path = tmp_path / "dense"
     index.save(str(path))
 
-    # The codebook here is two floats inside its frame, which is the smallest
-    # file the loader is ever asked about.
+    # The codebook here is two centroids of two floats inside its frame, which
+    # is the smallest codebook a two dimensional index holds.
     assert (path / "pq_centroids.bin").stat().st_size < 200
     assert VectorDatabase().load(str(path)).get_vector_count() == count
     old = tmp_path / "dense-old"
@@ -523,8 +523,8 @@ def test_the_densest_file_this_build_writes_still_opens(tmp_path):
 # A LENGTH ITS FILE CANNOT CARRY
 # ============================================================================
 #
-# Each file below is a little over 4 MiB of the old wire, and one container in
-# it declares far more entries than its bytes could hold. The loader refuses
+# Each file below is a little over 4 MiB of bincode's wire, and one container
+# in it declares far more entries than its bytes could hold. The loader refuses
 # each before anything is sized from it, and the child refuses rather than
 # dying.
 
@@ -583,8 +583,9 @@ def test_a_four_mebibyte_file_naming_a_length_it_cannot_carry_is_refused(
 #
 # A frame holds a payload to the length its header declares, and a payload
 # holds every count and width to the bytes it has. Each forgery below writes a
-# hostile count or width into a well formed payload and frames it again, so
-# both checksums verify and the payload's own reader is what refuses.
+# hostile count, width or internal id into a well formed payload, or a hostile
+# entry count into the frame around it, and frames it again, so both checksums
+# verify and the payload's own reader is what refuses.
 
 def edit_payload(edit):
     """A forgery that rewrites a framed artefact's payload or entry count."""
@@ -654,8 +655,8 @@ def test_a_framed_codebook_of_no_values_naming_a_huge_count_is_refused(quantized
 # ============================================================================
 #
 # `PQ::new` allocates `subvectors * 2^bits * (dim / subvectors)` floats from two
-# fields the loader never revalidated, though `create()` refuses all three of
-# the values below.
+# fields, so the loader holds both to the bounds `create()` applies and refuses
+# every value below as `create()` does.
 
 
 @pytest.mark.parametrize(
@@ -672,12 +673,12 @@ def test_a_framed_codebook_of_no_values_naming_a_huge_count_is_refused(quantized
          "subvectors-does-not-divide"],
 )
 def test_a_hostile_quantization_field_is_refused(quantized_index, tmp_path, fields, naming):
-    """Both sizing fields, at every value that used to abort or panic.
+    """Both sizing fields, each refused before `PQ::new` sizes anything from it.
 
-    `bits: 40` asked for 2^40 centroids and aborted. `bits: 64` shifted a usize
-    by its own width, which masks to one rather than aborting, and came back as
-    a codebook of a single centroid that only a later shape check happened to
-    catch. `subvectors: 0` divided by zero.
+    Built unrefused, `bits: 40` asks for 2^40 centroids, which aborts,
+    `bits: 64` shifts a usize by its own width, which masks to one rather than
+    aborting and builds a codebook of a single centroid, and `subvectors: 0`
+    divides by zero.
     """
     path = forged(quantized_index, tmp_path, "quantization.json", edit_json(**fields))
     assert_refused(path, tmp_path, naming=naming)
@@ -699,17 +700,17 @@ def test_a_hostile_quantization_field_is_refused(quantized_index, tmp_path, fiel
     ids=["dim-huge", "dim-2^31", "id_counter-huge", "ef_construction-huge"],
 )
 def test_a_hostile_config_field_is_refused(raw_index, tmp_path, fields, naming):
-    """`dim` sizes one vector buffer and had no upper bound at all.
+    """`dim` sizes one vector buffer.
 
-    `id_counter` was bounded earlier and is held here so the pair stays
-    together: they are the two fields of config.json that size an
-    allocation rather than describe a behaviour. `ef_construction` joined
-    them last. It sizes the candidate heaps of every insertion rather than
-    anything the loader allocates, so a directory naming 2**40 would load,
-    restore its graph from the dump, and kill the process on the first add()
-    after the load. The loader is the third door to the validator that
-    bounds it, and the case sits here with the other two config.json fields
-    because the subprocess costs nothing and keeps the file uniform.
+    `id_counter` is held here beside it. It sizes no structure, but every
+    internal id the load reads is held to it, so bounding it bounds them.
+    `ef_construction` sizes the candidate heaps of every insertion rather than
+    anything the loader allocates, so a directory naming 2**40 that the loader
+    admitted would load, restore its graph from the dump, and kill the process
+    on the first add() after the load. The loader is the third door to the
+    validator that bounds it, and the case sits here with the other two
+    config.json fields because the subprocess costs nothing and keeps the file
+    uniform.
     """
     path = forged(raw_index, tmp_path, "config.json", edit_json(**fields))
     assert_refused(path, tmp_path, naming=naming)
@@ -750,13 +751,12 @@ def create_in_child(dim, tmp_path):
     ids=["dim-huge", "dim-2^31", "dim-one-over"],
 )
 def test_creating_at_a_hostile_dim_is_refused(dim, tmp_path):
-    """`create()` had no upper bound on `dim` at all.
+    """`create()` bounds `dim` with the validator the loader calls.
 
     `dim` sizes one vector buffer, which is the first allocation creation makes,
-    so `create(dim=2**40)` asked the allocator for 4,398,046,511,104 bytes and
-    killed the interpreter with exit status 3221226505. Every other creation
-    parameter that sizes an allocation was already bounded, and the loader
-    bounded this one, so creation was the last door that admitted it.
+    so an unbounded `create(dim=2**40)` would ask the allocator for
+    4,398,046,511,104 bytes and kill the interpreter. Every other creation
+    parameter that sizes an allocation is bounded as well.
 
     It runs in a subprocess for the reason every case in this file does: an
     abort is not an exception, and an in-process test cannot tell a refusal from
@@ -782,9 +782,9 @@ def test_creating_at_the_dim_ceiling_still_works(tmp_path):
 def test_the_dim_ceiling_admits_the_widest_real_embedding(tmp_path):
     """The bound has to be above every width a model produces.
 
-    3072 is the widest OpenAI embedding and the ceiling is 65,536, so this is
-    a long way inside it. The test exists because a ceiling chosen too low
-    would fail silently on a save nobody in this suite makes.
+    3072 is a width an embedding model produces and the ceiling is 65,536, so
+    this is a long way inside it. The test exists because a ceiling chosen too
+    low would fail silently on a save nobody in this suite makes.
     """
     index = VectorDatabase().create("hnsw", dim=3072, expected_size=16)
     vector = np.random.default_rng(9).standard_normal(3072).astype(np.float32)

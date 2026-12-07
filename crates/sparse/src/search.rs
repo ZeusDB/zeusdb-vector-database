@@ -40,11 +40,7 @@ pub enum Mode {
 /// without being priced.
 ///
 /// Pricing a search reads the length of every list the query names, which
-/// is one hash lookup per query dimension, and on a query of forty
-/// dimensions that is a few microseconds against a search over twenty
-/// records that takes twelve. Below this many records no scan of any list
-/// the index holds is cheaper than scoring them from the arena, so the
-/// rule's answer is known before it is asked.
+/// is one hash lookup per query dimension.
 const ENUMERATE_OUTRIGHT: usize = 32;
 
 /// The dense accumulator and the touched list, kept per thread so a search
@@ -52,15 +48,17 @@ const ENUMERATE_OUTRIGHT: usize = 32;
 ///
 /// A slot no posting of the current scan has touched holds NaN rather than
 /// zero, so the first contribution to a record is told from a later one by
-/// the slot's own value and the record is put on the touched list exactly
-/// once. Zero would not do, because a signed contribution can bring a
-/// touched record's sum back to exactly zero and the next contribution would
-/// then list it twice, which put a record on a page twice.
+/// the slot's own value and the record is put on the touched list once, as
+/// long as its sum does not overflow to NaN. Zero would not do, because a
+/// signed contribution can bring a touched record's sum back to exactly zero
+/// and the next contribution would then list it twice, which would put a
+/// record on a page twice.
 ///
 /// The accumulator is cleared by walking the touched list rather than the
-/// whole buffer, so the cost of clearing is the cost of the scan's own
-/// footprint. A `RefCell` in a thread local rather than a lock, because the
-/// buffer is never shared between threads.
+/// whole buffer where the scan touched few slots, so the cost of clearing
+/// follows the scan's own footprint; see `Scratch::reset`. A `RefCell` in a
+/// thread local rather than a lock, because the buffer is never shared
+/// between threads.
 struct Scratch {
     acc: Vec<f32>,
     touched: Vec<u32>,
@@ -85,13 +83,10 @@ impl Scratch {
 
     /// Clear what the scan touched.
     ///
-    /// Entry by entry where the scan touched few records, since a query of
-    /// rare terms touches a few hundred of fifty thousand slots. As one
-    /// contiguous fill once it touched more than a sixteenth of them, since
-    /// a scattered write per touched slot costs more than a sweep of the
-    /// whole buffer past that point: measured against a fresh zeroed buffer
-    /// per search, the scattered reset alone made the whole scan a tenth
-    /// slower on both regimes.
+    /// Entry by entry where the scan touched few records, as a query of rare
+    /// terms does. As one contiguous fill once it touched more than a
+    /// sixteenth of them, since a scattered write per touched slot costs more
+    /// than a sweep of the whole buffer past that point.
     fn reset(&mut self, slots: usize) {
         if self.touched.len() > slots / 16 {
             self.acc[..slots].fill(f32::NAN);
@@ -324,7 +319,7 @@ impl PostingsIndex {
     }
 
     /// Run one named loop with the corpus-scoped weighting. What the
-    /// verifier and the measurements call.
+    /// verifier calls.
     pub fn search_mode(
         &self,
         mode: Mode,
@@ -455,9 +450,8 @@ impl PostingsIndex {
     /// answers no hint, is the scan with no predicate but the dead test,
     /// and the dead test only where a record has been removed since the
     /// last compaction. Asked through the table instead, as a set that
-    /// answers no hint and is not a bitmap is, the scan paid one indirect
-    /// call per posting for a predicate that is always true, and ran
-    /// slower under no filter than under a bitmap admitting everything.
+    /// answers no hint and is not a bitmap is, the scan would pay one
+    /// indirect call per posting for a predicate that is always true.
     fn auto<S: Scorer>(
         &self,
         scorer: &S,
@@ -663,7 +657,7 @@ impl PostingsIndex {
     /// double precision and folded into the query value with the `k1 + 1`
     /// numerator, so the scan's own arithmetic is single precision alone.
     /// The mean length is over every live record whichever corpus the
-    /// rarity is counted over, since that is what was measured.
+    /// rarity is counted over.
     fn weigh(
         &self,
         query: SparseRef<'_>,
@@ -1406,8 +1400,8 @@ mod tests {
                 }
             })
             .collect();
-        // One list, whose postings are too few to build a set of keys for,
-        // and every list, whose postings are enough.
+        // One list, whose postings are few, and every list, whose postings
+        // are many.
         queries.push(SparseVector {
             dims: vec![9],
             values: vec![1.0],
@@ -1675,7 +1669,7 @@ mod tests {
 
     /// A sum that overflows to a NaN restarts from the next posting, and the
     /// record is then touched twice and listed twice, the same at scattered
-    /// positions as at consecutive ones, in every loop.
+    /// positions as at consecutive ones, in every loop that scans the lists.
     #[test]
     fn a_sum_that_turns_nan_restarts_alike_in_both_accumulators() {
         let rows: [(&[u32], &[f32]); 3] = [

@@ -1,11 +1,16 @@
-"""The verbs added in the 0.8 surface pass.
+"""The verbs and properties of an index's surface.
 
 `space` as a property, `AddResult.ids`, `__len__`, `__contains__`, `count`,
 `list` with an offset, `remove_points`, `remove_where`, `update_metadata`,
-`shrink_to_fit`, and the three filter operators `nin`, `any` and `all`.
+`shrink_to_fit`, and the three filter operators `nin`, `any` and `all`. Each
+of these has a case for the error it can raise or the falsehood it can report
+and a case for ordinary use, and each but `any` and `all` a case for an empty
+index.
 
-Every method here has a case for an empty index, a case for the error it can
-raise or the falsehood it can report, and a case for ordinary use.
+The rest are `delete`, `clear`, the typed properties `m`, `ef_construction`
+and `expected_size`, the presence operators, `get_records` with `strict`,
+generated ids, the `list` cursor, what a save and a load write to stdout, a
+negative count or interval, and what a set of docstrings says.
 """
 
 import json
@@ -19,7 +24,7 @@ from zeusdb_vector_database import VectorDatabase
 
 
 def build(n=0, dim=4, space="cosine", expected_size=100, metadatas=None):
-    """An index holding `n` records, ids `r0` upward, orthogonal-ish vectors."""
+    """An index holding `n` records, ids `r0` upward, Gaussian vectors."""
     index = VectorDatabase().create(
         "hnsw", dim=dim, space=space, expected_size=expected_size
     )
@@ -45,8 +50,8 @@ def test_space_property_matches_get_space(space):
 
 
 def test_space_property_is_present_on_an_empty_index():
-    # The langchain adapter reads getattr(index, "space", None) before any
-    # record exists, so an empty index has to answer.
+    # An adapter reads getattr(index, "space", None) before any record exists,
+    # so an empty index has to answer.
     index = build()
     assert getattr(index, "space", None) == "cosine"
 
@@ -77,7 +82,7 @@ def test_add_result_ids_carry_the_supplied_ids_in_order():
 
 
 def test_add_result_ids_carry_the_generated_ids():
-    # Without this the generated ids were unreachable to the caller.
+    # AddResult.ids is how a caller reaches the ids add() generates.
     index = build()
     result = index.add({"vectors": [[1, 0, 0, 0], [0, 1, 0, 0]]})
     assert len(result.ids) == 2
@@ -241,7 +246,7 @@ def test_list_order_survives_a_save_and_load(tmp_path):
 
 
 def test_list_keeps_its_single_argument_call():
-    # The langchain adapter calls list(number=k * 2) positionally by keyword.
+    # An adapter calls list(number=k * 2) by keyword.
     index = build(6)
     assert len(index.list(number=3)) == 3
 
@@ -344,8 +349,8 @@ def test_remove_where_selects_what_search_selects():
 
 
 def test_remove_where_by_a_reference_key_is_what_the_adapter_needs():
-    # llama-index writes ref_doc_id into every record's metadata and raised
-    # NotImplementedError for delete(ref_doc_id).
+    # An adapter writes ref_doc_id into every record's metadata and deletes a
+    # document's records by it.
     metas = [{"ref_doc_id": "doc1" if i < 4 else "doc2"} for i in range(10)]
     index = build(10, metadatas=metas)
     assert index.remove_where({"ref_doc_id": "doc1"}) == 4
@@ -579,8 +584,8 @@ def test_the_new_operators_are_validated_like_the_others():
 
 
 def test_text_match_still_raises_and_contains_is_what_it_wants():
-    # llama-index maps TEXT_MATCH onto "text_match", which this engine does not
-    # implement. `contains` is the substring operator it is asking for.
+    # An adapter maps a text match onto "text_match", which this engine does
+    # not implement. `contains` is the substring operator it is asking for.
     index = build(2, metadatas=[{"body": "hello world"}, {"body": "goodbye"}])
     with pytest.raises(ValueError, match="Unknown filter operation"):
         index.count({"body": {"text_match": "world"}})
@@ -588,7 +593,7 @@ def test_text_match_still_raises_and_contains_is_what_it_wants():
 
 
 # ------------------------------------------------------------
-# The absent field, under the two new array operators
+# The absent field, under the array operators any and all
 # ------------------------------------------------------------
 def test_any_and_all_exclude_a_record_missing_the_field():
     # field_matches answers absence once, before dispatch, for every operator.
@@ -599,7 +604,7 @@ def test_any_and_all_exclude_a_record_missing_the_field():
 
 
 # ------------------------------------------------------------
-# The quantized paths, which is where the guard hoist could break
+# The quantized paths
 # ------------------------------------------------------------
 def quantized(n=1600, dim=16, mode="quantized_only"):
     index = VectorDatabase().create(
@@ -685,7 +690,7 @@ def tiers(n):
 def test_delete_dispatches_to_the_two_existing_methods():
     """An alias, and the existing names stay.
 
-    A caller reaches for index.delete(...) and got an AttributeError.
+    index.delete(...) is the name a caller reaches for.
     """
     index = build(6, metadatas=tiers(6))
 
@@ -766,7 +771,7 @@ def test_delete_agrees_with_the_methods_it_aliases():
 
 
 # ------------------------------------------------------------
-# clear, which llama-index probes for and did not find
+# clear, which an adapter probes for
 # ------------------------------------------------------------
 def test_clear_empties_the_index_and_reclaims_the_graph():
     """A fresh graph rather than remove_points over every id.
@@ -801,8 +806,8 @@ def test_clear_empties_the_index_and_reclaims_the_graph():
     assert index.m == 16
     assert index.ef_construction == 200
 
-    # And it is usable again, with the internal ids restarted so a generated id
-    # is vec_1 rather than continuing from where the cleared records stopped.
+    # And it is usable again. No id was generated before the clear, so the
+    # first generated id is vec_1.
     index.add({"embeddings": [[1.0, 0.0, 0.0, 0.0]]})
     assert [record_id for record_id, _ in index.list(10)] == ["vec_1"]
     assert index.search([1.0, 0.0, 0.0, 0.0], top_k=1)[0]["id"] == "vec_1"
@@ -894,10 +899,10 @@ def test_clear_survives_a_save_and_load():
 # m, ef_construction and expected_size as typed properties
 # ------------------------------------------------------------
 def test_construction_parameters_are_typed_properties():
-    """int(index.get_stats()['m']) is what a caller wrote before this.
+    """m, ef_construction and expected_size are typed read-only properties.
 
-    The three construction parameters are read back as typed read-only
-    properties, so a caller reads an int rather than parsing a string.
+    A caller reads an int rather than parsing the string get_stats reports,
+    such as get_stats()['m'].
     """
     index = VectorDatabase().create(
         "hnsw", dim=8, space="l2", m=24, ef_construction=120, expected_size=777
@@ -910,8 +915,7 @@ def test_construction_parameters_are_typed_properties():
     assert isinstance(index.ef_construction, int)
     assert isinstance(index.expected_size, int)
 
-    # They agree with the text get_stats reports, which is where they were only
-    # reachable before.
+    # They agree with the text get_stats reports.
     stats = index.get_stats()
     assert int(stats["m"]) == index.m
     assert int(stats["ef_construction"]) == index.ef_construction
@@ -954,7 +958,7 @@ def test_construction_parameters_are_typed_properties():
 
 
 # ============================================================================
-# THE REMAINING SURFACE GAPS
+# THE REST OF THE SURFACE
 # ============================================================================
 
 
@@ -1009,7 +1013,7 @@ def test_a_stored_null_and_a_missing_field_are_different_things():
     assert stored["null"]["lang"] is None
     assert "lang" in stored["null"]
     assert "lang" not in stored["none"]
-    # `eq` against null was already the way to ask, and `is_null` agrees with it.
+    # Equality with null asks the same question, and `is_null` agrees with it.
     assert index.count({"lang": None}) == index.count({"lang": {"is_null": True}}) == 1
 
 
@@ -1054,12 +1058,13 @@ def test_get_records_strict_returns_normally_when_every_id_is_present():
 
 
 def test_a_generated_id_is_issued_once_in_the_life_of_an_index(tmp_path):
-    """`clear` used to reset the counter, so `vec_1` was handed out again.
+    """A generated id is handed out once in the life of an index.
 
-    An external reference to the first record then named a different one and
-    nothing said so. The counter behind a generated id is now separate from the
-    internal id counter, which still resets, because that one sizes a dense
-    array the graph indexes by.
+    `clear` leaves the counter behind generated ids where it is, so `vec_1` is
+    not handed out again, where reissuing it would leave an external reference
+    to the first record naming a different one. That counter is separate from
+    the internal id counter, which a clear resets, because that one sizes a
+    dense array the graph indexes by.
     """
     index = VectorDatabase().create("hnsw", dim=4, space="l2", expected_size=50)
     index.add({"vectors": [[1.0, 0, 0, 0], [0, 1.0, 0, 0], [0, 0, 1.0, 0]]})
@@ -1078,8 +1083,8 @@ def test_a_generated_id_is_issued_once_in_the_life_of_an_index(tmp_path):
 
 
 def test_a_generated_id_is_dense_rather_than_burning_internal_ids():
-    """It used to draw from the internal id counter, which insertion also drew
-    from, so three records with no ids of their own left the fourth at `vec_7`."""
+    """The counter behind a generated id is its own, so three records with no
+    ids of their own leave the fourth at `vec_4`."""
     index = VectorDatabase().create("hnsw", dim=4, space="l2", expected_size=50)
     first = index.add({"vectors": [[1.0, 0, 0, 0], [0, 1.0, 0, 0], [0, 0, 1.0, 0]]})
     assert first.ids == ["vec_1", "vec_2", "vec_3"]
@@ -1087,7 +1092,7 @@ def test_a_generated_id_is_dense_rather_than_burning_internal_ids():
 
 
 def test_a_directory_with_no_generated_counter_takes_its_floor_from_the_records(tmp_path):
-    """An old directory carries no counter, so the records supply one."""
+    """A config.json with no generated_ids counter takes it from the records."""
     index = VectorDatabase().create("hnsw", dim=4, space="l2", expected_size=50)
     index.add({"vectors": [[1.0, 0, 0, 0], [0, 1.0, 0, 0], [0, 0, 1.0, 0]]})
     path = tmp_path / "old.zdb"
@@ -1206,8 +1211,9 @@ def test_a_cursor_at_the_last_record_returns_an_empty_page():
 def test_a_save_and_a_load_write_nothing_to_stdout(tmp_path, capfd):
     """A library should not write unsolicited progress to stdout.
 
-    Every line the two used to print is a `debug` record now, and the default
-    level is `warn`, so nothing appears unless it is asked for.
+    A save and a load report their progress as log records, and the engine's
+    records go to stderr unless the logging settings name another target, so
+    nothing appears on stdout unless it is asked for.
     """
     index = _paged()
     path = tmp_path / "quiet.zdb"

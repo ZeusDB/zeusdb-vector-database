@@ -1,8 +1,9 @@
 //! A collection whose internal ids spread over a range wider than its records.
 //!
-//! Internal ids are never reused, so removals, overwrites and a counter that
-//! churn has raised leave a collection's records under ids spread over a
-//! range wider than the records themselves. Every per-record structure is
+//! Internal ids are not reused until a clear restarts the counter, so
+//! removals, overwrites and a counter that churn has raised leave a
+//! collection's records under ids spread over a range wider than the
+//! records themselves. Every per-record structure is
 //! indexed by position, and positions run from zero in internal id order, so
 //! a structure reaches the records held and the holes since the last
 //! close-up, and after a compaction or a load the records alone. These tests
@@ -244,9 +245,9 @@ fn pages(collection: &Collection) -> Vec<Page> {
     out
 }
 
-/// The artefacts a save writes that name records by internal id, being the
-/// graph dump, the id map, the vectors, the metadata and the sparse postings
-/// where there are any, as their bytes.
+/// The artefacts a save writes that name records by internal id or in
+/// internal id order, being the graph dump, the id map, the vectors, the
+/// metadata and the sparse postings where there are any, as their bytes.
 fn saved(collection: &Collection, temp: &TempDir, name: &str) -> Vec<(String, Vec<u8>)> {
     let path = temp.at(name);
     collection.save(path.to_str().unwrap()).unwrap();
@@ -445,10 +446,10 @@ fn a_collection_that_removes_most_of_its_records_without_compacting_costs_what_i
 /// One record left under a large id by churn through the public calls,
 /// records added a hundred at a time and every one removed but the newest,
 /// the graph compacted as it goes, costs what one record costs: every
-/// per-record structure reaches one position, at a few kilobytes where a
-/// slot per id would cost over 250 kilobytes. A search finds it, a load
-/// reads it back to the same extents and answers, and its removal and the
-/// records after it follow from the counter.
+/// per-record structure reaches one position, at under 64 KiB where a slot
+/// per id would hold 8,000 slots. A search finds it, a load reads it back to
+/// the same extents and answers, and its removal and the records after it
+/// follow from the counter.
 #[test]
 fn a_single_record_under_a_large_id_costs_what_one_record_costs() {
     let temp = TempDir::new();
@@ -771,14 +772,13 @@ fn the_rebuild_refuses_a_record_the_mappings_lack() {
     }
 }
 
-/// A version 1 journal's insert past the last id, which a release before
-/// 0.12.0 issued and its id store then refused, is passed over by the
-/// replay where the counter stands at the last id, between two held
-/// records and with a clear after it, so the replay holds the records and
-/// the counter that release held. The same insert is refused from a version
-/// 2 journal, whose writer refuses such an id before issuing it, and from a
-/// version 1 journal whose counter stands below the last id, since no
-/// release issued one there.
+/// A version 1 journal's insert past the last id, an id its writer issued
+/// and its id store then refused, is passed over by the replay where the
+/// counter stands at the last id, between two held records and with a clear
+/// after it, so the replay holds the held records and its counter stays at
+/// the last id. The same insert is refused from a version 2 journal, whose
+/// writer refuses such an id before issuing it, and from a version 1 journal
+/// whose counter stands below the last id.
 #[test]
 fn a_version_1_insert_past_the_last_id_is_passed_over_at_the_last_id() {
     let insert = |id: &str, internal_id: u64, i: u32| Operation::Insert {

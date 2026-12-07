@@ -3,7 +3,8 @@
 //! A load holds every float it reads from a directory finite before the
 //! index is built from it. Each test copies a fixture under
 //! `tests/fixtures/formats`, or a save of one at 5.0.0, sets one value of one
-//! file to a NaN or an infinity, and makes the file's checksums and the
+//! file to a NaN or an infinity, or in two tests to a finite value that
+//! overflows where the load uses it, and makes the file's checksums and the
 //! manifest's record of it agree with its bytes, as a damaged medium or a
 //! hand edit with its digests repaired leaves it. The codebook in either
 //! wire, the scalar rows artefact and a version 2 dump refuse the load,
@@ -90,7 +91,7 @@ fn set_in_frame(directory: &Path, name: &str, kind: FrameKind, at: usize, value:
     repair_manifest(directory, name);
 }
 
-/// The byte after the length at `at` in the old wire, being one byte below
+/// The byte after the length at `at` in bincode's wire, being one byte below
 /// 251, or a marker and two, four or eight bytes.
 fn varint_end(bytes: &[u8], at: usize) -> usize {
     at + match bytes[at] {
@@ -102,7 +103,7 @@ fn varint_end(bytes: &[u8], at: usize) -> usize {
 }
 
 /// Where value `position` of centroid `centroid` of subvector `subvector`
-/// starts in a codebook of the old wire, being a length and that many
+/// starts in a codebook of bincode's wire, being a length and that many
 /// subvectors, each a length and that many centroids, each a length and
 /// that many floats. Every length a fixture's codebook holds is one byte.
 fn old_wire_value(bytes: &[u8], subvector: usize, centroid: usize, position: usize) -> usize {
@@ -272,8 +273,8 @@ fn searches(collection: &Collection, label: &str) {
 }
 
 /// A codebook holding a NaN or an infinity refuses the load, naming the
-/// file and the value's place, in the framed wire of 4.0.0 on and in the
-/// old wire before it, so no distance is taken through the value.
+/// file and the value's place, in the framed wire of 4.0.0 on and in
+/// bincode's wire before it, so no distance is taken through the value.
 #[test]
 fn a_codebook_value_that_is_not_finite_refuses_the_load_naming_its_place() {
     let temp = TempDir::new("finite-tests");
@@ -312,7 +313,7 @@ fn a_codebook_value_that_is_not_finite_refuses_the_load_naming_its_place() {
 
 /// A codebook whose values are finite and whose squared norm, as the
 /// quantizer computes it, is not refuses the load naming the centroid, under
-/// cosine and l2 in the framed wire and in the old wire before it, so no
+/// cosine and l2 in the framed wire and in bincode's wire before it, so no
 /// distance taken through the codebook is a NaN.
 #[test]
 fn a_codebook_whose_tables_overflow_refuses_the_load_naming_the_place() {

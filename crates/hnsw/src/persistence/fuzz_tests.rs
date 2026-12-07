@@ -8,11 +8,13 @@
 //! many records as its id store names, a vector of finite values for every
 //! record that keeps one, a search and a filtered search that return, an
 //! insert and a removal that keep its positions agreeing, and a save that
-//! loads again with the same records and metadata. The files' readers each
-//! have a fuzzer of their own. This one reads the files together, so it holds
-//! the checks a load makes between them: the manifest's record of each file,
-//! the counts each file names, the ids every artefact is held to, the
-//! quantizer's state against its codes and the graph against the records.
+//! loads again with the same records and metadata. The graph dump's reader
+//! and the readers of the framed id mappings, vectors, codes, codebook,
+//! scales, rows, postings and term dictionary each have a fuzzer of their
+//! own. This one reads the files together, so it holds the checks a load
+//! makes between them: the manifest's record of each file, the counts each
+//! file names, the ids every artefact is held to, the quantizer's state
+//! against its codes and the graph against the records.
 //!
 //! # The corpus
 //!
@@ -122,7 +124,7 @@ fn checkpoint_only() -> JournalPolicy {
 /// Dimension of every vector the saved entries hold.
 const DIM: usize = 8;
 
-/// A record's vector, spread over the space by its index, as `space`
+/// A record's vector, spread over the space by its index, as `collection`
 /// stores it.
 fn vector_of(collection: &Collection, i: usize) -> Vec<f32> {
     let raw: Vec<f32> = (0..DIM)
@@ -131,7 +133,8 @@ fn vector_of(collection: &Collection, i: usize) -> Vec<f32> {
     collection.process_vector_for_space(raw)
 }
 
-/// A record's metadata, holding a value of every JSON type the store keeps.
+/// A record's metadata, holding a string, an integer, a float, a boolean
+/// and a list.
 fn metadata_of(i: usize) -> HashMap<String, Value> {
     [
         ("cat".to_string(), json!(format!("c{}", i % 5))),

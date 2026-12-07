@@ -5,11 +5,15 @@
 //!
 //! A sync that fails is held as a failed sync is. A live journal takes
 //! nothing more until a checkpoint commits, and the call that met the
-//! failure raises. A load, a save and the opening of a journal that meet one
-//! fail. The faults are armed on the journal's directory through
-//! `FaultyStorage`, and on every other directory by its path through the
-//! storage's own test hook, so the save, `journal_to` and the load's own
-//! syncs meet them where they run.
+//! failure raises, except a call whose commit rolled the journal by size,
+//! which returns with its records committed. A load, a save and the opening
+//! of a journal that meet one fail, except a load whose sync of the
+//! directory in place, before it changes the journal, is refused as a write
+//! is refused, which opens read only. The faults are armed through
+//! `FaultyStorage` on the syncs of the journal's directory, of a repair's
+//! quarantine and of the directory in place, and on any directory by its
+//! path through the storage's own test hook, so the save, `journal_to` and
+//! the load's own syncs meet them where they run.
 
 #![allow(clippy::disallowed_types)]
 
@@ -459,9 +463,9 @@ fn journal_to_whose_checkpoint_fails_before_its_directory_is_in_place_journals_n
     assert_eq!(ids(&recovered), before);
 }
 
-/// A checkpoint makes each of its directory syncs through the system's own
-/// call, being the journal's directory once its segment is created and once
-/// the segments it holds are deleted, and the folder its directory sits in.
+/// A checkpoint makes through the system's own call its syncs of the
+/// journal's directory, once its segment is created and once the segments
+/// it holds are deleted, and its sync of the folder its directory sits in.
 #[test]
 fn a_checkpoint_syncs_the_journal_and_the_folder_through_the_system() {
     let temp = TempDir::new("directory-sync-tests");

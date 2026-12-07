@@ -3,10 +3,11 @@
 //!
 //! Under l2, dot or l1 a record or a query whose Euclidean norm passes
 //! `NORM_BOUND` is refused naming its norm, a query alone and in a batch, and
-//! one at the bound is taken. Under cosine nothing is held to the bound, and a
-//! vector whose squares overflow or underflow in `f32` is normalized in `f64`
-//! to unit length, where every other vector takes the `f32` norm and division
-//! it took before.
+//! one at the bound is taken. Under cosine nothing is held to the bound. A
+//! vector whose sum of squares in `f32` is a normal `f32` takes the `f32`
+//! norm and division, an all-zero vector is kept as it is, and every other
+//! vector, whose sum overflows or falls below the smallest normal `f32`, is
+//! normalized in `f64` to unit length.
 
 use zeusdb_vector_core::{norm_f64, Error, Screen};
 
@@ -30,10 +31,11 @@ fn bits(vector: &[f32]) -> Vec<u32> {
     vector.iter().map(|value| value.to_bits()).collect()
 }
 
-/// A vector whose `f32` norm is finite and not zero normalizes to the bits
-/// the `f32` norm and division give. One whose squares overflow or underflow
-/// normalizes to unit length in the direction it had, and an all-zero vector
-/// is kept as it is, its signs of zero with it.
+/// A vector whose sum of squares is a normal `f32` normalizes to the bits
+/// the `f32` norm and division give. One that is not all zeros and whose sum
+/// of squares overflows or falls below the smallest normal `f32` normalizes
+/// to unit length in the direction it had, and an all-zero vector is kept as
+/// it is, its signs of zero with it.
 #[test]
 fn a_cosine_vector_whose_squares_leave_the_f32_range_is_stored_at_unit_length() {
     let cosine = collection("cosine");

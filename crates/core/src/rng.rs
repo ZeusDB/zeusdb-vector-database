@@ -20,22 +20,19 @@
 //!
 //! # What it costs
 //!
-//! Nothing measurable and nothing to the stream. `StdRng` in `rand` 0.9 was a
-//! newtype over `rand_chacha::ChaCha12Rng` that forwarded `next_u32`,
-//! `next_u64`, `fill_bytes` and `from_seed` to it unchanged, so naming
-//! `ChaCha12Rng` reproduces the stream `StdRng` produced word for word. In
-//! `rand` 0.10 `StdRng` is a newtype over the `chacha20` crate's ChaCha12
-//! instead, a second implementation of the same generator, and the stream
-//! is unchanged.
-//! [`the_pin_reproduces_the_std_rng_stream`] holds that directly, and
+//! Nothing to the stream. `StdRng` in `rand` 0.10 is a newtype over the
+//! `chacha20` crate's ChaCha12, a second implementation of the same
+//! generator, so naming `ChaCha12Rng` reproduces the stream `StdRng`
+//! produces word for word.
+//! `the_pin_reproduces_the_std_rng_stream` holds that directly, and
 //! `graph::structure::the_level_stream_matches_the_recorded_one` holds it end
-//! to end against a stream recorded before the pin existed. `rand` 0.10 no
-//! longer depends on `rand_chacha`, so the direct dependency is what keeps it
-//! in the lockfile, beside the `chacha20` crate `rand` builds `StdRng` on.
+//! to end against a recorded stream. `rand` 0.10 does not depend on
+//! `rand_chacha`, so the direct dependency is what keeps it in the lockfile,
+//! beside the `chacha20` crate `rand` builds `StdRng` on.
 //!
-//! # What is still not pinned
+//! # What is not pinned
 //!
-//! Two things, and both are narrower than the algorithm was.
+//! Two things, and both are narrower than the algorithm.
 //!
 //! `seed_from_u64` is a provided method on `rand_core::SeedableRng` rather than
 //! anything `rand_chacha` writes, so the expansion from a `u64` to the thirty
@@ -43,18 +40,16 @@
 //! it carries the opposite one, being "*Changing* the implementation of this
 //! function should be considered a value-breaking change". A value-breaking
 //! change to a `0.x` crate needs a new minor, which the caret constraint on
-//! `rand` will not resolve to. [`the_seed_expansion_is_the_recorded_one`] records the
+//! `rand` will not resolve to. `the_seed_expansion_is_the_recorded_one` records the
 //! bytes regardless, so a move would be a named failure rather than a silent
-//! one. The expansion is PCG32 rather than the SplitMix64 an earlier comment in
-//! `pq` claimed, which changes nothing about the streams and is written down
-//! here because the claim was checked.
+//! one. The expansion is PCG32.
 //!
-//! The distributions are `rand`'s. `Uniform<f64>`, `Uniform<usize>` and
-//! `SliceRandom::shuffle` decide how stream words become a sample, and `rand`
-//! promises no more about those than it does about `StdRng`. Writing them out
-//! is the only way to pin them, which is a larger change than this one and buys
-//! less, because the recorded level stream already fails loudly if the one that
-//! builds the graph moves.
+//! The distributions are `rand`'s. `Uniform<f64>`, `Uniform<usize>`,
+//! `SliceRandom::shuffle`, `random_range` and `random::<f32>` decide how
+//! stream words become a sample, and `rand` promises no more about those than
+//! it does about `StdRng`. Writing them out is the only way to pin them, and
+//! it buys less than the pin on the generator, because the recorded level
+//! stream fails loudly if the one that builds the graph moves.
 
 /// The generator every seeded draw in the crate runs on. See the module doc for
 /// why it is named rather than taken from `StdRng`.
@@ -84,28 +79,27 @@ mod tests {
         0x5A_EE_5D_B0_5E_ED_57_00,
         // `collection::training::TRAINING_SAMPLE_SEED`, and `s == 2`.
         0x5A_EE_5D_B0_5E_ED_57_01,
-        // Low Hamming weight values, which the expansion exists to spread.
+        // Low and high Hamming weight values, which the expansion exists to
+        // spread.
         0,
         1,
         u64::MAX,
     ];
 
-    /// Naming `ChaCha12Rng` reproduces what `StdRng` produced, word for word.
+    /// Naming `ChaCha12Rng` reproduces what `StdRng` produces, word for word.
     ///
-    /// This is the whole argument that the pin preserved every graph the crate
-    /// had already built. It is written against `StdRng` deliberately, so it
-    /// keeps checking the claim while `rand` still resolves to a version whose
-    /// `StdRng` is ChaCha12. On the release that changes the algorithm this
-    /// fails and the recorded streams elsewhere do not, which is the correct
-    /// pair of outcomes: the pin held, and the thing it was pinned against
-    /// moved.
+    /// It is written against `StdRng` deliberately, so it keeps checking the
+    /// claim while `rand` still resolves to a version whose `StdRng` is
+    /// ChaCha12. On the release that changes the algorithm this fails and the
+    /// recorded streams elsewhere do not, which is the correct pair of
+    /// outcomes: the pin held, and the thing it was pinned against moved.
     #[test]
     fn the_pin_reproduces_the_std_rng_stream() {
         for &seed in INSTALLED_SEEDS {
             let mut pinned = SeededRng::seed_from_u64(seed);
             let mut standard = StdRng::seed_from_u64(seed);
-            // Past one ChaCha block, which is sixteen `u64`, so the buffer
-            // refill is covered rather than only the first block.
+            // Past one ChaCha block, so the buffer refill is covered rather
+            // than only the first block.
             for word in 0..64 {
                 assert_eq!(
                     pinned.next_u64(),

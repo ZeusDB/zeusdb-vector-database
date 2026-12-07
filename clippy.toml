@@ -15,11 +15,14 @@
 #
 # so it is a build failure rather than a convention.
 #
-# Three modules carry a module level allow saying why they are exempt.
-# `zeusdb_vector_hnsw::locks` is where the wrapping happens. `pq` and `graph` hold locks
-# that are not fields of the index: the ones inside `PQ` are leaves the
+# Four modules outside the tests carry a module level allow saying why they are
+# exempt. `zeusdb_vector_hnsw::locks` is where the wrapping happens. `pq` and `graph` hold
+# locks that are not fields of the index: the ones inside `PQ` are leaves the
 # declared order already places below every index guard, and the graph's level
-# generator is reached only under the graph's own write guard.
+# generator is reached under the graph's own guard or with the graph held
+# outright, and is held across no other lock. `flusher` holds a leaf mutex that
+# a condition variable waits on, and a condition variable takes the standard
+# guard alone.
 disallowed-types = [
     { path = "std::sync::RwLock", reason = "use zeusdb_vector_hnsw::locks::RwLockAt, which carries the lock's place in the declared acquisition order and asserts it on a debug build" },
     { path = "std::sync::Mutex", reason = "use zeusdb_vector_hnsw::locks::MutexAt, which carries the lock's place in the declared acquisition order and asserts it on a debug build" },

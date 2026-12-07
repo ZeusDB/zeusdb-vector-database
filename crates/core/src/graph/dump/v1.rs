@@ -1,5 +1,5 @@
-//! Version 1 of the graph dump, which every directory saved before format
-//! 5.0.0 holds.
+//! Version 1 of the graph dump, the version a directory saved before format
+//! 5.0.0 requires of its dump.
 //!
 //! This build reads it and writes it only under the `test-support` feature,
 //! for the tests and for the fuzzer's corpora. A directory at format 5.x holds
@@ -50,9 +50,9 @@
 //! length before anything is allocated, so a header claiming a billion points
 //! is refused on a file that cannot hold a billion points. `header_checksum`
 //! covers every field that comparison depends on. `payload_checksum` and
-//! `end_magic` catch damage inside the body and are checked as the body
-//! streams past. A refusal of any kind sends a load to the rebuild from the
-//! directory's separate row stores.
+//! `end_magic` catch damage inside the body. The checksum is taken as the
+//! body streams past, and both are checked after it. A refusal of any kind
+//! sends a load to the rebuild from the directory's separate row stores.
 
 #[cfg(test)]
 use super::LoadedPoint;
@@ -146,7 +146,7 @@ impl Header {
     ///
     /// Nothing here allocates from a field, so a header claiming a billion
     /// points costs the 96 bytes it was read from and nothing else. The size
-    /// agreement in `read_dump` is what makes the later allocations safe.
+    /// agreement in `open_dump` is what makes the later allocations safe.
     fn decode(raw: &[u8; HEADER_BYTES]) -> Result<Self, String> {
         let magic = u64::from_le_bytes(take8(raw, 0));
         if magic != MAGIC {
@@ -394,7 +394,8 @@ where
 /// adjacency region holds, and only then is the graph built, straight from the
 /// region's bytes into the graph's own arrays. The region's block is released
 /// before the vector store is sized, and the vectors stream into the store in
-/// node order. The trailer and the checksum over everything read come last.
+/// node order. The trailer and the checksum over everything read follow, and
+/// only then is the dump refused for a value no record can hold.
 pub(super) fn read_dump_at<T, D>(
     dir: &dyn Dir,
     name: &str,
@@ -434,8 +435,8 @@ where
     )
     .map_err(|e| format!("the graph dump could not be rebuilt: {}", e.reason))?;
     // Every list the region holds is in the graph's own arrays now, so its
-    // block goes before the store, the largest allocation of the read, is
-    // sized.
+    // block goes before the store, which can be the largest allocation of
+    // the read, is sized.
     drop(region);
 
     let mut store = VectorStore::with_capacity(dimension, nb_point);
@@ -672,7 +673,7 @@ struct DumpHead {
     hashed: HashingReader<BufReader<Box<dyn Read>>>,
     layer_counts: Vec<usize>,
     origin_ids: Vec<usize>,
-    /// Each node's position, or [`Position::NONE`] for a stranded node; see
+    /// Each node's position, or `Position::NONE` for a stranded node; see
     /// [`number_nodes`].
     record_of: Vec<u32>,
     /// The adjacency region, `adjacency_bytes` of it, which the size agreement
@@ -1454,8 +1455,8 @@ mod tests {
 
     #[test]
     fn m_at_the_top_of_the_range_survives() {
-        // 256 is what the index admits and what the vendored header, a u8,
-        // recorded as 0.
+        // 256 is what the index admits, and a one byte field would record it
+        // as 0.
         for m in [2usize, 16, 255, 256] {
             let dir = tempfile::tempdir().unwrap();
             let (built, built_store) = sample_graph(120, 6, m);
@@ -1596,9 +1597,9 @@ mod tests {
 
     #[test]
     fn a_dump_in_the_vendored_format_is_not_recognised() {
-        // MAGICDESCR_4, which is what a 0.6.0 dump opens with. There is no
-        // reader for it and there is deliberately not going to be one, so the
-        // only thing that has to hold is that it is rejected cleanly.
+        // 0x002a_6779 is what the first file of `LEGACY_DUMP_FILENAMES` opens
+        // with. No reader reads that format, by design, so the only thing that
+        // has to hold is that it is rejected cleanly.
         let dir = tempfile::tempdir().unwrap();
         let (built, _built_store) = sample_graph(50, 4, 16);
         let mut blob = 0x002a_6779u32.to_le_bytes().to_vec();
@@ -1616,10 +1617,11 @@ mod tests {
 
     /// A header this build wrote, carrying a node count nothing could hold.
     ///
-    /// The Python damage tests cannot reach this, because rewriting the field
-    /// breaks the header checksum and the reader stops there. Only the writer
-    /// can produce a header that is internally consistent, so the check that
-    /// the reader refuses to allocate from it is made here.
+    /// The Python damage test of the node count rewrites the field alone,
+    /// which breaks the header checksum, and the reader stops there. Here the
+    /// header is encoded again with its checksum, so it is internally
+    /// consistent, and the check that the reader refuses to allocate from it
+    /// is made here.
     #[test]
     fn a_header_claiming_a_billion_points_allocates_nothing() {
         let dir = tempfile::tempdir().unwrap();
@@ -1672,15 +1674,6 @@ mod tests {
     }
 
     /// An origin id above what `config.json` counted is refused.
-    ///
-    /// Found by [`super::fuzz`] on its first run, as a splice that dropped 46
-    /// bytes of vector data over the origin id region with both checksums
-    /// repaired. The structure then keyed an id-to-node array by the origin
-    /// id, so one point declaring 2^59 asked for 3.4 exabytes and **the
-    /// process aborted on the allocation**, which no `catch_unwind` can see and which in
-    /// a Python process kills the interpreter with no traceback. That is the
-    /// failure mode the vendored reader's `std::process::exit(1)` was replaced
-    /// to remove.
     ///
     /// The ceiling is `config.json`'s `id_counter`, which is exact: a save holds
     /// the mutation lock for its whole run, so the counter and the graph come
@@ -2629,13 +2622,13 @@ mod tests {
     /// Lists at or below their owners' levels that the dump leaves empty load
     /// as words, and as wide lists where an entry names their owner.
     ///
-    /// The deep graph a small `m` builds holds such lists, at layers no node
-    /// had reached when their owner arrived. Insertion opened them wide. A
-    /// load opens each as an empty word and the in-degree pass promotes the
-    /// ones an entry names, since the counter lives on the wide descriptor,
-    /// so the load holds one wide list fewer for each empty list nothing
-    /// names. Its storage is what the dump's content gives, it holds the
-    /// written graph's topology, and it writes the same bytes again.
+    /// The deep graph a small `m` builds holds such lists, at layers at which
+    /// no node had its top level when their owner arrived. Insertion opened
+    /// them wide. A load opens each as an empty word and the in-degree pass
+    /// promotes the ones an entry names, since the counter lives on the wide
+    /// descriptor, so the load holds one wide list fewer for each empty list
+    /// nothing names. Its storage is what the dump's content gives, it holds
+    /// the written graph's topology, and it writes the same bytes again.
     #[test]
     fn empty_lists_at_or_below_a_level_load_as_words_unless_an_entry_names_them() {
         let (built, built_store) = sample_graph(300, 4, 2);

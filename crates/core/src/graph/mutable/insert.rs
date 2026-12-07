@@ -1,13 +1,9 @@
-//! Insertion: the vendored `Hnsw::insert_slice` written out over the slabs.
+//! Insertion over the slabs.
 //!
 //! This is the algorithm that decides what the graph is. Two builds that agree
 //! on the distribution of edges but not on the edges are two different graphs,
 //! and every reproducibility guarantee in the suite is a statement about the
-//! edges. So this is not a reimplementation of the idea. It is
-//! the vendored `Hnsw::insert_data` written out again, calling the same
-//! traversal at the same widths in the same order, and it is proved by building
-//! both graphs from the same data and comparing them edge for edge rather than
-//! by comparing what they return.
+//! edges.
 //!
 //! # The two phases
 //!
@@ -24,42 +20,36 @@
 //! change the graph in the gap, and a search running there does not mutate.
 //!
 //! The level is drawn outside both phases, once per insertion, before either
-//! runs. That is where the vendored `generate_new_point` draws it, and the
-//! order of the draws is the whole of what makes two builds of the same data
-//! the same graph.
+//! runs, and the order of the draws is the whole of what makes two builds of
+//! the same data the same graph.
 //!
-//! # What the vendored insert does that is not obvious from reading it
+//! # What the insert does that is not obvious from reading it
 //!
-//! `generate_new_point` files the new point in `points_by_layer[level]` before
-//! any search runs. `search_layer` returns an empty heap when the layer it is
-//! asked about is empty, and that check reads the same table, so at `l == level`
-//! it reads the layer as occupied even when the new point is the only thing in
-//! it. That is the only way the registration is visible to the traversal, and
-//! [`Pending`] is what reproduces it.
+//! The new point counts at its own level before any search runs.
+//! `search_layer` returns an empty heap when no point's level is exactly the
+//! layer it is asked about, so at `l == level` it reads the layer as occupied
+//! even when the new point is the only thing in it. That count is the only way
+//! the new point is visible to the traversal, and [`Pending`] is what makes it.
 //!
 //! The check is over points whose level is exactly `l`, not over points
 //! carrying adjacency at `l`, so at a layer below the new point's level that no
-//! point has been drawn at, the vendored insert installs no list at all even
-//! though the traversal could have found neighbours there. That is reproduced by
-//! running the same check rather than by special casing it.
+//! point has been drawn at, the insert installs nothing even though the
+//! traversal could have found neighbours there. That comes from running the
+//! same check rather than from a special case.
 //!
-//! # The four patches
+//! # The reverse link, the level stream and the overflow pop
 //!
-//! Patch 1 files a reverse link at the layer being processed. Here the layer is
-//! the loop variable and there is no second candidate value in scope, so it is
-//! right by construction. `insertion_reproduces_the_guard_tests` is what holds
-//! it, over the same fixture the vendored guard test uses.
+//! A reverse link is filed at the layer being processed. Here the layer is the
+//! loop variable and there is no second candidate value in scope, so it is
+//! right by construction. `self_query_reachability` in `guard_tests` is what
+//! holds it.
 //!
-//! Patch 2 seeds the level stream, which is [`super::super::levels`].
+//! The level stream is seeded, which is [`super::super::levels`].
 //!
-//! Patch 3 guards the overflow pop. The transient state it works in is
+//! The overflow pop is guarded. The transient state it works in is
 //! representable by design, at `2 * m + 1` and `m + 1`, so the push then
 //! evaluate then evict sequence needs no special case, and the counters are
-//! plain integers under the write lock where the vendored ones are atomics
-//! carrying a recorded race.
-//!
-//! Patch 5 corrected a per layer `Vec<Arc>` reservation. There is no such thing
-//! here to mis-size; see [`MutableGraph::new`].
+//! plain integers under the write lock.
 
 use super::{by_distance, Entry, MutableGraph};
 use crate::distance::farthest_if_nan;
@@ -100,17 +90,16 @@ pub struct Insertion {
     residue: Vec<(u8, u32)>,
     /// The chosen neighbours, one list per layer from `level` down to zero, in
     /// the order the install writes them. A layer whose search came back empty
-    /// contributes no entry, exactly as the vendored insert installs nothing
-    /// there.
+    /// contributes no entry, and the install writes nothing there.
     lists: Vec<(usize, Vec<Entry>)>,
 }
 
 /// What phase one decided, whichever of the two shapes an insertion takes.
 ///
-/// The first insertion into an empty graph has no phase one at all, because the
-/// vendored insert reads its entry point, finds `None` and returns before it
-/// descends. Which of the two an insertion is is therefore decided under the
-/// read guard along with everything else, and phase two carries it out.
+/// The first insertion into an empty graph has no phase one at all, because
+/// there is no entry point to descend from. Which of the two an insertion is
+/// is therefore decided under the read guard along with everything else, and
+/// phase two carries it out.
 pub enum Planned {
     /// The graph held no point, so the insertion files a node and takes no
     /// edges.
@@ -130,14 +119,14 @@ impl Planned {
     }
 }
 
-/// The graph as the vendored insert sees it partway through its own insertion.
+/// The graph as the insertion sees it partway through.
 ///
 /// One difference from the graph itself and no more: the layer the new point
-/// was drawn at counts one extra point, because `generate_new_point` filed it
-/// there before any search ran. Nothing else about that registration is visible
-/// to a traversal. No list names the new point until the reverse update, which
-/// runs after every search this insertion makes, and the point the traversal
-/// starts from is passed in rather than looked up.
+/// was drawn at counts one extra point, the new point, before any search runs.
+/// Nothing else about the new point is visible to a traversal. No list names
+/// the new point until the reverse update, which runs after every search this
+/// insertion makes, and the point the traversal starts from is passed in
+/// rather than looked up.
 struct Pending<'a, T, D, P> {
     graph: &'a MutableGraph<T, D>,
     store: &'a VectorStore<T>,
@@ -203,11 +192,9 @@ where
     /// Insert one point, drawing its level from `levels`.
     ///
     /// The whole insertion, both phases and the draw, for a caller holding the
-    /// graph outright. The cutover splits this at the two phase boundary and
-    /// puts the index locks around each; until then this is what the tests
-    /// build with and what the measurement times. The record's position is
-    /// the place its origin id names. Every distance is evaluated with the
-    /// distance the graph holds.
+    /// graph outright, which is what the graph's tests build with. The record's
+    /// position is the place its origin id names. Every distance is evaluated
+    /// with the distance the graph holds.
     pub(in crate::graph) fn insert(
         &mut self,
         store: &mut VectorStore<T>,
@@ -283,14 +270,8 @@ where
 
     /// The first insertion into an empty graph, which has no phase one.
     ///
-    /// The vendored insert reads its entry point, finds `None`, calls
-    /// `check_entry_point` and returns before it descends. The point is filed
-    /// and takes no edges, because there is nothing to link it to.
-    ///
-    /// The vendored `point_rank == 1` early return above that is unreachable.
-    /// It fires only where the entry point is already set as the first point
-    /// arrives, and the two constructors that set one both start from a
-    /// non-empty topology.
+    /// The point is filed as the entry point and takes no edges, because there
+    /// is nothing to link it to.
     pub(in crate::graph) fn insert_first(
         &mut self,
         store: &mut VectorStore<T>,
@@ -311,9 +292,8 @@ where
     /// Phase one. Everything the insertion decides, under nothing but a read,
     /// with every distance evaluated on `path`.
     ///
-    /// The graph must hold at least one point, which [`Self::insert`] settles
-    /// before it gets here. The vendored equivalent settles it by reading
-    /// `entry_point` and taking the `None` arm.
+    /// The graph must hold at least one point, which
+    /// [`Self::plan_insertion_on`] settles before it gets here.
     pub(in crate::graph) fn plan<P: Path<T, D>>(
         &self,
         path: P,
@@ -342,8 +322,8 @@ where
         for l in ((level + 1)..=max_level_observed).rev() {
             let mut sorted_points =
                 traverse::search_layer::<_, _, false>(&view, data, pivot, 1, l, NO_FILTER);
-            // The vendored panic, kept because it is behaviour. A width of one
-            // trims the result heap to one entry, so it cannot fire.
+            // A width of one trims the result heap to one entry, so this
+            // assertion cannot fire.
             assert!(
                 sorted_points.len() <= 1,
                 "in insert : search_layer layer {:?}, returned {:?} points ",
@@ -351,10 +331,9 @@ where
                 sorted_points.len()
             );
             if let Some(ep) = sorted_points.pop() {
-                // Install site 1, the descent residue. The bound is the
-                // vendored one and it never binds: the descent visits each layer
-                // once and nothing else writes here, so the count is zero every
-                // time.
+                // Install site 1, the descent residue. The bound never binds:
+                // the descent visits each layer once and nothing else writes
+                // here, so the count is zero every time.
                 let held = residue
                     .iter()
                     .filter(|&&(layer, _)| layer as usize == l)
@@ -395,8 +374,7 @@ where
             self.select_neighbours(path, store, data, &mut candidates, nb_conn, &mut neighbours);
             neighbours.sort_by(by_distance);
             // The nearest chosen neighbour carries the descent into the next
-            // layer down. The vendored insert reads it after installing the
-            // list, which reads the same entry.
+            // layer down.
             if let Some(nearest) = neighbours.first() {
                 pivot = nearest.target;
             }
@@ -411,8 +389,8 @@ where
         }
     }
 
-    /// Navarro's rule, as the vendored `select_neighbours` implements it,
-    /// except that a tie keeps the candidate.
+    /// The neighbour selection rule of the graph, under which a tie keeps the
+    /// candidate.
     ///
     /// Pop candidates nearest first and keep one only if no already kept
     /// neighbour is closer to it than it is to the query. A kept neighbour
@@ -424,18 +402,15 @@ where
     /// on a tie, such a neighbour would prune every candidate after it and
     /// leave the query a list of one.
     ///
-    /// The early transfer branch above is live behaviour rather than a corner.
-    /// With `extend_candidates` false, a candidate list no longer than the
-    /// budget is copied out whole and the heuristic never runs, so at
-    /// `ef_construction` at or below `2 * m` every node sits at the degree cap.
+    /// The early transfer branch is live behaviour rather than a corner. A
+    /// candidate list no longer than the budget is copied out whole and the
+    /// heuristic never runs, so at `ef_construction` at or below `2 * m` every
+    /// node sits at the degree cap.
     /// `VectorDatabase._warn_if_selection_disabled` warns at exactly that
     /// threshold and `neighbour_selection_threshold_is_twice_m` measures it.
     ///
-    /// Two vendored parameters have no counterpart. `extend_candidates` and
-    /// `keep_pruned` are both false at every ZeusDB construction site: `new` and
-    /// `from_loaded_points` both set them false and nothing in the crate calls
-    /// either setter. The branches they guard are not ported, rather than ported
-    /// behind a flag nothing can set.
+    /// The candidates are the ones the traversal returned and nothing extends
+    /// them, and a pruned candidate is never added back to fill the list.
     ///
     /// Every distance this rule evaluates is between two stored points, and
     /// the distances to the query arrive already computed on the candidate
@@ -466,8 +441,8 @@ where
 
         if candidates.len() <= nb_neighbours_asked {
             while let Some(p) = candidates.pop() {
-                // See the note in `traverse.rs`: the sign half of this is
-                // dropped for `DotDist` and the NaN half is what it caught.
+                // See the note in `traverse.rs`: this tests for a NaN and not
+                // for a sign, since a `DotDist` distance can be negative.
                 assert!(!p.dist_to_ref.is_nan());
                 neighbours_vec.push(Entry {
                     dist: -p.dist_to_ref,
@@ -563,14 +538,10 @@ where
             self.bump_in_degree(target, layer as usize, 1);
         }
 
-        // Install site 2. The vendored line is a `clone_from` over whatever the
-        // list already held, and it decrements the inbound counter of every
-        // target it discards. On a sequential insert there is nothing to
-        // discard: the layers this loop touches are at or below the new point's
-        // level, install site 1 writes only above it, and the reverse update has
-        // not run yet. The vendored decrement loop exists for the parallel path,
-        // where another thread's reverse update can push into this list while
-        // the selection is still running. The assertion is what holds that.
+        // Install site 2. Each list it writes holds nothing yet: the layers
+        // this loop touches are at or below the new point's level, install
+        // site 1 writes only above it, and the reverse update has not run yet.
+        // The assertion is what holds that.
         let mut targets: Vec<u32> = Vec::new();
         for (layer, list) in &lists {
             assert_eq!(
@@ -589,31 +560,25 @@ where
         }
 
         // Install site 3, the reverse link update, with the guarded overflow
-        // pop. Patch 1 is the `layer` here: the link is filed at the layer being
-        // processed and not at the new point's own top level.
+        // pop. The link is filed at the layer being processed and not at the
+        // new point's own top level.
         //
-        // The vendored loop holds a read guard on the new point's own list for
-        // its whole length, which is sound because the one writer that could
-        // touch it is the branch this loop excludes. Reading the lists phase
-        // one chose is the same thing without the guard, since site 2 wrote
-        // exactly those lists and nothing this loop does writes back into
-        // them. The distance beside each entry is the one the traversal
-        // computed between the new point and that neighbour, which is what
-        // the vendored push stored in the neighbour's list and what places
-        // the reverse link in it.
+        // The loop reads the lists phase one chose, which are the lists site 2
+        // wrote, and nothing this loop does writes back into them. The
+        // distance beside each entry is the one the traversal computed between
+        // the new point and that neighbour, which is what places the reverse
+        // link in the neighbour's list.
         for (layer, list) in &lists {
             let layer = *layer;
             for entry in list {
                 let (target, dist) = (entry.target, entry.dist);
                 // A point is never its own neighbour on this path, since the
-                // traversal cannot reach a node nothing links to. The vendored
-                // guard is against deadlocking on its own lock.
+                // traversal cannot reach a node nothing links to.
                 if target == node {
                     continue;
                 }
                 // Nor can the new point already be in a neighbour's list, for
-                // the same reason. The vendored check is against another thread
-                // having pushed it.
+                // the same reason.
                 if self.list_names(target, layer, node) {
                     continue;
                 }
@@ -631,25 +596,24 @@ where
             }
         }
 
-        // The entry point check, which is the vendored `check_entry_point`. The
-        // comparison is strict, so the first node drawn at a level keeps the
-        // entry against every later node drawn at the same one.
+        // The entry point check. The comparison is strict, so the first node
+        // drawn at a level keeps the entry against every later node drawn at
+        // the same one.
         #[expect(clippy::cast_possible_truncation, reason = "a level, below LAYERS, 16")]
         if level as u8 > self.entry_level() {
             self.set_entry(node, level);
         }
     }
 
-    /// Patch 3. The single edge removal site.
+    /// The single edge removal site.
     ///
     /// The list is sorted ascending by distance to its owner, so the farthest
     /// entry is last. Walk from the farthest inward and remove the first entry
     /// whose target would still hold at least one inbound link at this layer
-    /// afterwards. If no candidate qualifies, remove the farthest, which is the
-    /// unmodified crate behaviour.
+    /// afterwards. If no candidate qualifies, remove the farthest.
     ///
     /// Reported by `layer_zero_in_degree`, which counts the orphans a build
-    /// leaves. The unmodified crate strands 24 of 5,000 points on that fixture.
+    /// leaves.
     fn guarded_pop(&mut self, node: u32, layer: usize) {
         let len = self.list_len(node, layer);
         let last = len - 1;
@@ -667,14 +631,13 @@ where
     }
 }
 
-/// The vendored `from_positive_binaryheap_to_negative_binary_heap`.
+/// The candidate heap `select_neighbours` pops from, built by walking the
+/// result heap's own backing array and pushing each entry negated.
 ///
-/// The candidate heap `select_neighbours` pops from is built by walking the
-/// result heap's own backing array and pushing each entry negated. The walk
-/// order is the array order rather than the sorted order, so the heap that
-/// comes out is a function of the heap that went in and not only of its
-/// contents. Reproducing the walk is what makes the two agree on which of two
-/// entries at an equal distance is popped first.
+/// The walk order is the array order rather than the sorted order, so the heap
+/// that comes out is a function of the heap that went in and not only of its
+/// contents, and that order decides which of two entries at an equal distance
+/// is popped first.
 fn negated(positive_heap: &BinaryHeap<OrderedNode>) -> BinaryHeap<OrderedNode> {
     let mut negative_heap = BinaryHeap::with_capacity(positive_heap.len());
     for p in positive_heap.iter() {

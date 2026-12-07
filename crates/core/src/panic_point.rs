@@ -22,7 +22,7 @@
 //!
 //! Nothing. The checks, the pause and the arming exist under the
 //! `pause-points` feature and in this crate's own tests, and every other
-//! build compiles [`panic_at`] to an empty function, so the wheel carries none
+//! build compiles `panic_at` to an empty function, so the wheel carries none
 //! of them. This crate's `test-support` feature turns `pause-points` on, and
 //! the index crate turns that on through its dev-dependency on this crate,
 //! which cargo applies to that crate's test targets alone. The binding's
@@ -39,8 +39,8 @@
 //! `pause_call`, and a thread holds one armed panic and one armed pause at
 //! most.
 
-/// Every point a test can panic or pause at, each named for the step it
-/// follows.
+/// Every point a test can panic at, and pause at besides a kill point and
+/// `pause_call`, each named for the step it follows or precedes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PanicPoint {
     /// After an insertion's first phase has planned the record against the
