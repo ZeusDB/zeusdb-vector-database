@@ -50,9 +50,7 @@ ROUNDS = 6
 
 # The sustained mixed workload. Its assertions are counts and known answers
 # rather than durations, and the writer is bounded by batches rather than by a
-# clock. Bounded by a clock, the eight readers had to be created and scheduled
-# inside the writer's window. On four cores they were not: every reader
-# returned nothing and the run failed with the index exactly right.
+# clock.
 SUSTAINED_ROUNDS = 40
 SUSTAINED_BASE = 800
 SUSTAINED_BATCH = 100
@@ -232,12 +230,9 @@ def test_concurrent_searches_match_single_threaded(build):
 def test_concurrent_quantized_queries_do_not_share_a_lookup_table():
     """Each quantized search carries its own ADC table.
 
-    The regression this pins is specific. The lookup table the quantized distance
-    reads used to live on the index, and a search set it, traversed, then cleared
-    it. Two searches overlapping would each overwrite the other's table and score
-    candidates against a query they were never given. An exclusive lock on the
-    graph was the only thing preventing that, so the table had to move before the
-    lock could be relaxed.
+    A lookup table the quantized distance reads, held on the index and set by
+    each search, would let two overlapping searches overwrite each other's
+    table and score candidates against a query they were never given.
 
     Every worker owns a different query and asserts against that query's own
     single threaded result, so a table belonging to another worker shows up as
@@ -274,8 +269,7 @@ def test_concurrent_searches_during_add_stay_correct(build):
     hold at every instant instead. Every returned id is one the index was given,
     no id repeats within a result, the result respects `top_k`, and the scores
     come back in non decreasing order. A search reading another query's state
-    produces scores that do not order and ids drawn from the wrong neighbourhood,
-    which is what this catches.
+    produces scores that do not order, which is what this catches.
     """
     index, ids = build()
     known = set(ids)
@@ -293,9 +287,7 @@ def test_concurrent_searches_during_add_stay_correct(build):
     writing = threading.Event()
     writing.set()
     # Every reader and the writer meet here before the first add, so the adds
-    # cannot all complete before a reader has been scheduled. On a machine
-    # where the writer wins the start, forty batches finished before the first
-    # search and the test failed for having proved nothing.
+    # cannot all complete before a reader has been scheduled.
     readers_up = threading.Barrier(THREADS + 1)
 
     def read(worker):
@@ -394,9 +386,7 @@ def test_sustained_mixed_workload_leaves_the_index_exact():
     record count must equal the base plus every id written. The readers and
     the writer meet at a barrier before the first batch and every reader runs
     a search before it reads the flag, so the count below is the reader count
-    on a machine of any speed. Bounded by a clock instead, the readers had to
-    be created and scheduled inside the writer's window, and on four cores
-    they were not.
+    on a machine of any speed.
     """
     dim = 32
     base = half_space(SUSTAINED_BASE, dim, seed=21, upper=False)
@@ -561,10 +551,12 @@ def test_training_completes_under_a_concurrent_search_load():
 # get_stats against concurrent mutation
 # ------------------------------------------------------------
 
-# get_stats takes every guard alone and in the declared order, so it holds no
-# guard while it waits for another, and it reads training_ids once. Each mode
-# below runs it beside one kind of mutation. "removal" runs on a trained index
-# beside adds and removals, which take the id store and then the index, and
+# get_stats takes its guards in the declared order and reads training_ids
+# once. Past the check of the positions a build with debug assertions makes
+# first, which holds the guards it reads together, it takes each guard alone,
+# so it holds none while it waits for another. Each mode below runs it beside
+# one kind of mutation. "removal" runs on a trained index beside adds and
+# removals, which take the id store and then the index, and
 # "training_collection" runs beside adds against an unreachable training_size,
 # which collect training ids. The lock rank registry of a build with debug
 # assertions refuses an inverted or repeated acquisition at once on every path
@@ -574,7 +566,7 @@ def test_training_completes_under_a_concurrent_search_load():
 # failure is a frozen interpreter, and no assertion can run inside a deadlocked
 # process. The parent's timeout is the detector, and its words name a hang.
 # The child churns until it has run for PROBE_CHURN_SECONDS and every count has
-# reached its target, so it does the same work on a machine of any speed.
+# reached its target, so it reaches every target on a machine of any speed.
 
 PROBE_CHURN_SECONDS = 8.0
 PROBE_TIMEOUT_S = 150.0
@@ -722,10 +714,10 @@ def test_get_stats_never_deadlocks_against_mutation(tmp_path, probe_mode):
 # The two live sets, read from outside the mutation lock
 # ============================================================================
 #
-# The dense index keeps a bitmap of the records it holds, which is what an
-# unfiltered traversal runs its predicate against, and the collection keeps the
-# same set in its id store. They are one set held twice, and `get_stats` checks
-# them against each other on a build with debug assertions.
+# The dense index keeps each position's node, with an empty marker for a
+# position that holds no record, and the collection keeps the same set in its
+# id store. They are one set held twice, and `get_stats` checks them against
+# each other on a build with debug assertions.
 #
 # The insertion writes both under one acquisition of its four write guards, and
 # the clear trades both under one acquisition, so a reader that takes no
@@ -1026,9 +1018,8 @@ def test_save_never_deadlocks_or_tears_against_mutation(tmp_path, probe_mode):
     snapshots = tmp_path / "snapshots"
     snapshots.mkdir()
     try:
-        # save() prints a progress banner carrying non-ASCII, and the default
-        # child encoding on Windows cannot decode it, so the stream is read as
-        # UTF-8 with replacement rather than left to the console codepage.
+        # The child's streams are written as UTF-8 and read as UTF-8 with
+        # replacement rather than left to the console codepage.
         child_env = dict(os.environ, PYTHONIOENCODING="utf-8")
         result = subprocess.run(
             [sys.executable, str(script), probe_mode,
@@ -1047,8 +1038,7 @@ def test_save_never_deadlocks_or_tears_against_mutation(tmp_path, probe_mode):
         )
     assert result.returncode == 0, result.stdout[-4000:] + result.stderr[-4000:]
 
-    # The counts are on the one line beginning OK, since save writes a banner
-    # to the same stream.
+    # The counts are on the one line beginning OK.
     summary = [line for line in result.stdout.splitlines() if line.startswith("OK ")]
     assert len(summary) == 1, result.stdout[-2000:]
     saves, adds, removes, searches = map(int, summary[0].split()[1:5])
@@ -1066,10 +1056,10 @@ def test_save_never_deadlocks_or_tears_against_mutation(tmp_path, probe_mode):
 # The columns and the bound, against a concurrent writer
 # ============================================================================
 #
-# Nothing above this line declares `indexed_fields`, so every probe in this file
-# ran against an index whose column store holds nothing and whose filtered
-# search takes the metadata walk. That put the whole column and bound machinery
-# outside the suite.
+# Nothing above this line declares `indexed_fields`, so every probe above runs
+# against an index whose column store holds nothing and whose filtered search
+# takes the metadata walk, and no probe above reaches the column and bound
+# machinery.
 #
 # A filtered search on a declared field takes the columns guard, and a second
 # acquisition of that guard on the same thread is the recursive acquisition the
@@ -1081,7 +1071,7 @@ def test_save_never_deadlocks_or_tears_against_mutation(tmp_path, probe_mode):
 # | Probe | Filter | What the search takes |
 # | --- | --- | --- |
 # | `declared` | every field declared | the exact bitmap, no metadata read |
-# | `bounded` | one declared, one not | the declared bound, then the metadata of what it names |
+# | `bounded` | one declared, one not | the declared bound, then the metadata of what it names, or the walk while the bound holds more than a third of the records |
 # | `undeclared` | no declared field | the warning path, then the whole metadata walk |
 # | `rebuild` | every field declared | the same as `declared`, while the graph is replaced under it |
 #
@@ -1151,8 +1141,10 @@ FILTERS = {
     # Selection::Exact. Both fields have a column, so the answer comes from the
     # bitmaps and no record's metadata is read to decide it.
     "declared": {"cat": "beta", "flag": True},
-    # Selection::Narrowed. `cat` bounds the candidates and `rank`, which has no
-    # column, decides among them.
+    # Selection::Narrowed while beta records are at most a third of those held,
+    # as over the seeds, and Selection::Whole while an add or a removal has
+    # left them above a third. `cat` bounds the candidates and `rank`, which
+    # has no column, decides among them.
     "bounded": {"cat": "beta", "rank": {"lt": 100}},
     # Selection::Whole. No field in the filter has a column, so this is the
     # warning path and the walk.
@@ -1234,8 +1226,9 @@ def add_loop():
 
 
 def remove_loop():
-    # `remove_point` writes the columns under the same guard that writes
-    # `vector_metadata`, so this is the write side of what the search reads.
+    # `remove_point` erases the record's columns and its `vector_metadata`
+    # under one acquisition of their write guards, so this is the write side
+    # of what the search reads.
     while not stop.is_set():
         with pending_lock:
             rid = pending.popleft() if pending else None

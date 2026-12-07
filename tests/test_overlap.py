@@ -194,7 +194,7 @@ def test_add_during_search_does_not_raise(build):
 
 
 def test_remove_metadata_and_compact_during_search_do_not_raise():
-    """The other three mutating methods take no exclusive borrow either.
+    """Three more mutating methods take no exclusive borrow either.
 
     `remove_point`, `add_metadata` and `compact` each run whole inside a
     search's call. Removal runs first so that `compact` has stranded nodes to

@@ -74,7 +74,8 @@
 //! reader settles what they say, and neither is ever handed to a collection
 //! as a mutation.
 //!
-//! Every kind but `Train` lays out the same at both journal versions.
+//! `Commit` and `Abort` are kinds of version 2 alone, and every other kind
+//! but `Train` lays out the same at both journal versions.
 //! [`Operation::decode`] reads a record of a journal of segments, at format
 //! version 2, and [`Operation::decode_legacy`] one of a journal held in one
 //! file, at format version 1. A version 2 `Train` record carries what the
@@ -89,13 +90,12 @@
 //!
 //! An insert is encoded twice over. [`Operation::encode`] takes a whole
 //! operation, which is what a caller holding one has. The insert path holds
-//! the record's parts borrowed and has not yet issued the record's internal
-//! id or drawn its level, so [`Operation::encode_insert`] encodes from the
-//! parts with both left at zero, the caller sizes the payload against the
-//! ceiling before it issues anything, and [`Operation::stamp_insert`] writes
-//! the two values in once they are known. The metadata is written with its
-//! keys in order either way, so the bytes do not depend on the order a hash
-//! map hands its entries out.
+//! the record's parts borrowed and sizes the record against the ceiling
+//! before it draws the record's level, so [`Operation::encode_insert`]
+//! encodes from the parts with the internal id and the level left at zero,
+//! and [`Operation::stamp_insert`] writes the two values in once they are
+//! known. The metadata is written with its keys in order either way, so the
+//! bytes do not depend on the order a hash map hands its entries out.
 
 use crate::error::Error;
 use crate::graph::dump::NB_LAYER_MAX;
@@ -172,7 +172,8 @@ pub enum Operation {
     /// one call's, made durable together.
     Commit { first: u64 },
     /// The records from `first` to this record's own sequence less one are
-    /// withdrawn, being a call whose commit failed.
+    /// withdrawn, being a call whose commit failed or one of whose records
+    /// could not be appended once its admission was over.
     Abort { first: u64, reason: AbortReason },
 }
 
@@ -184,7 +185,8 @@ pub enum Operation {
 pub enum AbortReason {
     /// The sync that was to make the call's records durable failed.
     SyncFailed = 1,
-    /// A write of the call's commit record failed.
+    /// A write of one of the call's records, its commit record among them,
+    /// failed.
     WriteFailed = 2,
 }
 
@@ -378,7 +380,7 @@ impl Operation {
     ///
     /// The bytes are what [`Operation::encode`] writes for the same insert,
     /// so a caller can size the record against the ceiling and refuse it
-    /// before the counter moves, then stamp and append the same buffer.
+    /// before the level is drawn, then stamp and append the same buffer.
     pub fn encode_insert(parts: &InsertParts<'_>, out: &mut Vec<u8>) {
         out.clear();
         // The keys in order, which is the order a `Map` holds them in, so
@@ -450,9 +452,9 @@ impl Operation {
         Self::decode_at(record, dim, file, false)
     }
 
-    /// Decode a record of a journal of format version 1, which releases
-    /// from 0.11.0 to 0.13.0 wrote. Every kind reads as at version 2 but
-    /// `Train`, which carries the stamp alone.
+    /// Decode a record of a journal of format version 1, the journal held in
+    /// one file. Every kind reads as at version 2 but `Train`, which carries
+    /// the stamp alone.
     pub fn decode_legacy(
         record: &JournalRecord<'_>,
         dim: usize,
@@ -509,9 +511,9 @@ fn put_json(out: &mut Vec<u8>, metadata: &Map<String, Value>) {
 /// An insert's parts, borrowed from the caller, so the insert path encodes
 /// its record without building an [`Operation`] from clones of the record.
 ///
-/// The internal id and the level are not here. They are issued after the
-/// record is encoded and sized, so [`Operation::encode_insert`] leaves both
-/// at zero and [`Operation::stamp_insert`] writes them once they are known.
+/// The internal id and the level are not here. The level is drawn after the
+/// record is sized, so [`Operation::encode_insert`] leaves both at zero and
+/// [`Operation::stamp_insert`] writes them once they are known.
 pub struct InsertParts<'a> {
     pub id: &'a str,
     pub vector: &'a [f32],
@@ -1954,8 +1956,8 @@ mod tests {
     }
 
     /// A removal encoded from the ids it names, borrowed, is the bytes the
-    /// operation encodes, for no id, one, and ids of every length the
-    /// journal takes, text that is not ASCII among them.
+    /// operation encodes, for no id, one, and three ids, one longer than 255
+    /// bytes and one that is not ASCII among them.
     #[test]
     fn a_removal_encoded_from_borrowed_ids_is_the_removals_encoding() {
         for ids in [
@@ -1979,7 +1981,8 @@ mod tests {
     /// encoder writes, for metadata of every kind a value takes, strings the
     /// encoder escapes at the most bytes a byte among them, numbers at their
     /// longest, nested arrays and maps, with and without a sparse half, and
-    /// it is within a few bytes a value of it where nothing is escaped.
+    /// it is less than 64 bytes above it for one short field where nothing
+    /// is escaped.
     #[test]
     fn the_size_bound_holds_every_insert_it_is_asked_about() {
         let metadatas: Vec<HashMap<String, Value>> = vec![

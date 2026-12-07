@@ -106,7 +106,7 @@ fn refuses_every_change(collection: &Collection, own: &Path, elsewhere: &Path, d
     assert!(collection.contains(&held));
 }
 
-/// R1. Each fixture opens read only through a medium that refuses writes,
+/// Each fixture opens read only through a medium that refuses writes,
 /// under both kinds, with every record it recorded. No file of the
 /// directory or its journal changes, and no lock file is created. Every
 /// change is refused, and the collection reports no journal. A save into
@@ -166,7 +166,7 @@ fn a_fixture_on_a_medium_that_refuses_writes_opens_read_only() {
     }
 }
 
-/// R2. A 5.0.0 journaled directory with a torn tail and a roll a crash
+/// A 5.0.0 journaled directory with a torn tail and a roll a crash
 /// interrupted opens read only with every committed record, and the torn
 /// tail and the torn segment are read around and left as they are.
 #[test]
@@ -226,9 +226,9 @@ fn a_journal_of_segments_with_a_torn_tail_and_a_torn_roll_opens_read_only() {
     unchanged(&files_under(&[&path, &journal]));
 }
 
-/// R3. The checkpoint alone of each fixture, and a directory with no
-/// journal, open on such a medium as they always have: nothing ties their
-/// collection to the directory, so it is not read only.
+/// The checkpoint alone of each fixture, and a directory with no journal,
+/// open on such a medium as on any other: nothing ties their collection to
+/// the directory, so it is not read only.
 #[test]
 fn a_checkpoint_alone_and_an_unjournaled_directory_open_as_they_always_have() {
     for name in FIXTURES {
@@ -420,7 +420,7 @@ impl Storage for Fails {
     }
 }
 
-/// R4. A failure of another kind at the load's first write refuses the
+/// A failure of another kind at the load's first write refuses the
 /// load rather than opening it read only, at the upgrade's probe. At the
 /// journal's last segment opened for writing it opens the load with that
 /// segment kept and counted, and the journal takes nothing until a
@@ -496,7 +496,7 @@ fn a_failure_that_is_not_a_refusal_of_writes_refuses_the_load() {
     }
 }
 
-/// R5. A writer holding the directory exclusive, here a journaled collection
+/// A writer holding the directory exclusive, here a journaled collection
 /// in this process, refuses a load through a medium that refuses writes with
 /// `CollectionLocked`, since the load still takes the shared lock it can.
 #[test]
@@ -521,7 +521,7 @@ fn a_held_directory_refuses_a_read_only_load() {
     assert_eq!(opened.len(), 0);
 }
 
-/// R6. On Linux and macOS, the real permissions: the folder holding a
+/// On Linux and macOS, the real permissions: the folder holding a
 /// fixture at mode 0555 and every file at 0444. Skipped where the process
 /// can write there regardless, which is a process running as root.
 #[cfg(unix)]
@@ -563,7 +563,7 @@ fn a_fixture_under_real_read_only_permissions_opens_read_only() {
     assert_eq!(after, before);
 }
 
-/// R7. A journal of format version 1 the system will not delete is left
+/// A journal of format version 1 the system will not delete is left
 /// with a warning once its upgrade has committed, and the next load that can
 /// delete it does, since the directory holds every record in it. The
 /// refusal is injected through the load's storage, under both kinds.
@@ -597,10 +597,10 @@ fn a_version_1_journal_the_system_will_not_delete_is_left_after_the_upgrade() {
     }
 }
 
-/// R7 on Windows, with the system's own refusal: the file held open by
-/// another handle that does not share deletion. The read-only attribute
-/// does not block a deletion through this toolchain's standard library,
-/// which ignores it.
+/// The test above on Windows, with the system's own refusal: the file held
+/// open by another handle that does not share deletion. The read-only
+/// attribute does not block a deletion through this toolchain's standard
+/// library, which ignores it.
 #[cfg(windows)]
 #[test]
 fn a_version_1_journal_held_open_on_windows_is_left_after_the_upgrade() {
@@ -637,7 +637,7 @@ fn aside_of(path: &Path) -> PathBuf {
     PathBuf::from(format!("{}.zdbold", path.display()))
 }
 
-/// R8. A directory a save killed between its two renames left only at
+/// A directory a save killed between its two renames left only at
 /// `<name>.zdbold` opens through a medium that refuses writes, under both
 /// kinds, read where it stands: nothing on the medium moves or changes and
 /// no lock file is created. A journaled one replays its journal in memory
@@ -725,9 +725,9 @@ fn a_directory_a_killed_save_left_aside_opens_where_it_stands_on_a_medium_that_r
     }
 }
 
-/// R8 on Linux and macOS, with the real permissions: the folder holding a
-/// fixture a killed save left at `<name>.zdbold`, at mode 0555 and every
-/// file at 0444. Skipped where the process can write there regardless,
+/// The test above on Linux and macOS, with the real permissions: the folder
+/// holding a fixture a killed save left at `<name>.zdbold`, at mode 0555 and
+/// every file at 0444. Skipped where the process can write there regardless,
 /// which is a process running as root.
 #[cfg(unix)]
 #[test]

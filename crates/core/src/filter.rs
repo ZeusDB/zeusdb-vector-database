@@ -3,21 +3,14 @@
 //! Two entry points. `compile_filter` turns the mapping a caller handed in into
 //! a [`Filter`] tree, rejecting everything the engine cannot evaluate before any
 //! record is examined, and `matches_filter` judges one record's metadata against
-//! that tree. Everything else below is reached only from those two.
+//! that tree. Beside them, the column store judges a column's values through
+//! `field_test_matches`, and `remove_where` and `count` ask
+//! [`Filter::matches_every_record`] of a tree.
 //!
-//! **The compile step is what makes evaluation total.** It used to be
-//! `validate_filter_conditions`, which walked the caller's map, proved that
-//! every operator name was one the dispatch knew, and then threw the walk away
-//! so that evaluation re-read the same map per record and re-matched the same
-//! operator strings. Four call sites carried a `debug_assert!` explaining why
-//! the error arm they were forced to write could not fire. The tree removes the
-//! arm rather than explaining it: an operator name is resolved once into [`Op`],
-//! a group's shape is checked once, and `matches_filter` returns `bool` because
-//! there is no longer anything for it to fail on.
-//!
-//! These were fifteen methods on the index type. Every one took `&self` and not one
-//! read a field of it, so they are free functions here, which is what they
-//! already were.
+//! **The compile step is what makes evaluation total.** An operator name is
+//! resolved once into [`Op`], a group's shape is checked once, and
+//! `matches_filter` returns `bool` because there is nothing left for it to
+//! fail on.
 
 use crate::error::Error;
 use serde_json::Value;
@@ -29,9 +22,10 @@ use std::collections::HashMap;
 /// Depth 1 is the mapping the caller passed. Each group adds one, so
 /// `{"$or": [{"$not": {"a": 1}}]}` is depth 3.
 ///
-/// The reason for a limit is not the stack. A filter ten groups deep has up to
-/// 2^10 leaves, which is past anything a person writes or an adapter generates
-/// from a query, so the number is chosen to be unreachable by accident and
+/// The reason for a limit is not the stack. A filter ten groups deep that
+/// branches in two at every group has 2^10 leaves, which is past anything a
+/// person writes or an adapter generates from a query, so the number is
+/// chosen to be unreachable by accident and
 /// stated rather than left open. A public API that accepts arbitrary user input
 /// should not have "as deep as you like" in its contract.
 ///
@@ -43,16 +37,17 @@ pub(crate) const MAX_FILTER_DEPTH: usize = 10;
 /// The three keys that name a group rather than a metadata field.
 ///
 /// **The `$` namespace is not reserved, these three names are.** A field called
-/// `$price` still filters, because reserving the prefix would break more
-/// filters today and break another one every time an operator is added. A field
-/// called `$or` no longer filters, and that is the whole cost of this form.
+/// `$price` filters, because reserving the prefix would break more filters and
+/// break another one every time an operator is added. A field called `$or` does
+/// not filter, and that is the whole cost of this form.
 const GROUP_AND: &str = "$and";
 const GROUP_OR: &str = "$or";
 const GROUP_NOT: &str = "$not";
 
 /// A JSON number as either an exact integer or a float. `serde_json` stores an
-/// integer and a float in different variants, and comparing those variants is
-/// what made 10 and 10.0 unequal under some operators and equal under others.
+/// integer and a float in different variants, and comparing those variants
+/// directly would make 10 and 10.0 unequal under some operators and equal
+/// under others.
 enum NumericValue {
     Integer(i128),
     Float(f64),
@@ -60,8 +55,8 @@ enum NumericValue {
 
 /// A compiled filter.
 ///
-/// `All` is the conjunction a mapping of fields has always meant, so a flat
-/// filter compiles to `All` over its fields and nothing else about it changes.
+/// `All` is the conjunction a mapping of fields means, so a flat filter
+/// compiles to `All` over its fields.
 /// `Any` and `Not` have no form in the flat language and are reachable only
 /// through `$or` and `$not`.
 // `Field` carries a `FieldTest` and `Presence` a `Presence`, both `pub(crate)`.
@@ -78,7 +73,7 @@ pub enum Filter {
         test: FieldTest,
     },
     /// A question about whether a field is there at all, rather than about the
-    /// value it holds. See [`Presence`].
+    /// value it holds. See `Presence`.
     Presence {
         name: String,
         want: Presence,
@@ -93,8 +88,8 @@ pub enum Filter {
 /// the absent case before any of them runs: a record that does not carry the
 /// field matches nothing, so `ne`, `nin` and `all` exclude it exactly as `eq`,
 /// `in` and `any` do. That rule is what makes the language coherent, and it is
-/// also what left absence with no way to say it. Until this existed the only
-/// spelling was `{"$not": {"field": {"all": []}}}`, which nobody finds.
+/// also what leaves absence with no value operator to say it: a spelling
+/// without these is `{"$not": {"field": {"all": []}}}`, which nobody finds.
 ///
 /// So these three are decided before the value is looked up rather than after,
 /// which is a different kind of question and gets a different node.
@@ -161,9 +156,10 @@ pub(crate) enum Op {
 /// Compile a caller's filter, rejecting anything the engine cannot evaluate.
 ///
 /// Everything that can go wrong with a filter goes wrong here, before any
-/// record is read: an operator name the dispatch does not know, a group whose
-/// value is not the shape that group takes, and a tree past
-/// [`MAX_FILTER_DEPTH`]. What comes back evaluates against every record without
+/// record is read: an operator name the dispatch does not know, a presence
+/// operator given anything but a boolean, a group whose value is not the
+/// shape that group takes, and a tree past `MAX_FILTER_DEPTH`. What comes
+/// back evaluates against every record without
 /// failing, which is why `matches_filter` has no error channel and the
 /// traversal predicate needs none either.
 pub fn compile_filter(filter: &HashMap<String, Value>) -> Result<Filter, Error> {
@@ -276,8 +272,8 @@ fn compile_field(name: &str, condition: &Value) -> Result<Filter, Error> {
             test: FieldTest::Operators(tests),
         });
     }
-    // An operator mapping is a conjunction of its entries, which is what the
-    // single `Field` node meant when it held all of them.
+    // An operator mapping is a conjunction of its entries, as the operators of
+    // one `Field` node are.
     Ok(if nodes.len() == 1 {
         nodes.pop().expect("just checked the length")
     } else {
@@ -298,8 +294,7 @@ fn presence_op(op: &str) -> Option<[Presence; 2]> {
 /// The boolean a presence operator takes, and nothing else
 ///
 /// A string or a number here is a filter that means nothing, and reading it as
-/// truthy would silently pick one of the two answers. The three operators are
-/// new, so refusing is free.
+/// truthy would silently pick one of the two answers.
 fn presence_target(name: &str, op: &str, target: &Value) -> Result<bool, Error> {
     target
         .as_bool()
@@ -312,8 +307,8 @@ fn presence_target(name: &str, op: &str, target: &Value) -> Result<bool, Error> 
 
 /// An operator name as an [`Op`].
 ///
-/// The message names the operator and nothing else, which is what it said
-/// before this became a compile step and is what the README quotes.
+/// The message names the operator and nothing else, which is what the README
+/// quotes.
 fn parse_op(op: &str) -> Result<Op, Error> {
     Ok(match op {
         "eq" => Op::Eq,
@@ -347,9 +342,9 @@ fn check_depth(key: &str, depth: usize) -> Result<(), Error> {
 /// The error a reserved key carrying the wrong shape raises.
 ///
 /// This is also the error a user with a metadata field named `$or` sees, and it
-/// is why the collision is loud. Their filter stops working, which is the cost
-/// of the reservation, but it stops working with a message that names the key
-/// rather than by quietly selecting the wrong records.
+/// is why the collision is loud. Their filter fails, which is the cost of the
+/// reservation, but it fails with a message that names the key rather than by
+/// quietly selecting the wrong records.
 fn reserved_key_error(key: &str, condition: &Value) -> Error {
     let shape = if key == GROUP_NOT {
         "one filter, for example {\"$not\": {\"lang\": \"en\"}}"
@@ -441,11 +436,11 @@ impl Filter {
     /// Whether this admits every record whatever its metadata, decided from the
     /// tree's shape alone.
     ///
-    /// It exists for `remove_where`, which refuses a filter that would delete
-    /// the whole index. Testing the caller's mapping for emptiness was enough
-    /// while `{}` was the only way to write "everything"; `{"$and": []}` and
-    /// `{"$not": {"$or": []}}` are two more, so the question is now asked of the
-    /// tree.
+    /// `remove_where` refuses a filter this answers true for, since it would
+    /// delete the whole index, and `count` answers such a filter with the
+    /// record count. `{}`, `{"$and": []}` and `{"$not": {"$or": []}}` all write
+    /// "everything", so the question is asked of the tree rather than of the
+    /// caller's mapping.
     ///
     /// A field test never admits a record that lacks the field, so no leaf is
     /// unconditional and the recursion bottoms out at `false`.
@@ -498,8 +493,9 @@ impl Filter {
 /// them would mean `{"tag": {"ne": "x"}}` and `{"tag": {"nin": ["x"]}}` return
 /// different record sets while meaning the same thing.
 ///
-/// What it costs is that "the field is absent" has no operator that expresses
-/// it. `$not` expresses it instead, without touching this rule:
+/// What it costs is that "the field is absent" has no value operator that
+/// expresses it. The presence operators `exists` and `is_missing` express it,
+/// and so does `$not`, without touching this rule:
 /// `{"tag": {"all": []}}` is the empty conjunction and so holds for every value
 /// the field can carry, which makes it "the field is present", and
 /// `{"$not": {"tag": {"all": []}}}` is its complement.
@@ -611,7 +607,7 @@ fn numeric_value(number: &serde_json::Number) -> Option<NumericValue> {
 /// exactly, and a fraction that breaks the tie when the integer parts are
 /// equal. A float outside the `i128` range saturates on conversion, and
 /// the comparison still lands on the correct side because every integer
-/// reaching this point fits in a `u64`.
+/// reaching this point lies within `i64::MIN ..= u64::MAX`.
 fn compare_integer_to_float(integer: i128, float: f64) -> Option<CmpOrdering> {
     if float.is_nan() {
         return None;
@@ -679,7 +675,7 @@ fn value_in_array(field: &Value, target: &Value) -> bool {
 ///
 /// `contains` asks whether an array field holds one named value, and a field
 /// maps to one condition mapping which cannot carry an operator twice, so
-/// asking whether it holds any of several needed an operator of its own. A
+/// one mapping cannot ask with `contains` whether it holds any of several. A
 /// non-array field is compared as a single element, which makes this the
 /// array-valued generalisation of `in` and keeps the two agreeing on a scalar
 /// field.
@@ -699,8 +695,8 @@ fn value_intersects_any(field: &Value, target: &Value) -> bool {
 /// Whether an array field holds every element of the target array.
 ///
 /// A field maps to one condition mapping, and a condition mapping cannot carry
-/// the same operator twice, so a conjunction of `contains` over one field had no
-/// syntax. This is that conjunction.
+/// the same operator twice, so one mapping cannot hold a conjunction of
+/// `contains` over one field. This is that conjunction.
 ///
 /// An empty target array matches every record that carries the field, which is
 /// what an empty conjunction is and agrees with `{"$and": []}`. It is the only
@@ -725,7 +721,7 @@ fn value_contains_all(field: &Value, target: &Value) -> bool {
 /// # What is under test
 ///
 /// Every filter comparison between an integer and a float goes through
-/// [`compare_integer_to_float`], and it had no test at all. It saturates an
+/// [`compare_integer_to_float`]. It saturates an
 /// `i128` out of an `f64` and breaks the tie on the fraction, which are two
 /// places an ordering can be wrong without any caller noticing: a filter does
 /// not report a comparison, it reports a page.
@@ -752,7 +748,7 @@ fn value_contains_all(field: &Value, target: &Value) -> bool {
 ///
 /// # The budget and the deeper run
 ///
-/// The randomised property runs [`CASES`] pairs and costs milliseconds.
+/// The randomised property runs [`CASES`] pairs.
 /// `ZEUSDB_ORDER_CASES` raises it for a soak by hand and is absent in CI, which
 /// is what `ZEUSDB_FUZZ_CASES` does for the dump fuzzer.
 #[cfg(test)]
@@ -763,11 +759,8 @@ mod order_tests {
 
     /// Randomised pairs the committed test draws.
     ///
-    /// A budget rather than a target. Measured on the machine it was written
-    /// on, five million pairs cost 0.25 s in a debug build, so this is under
-    /// a tenth of a second against a `cargo test` that already takes minutes.
-    /// The deep runs are the soak: `ZEUSDB_ORDER_CASES=200000000` is ten
-    /// seconds and found nothing.
+    /// A budget rather than a target. The deep runs are the soak, through
+    /// `ZEUSDB_ORDER_CASES`.
     const CASES: usize = 2_000_000;
 
     /// splitmix64, matching `graph::fuzz`. The crate's seeded generator is
@@ -973,7 +966,7 @@ mod order_tests {
 
     /// Floats a uniform bit pattern almost never produces.
     ///
-    /// A random 64-bit pattern is NaN about one time in a thousand and lands
+    /// A random 64-bit pattern is NaN about one time in two thousand and lands
     /// on a power of two never, so the shapes the function actually branches
     /// on have to be drawn deliberately.
     /// [`the_random_pairs_reach_every_shape_the_function_branches_on`] is what

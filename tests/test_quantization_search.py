@@ -29,15 +29,14 @@ def crossover_pair():
 
     3,000 records of dimension 1536, which is below the crossover where a
     reranked quantized search stops being faster than an unquantized one. The
-    two tests below assert the two properties the defaults are chosen to hold
-    there, being recall and query time, and they share the build because
-    building it twice would double what the suite pays for them.
+    two tests below hold the two properties the defaults are chosen to hold
+    there, recall, which the first asserts, and query time, which the second
+    reports, and they share the build because building it twice would double
+    what the suite pays for them.
 
     The dimension is high because the margin depends on it. A quantized
     traversal replaces a distance over dim floats with one over subvectors
-    bytes, so the wider the vector the more it saves, and at dim 128 with 8,000
-    records the reranked search is 1.39 times an unquantized one where at dim
-    1536 with 3,000 it is 0.73 times.
+    bytes, so the wider the vector the more it saves.
     """
     dim, records, queries = CROSSOVER_DIM, CROSSOVER_RECORDS, 60
 
@@ -71,11 +70,10 @@ def crossover_pair():
 def test_default_fetch_holds_recall_below_the_crossover(crossover_pair):
     """The defaults return almost the page an unquantized index returns.
 
-    Below 12,500 records at top_k 10 the fetch is the floor of 250 candidates.
-    What that has to reach is the group of records the codes cannot tell apart
-    from the query, which on clustered data is the query's own cluster. This
-    fixture puts 60 records in a cluster, so the floor covers it several times
-    over, and recall measures at 1.0000 here.
+    At top_k 10 the fetch is at least the floor of 250 candidates. What that
+    has to reach is the group of records the codes cannot tell apart from the
+    query, which on clustered data is the query's own cluster. This fixture
+    puts 60 records in a cluster, so the floor covers it several times over.
 
     The bound is set below the level this fixture measures, because nothing
     holds a quantized recall figure identical across platforms.
@@ -105,23 +103,18 @@ def test_default_quantized_search_is_not_slower_below_the_crossover(crossover_pa
     unquantized one costs time proportional to its logarithm, and the two cross
     once.
 
-    The ratio is reported rather than asserted. A quiet machine measures 0.761
-    to 0.975 here and a shared runner has read 1.506 and 1.961, so a bound on it
-    is a statement about the runner rather than about the fetch. What a bound
-    would have protected, the fetch growing until a quantized search costs a
-    multiple of an unquantized one, is pinned without a clock by the
-    rerank_default_fetch assertions in this file.
+    The ratio is reported rather than asserted, because it moves with the
+    machine, so a bound on it is a statement about the runner rather than about
+    the fetch. What a bound would have protected, the fetch growing until a
+    quantized search costs a multiple of an unquantized one, is pinned without
+    a clock by the rerank_default_fetch assertions in this file.
 
     Timed round robin, one query to each index in turn, so a load spike lands on
     both rather than on whichever ran second, and compared on the median rather
     than the mean for the same reason.
 
-    Where the two cross depends on the data as well as the record count. On
-    clustered vectors of dim 768 it is between 10,000 and 15,000 records. On an
-    anisotropic corpus that resembles real embeddings a reranked quantized
-    search already reads 1.80 times an unquantized one at 10,000 records,
-    because the unquantized search converges faster there while the fetch does
-    not shrink. This fixture is clustered and sits below both.
+    Where the two cross depends on the data as well as the record count, and
+    this fixture is clustered.
     """
     pair = crossover_pair
     queries = pair["queries"]
@@ -147,7 +140,7 @@ def test_default_quantized_search_is_not_slower_below_the_crossover(crossover_pa
 
 
 # ------------------------------------------------------------
-# Tests 119 and 120: recall where the corpus term sets the fetch
+# Tests 119 and 120: recall at 25,000 records under the calibrated fetch
 # ------------------------------------------------------------
 CORPUS_TERM_DIM = 256
 CORPUS_TERM_RECORDS = 25000
@@ -155,20 +148,16 @@ CORPUS_TERM_RECORDS = 25000
 
 @pytest.fixture(scope="module", params=[50, 200], ids=["coarse", "fine"])
 def corpus_term_index(request):
-    """A quantized index at a size where the corpus term sets the fetch.
+    """A quantized index at 25,000 records, whose fetch the calibration sets.
 
-    The floor of 250 candidates governs up to 12,500 records at top_k 10, so
-    25,000 records puts the corpus term in charge at 500 candidates. The two
-    parameters are two cluster structures over the same record count, because
-    what a fetch has to reach is the size of the group the codes cannot
-    separate and on clustered data that is the cluster. 50 clusters puts 500
-    records in one and 200 clusters puts 125, and the default has to hold
-    recall on both.
-
-    Measured at dim 768 over 100 queries, the 90th percentile depth of the
-    deepest true neighbour is 469 at 50 clusters and 461 at 200 clusters over
-    100,000 records, which is the same 500 records to a cluster. Recall at the
-    default measures 1.0000 on both.
+    Training calibrates the rerank fetch on its own sample and the search
+    scales that measurement to the live record count, so the corpus term,
+    which an index with no calibration takes above 12,500 records at top_k
+    10, does not set the fetch here. The two parameters are two cluster
+    structures over the same record count, because what a fetch has to reach
+    is the size of the group the codes cannot separate and on clustered data
+    that is the cluster. 50 clusters puts 500 records in one and 200 clusters
+    puts 125, and the default has to hold recall on both.
     """
     clusters = request.param
     dim, records, queries = CORPUS_TERM_DIM, CORPUS_TERM_RECORDS, 60
@@ -201,13 +190,12 @@ def corpus_term_index(request):
 
 
 def test_default_fetch_holds_recall_where_the_corpus_term_governs(corpus_term_index):
-    """The defaults hold recall at a size the floor does not reach.
+    """The defaults hold recall at 25,000 records.
 
     Both cluster structures are covered because the required depth is set by
-    the data rather than by the record count. The default fetch of 500
-    candidates covers a 500 record cluster once and a 125 record cluster four
-    times, so the coarse parameter is the binding one and the fine one has
-    margin.
+    the data rather than by the record count. A coarse cluster holds four times
+    the records of a fine one, so the coarse parameter is the binding one and
+    the fine one has margin.
 
     The bound sits below the measured level because nothing holds a quantized
     recall figure identical across platforms.
@@ -366,7 +354,7 @@ def test_an_explicit_rerank_factor_is_not_held_under_the_ceiling(calibrated_inde
 
 
 def test_the_calibrated_fetch_holds_recall(calibrated_index):
-    """The page the calibrated default returns is the page exact search returns.
+    """The calibrated default returns almost the page exact search returns.
 
     The bound sits below the level the calibration targets because nothing
     holds a quantized recall figure identical across platforms.
@@ -391,7 +379,7 @@ def test_an_explicit_rerank_overrides_the_calibration(calibrated_index):
 
     A factor of 1 fetches ten candidates at top_k 10, which is far below the
     calibrated fetch, so the page it returns is measurably worse. Zero returns
-    the ADC ordering, which is worse still.
+    the ADC ordering, which is also worse than the calibrated page.
     """
     case = calibrated_index
     index, ids, data = case["index"], case["ids"], case["data"]
@@ -435,9 +423,8 @@ def test_an_untrained_index_reports_no_calibration():
     assert "rerank_calibration_fetch" not in stats
 
     # An untrained index searches its raw graph and reranks nothing, so a
-    # search at top_k=10 fetches 10 and the stat says so. It used to report
-    # the fallback of 250, which no search on this index performed. The
-    # fallback itself is pinned on a trained index without a calibration in
+    # search at top_k=10 fetches 10 and the stat says so. The fallback of 250
+    # is pinned on a trained index without a calibration in
     # test_an_index_saved_without_a_calibration_loads_and_uses_the_fallback.
     assert int(stats["rerank_default_fetch"]) == 10
 
@@ -451,8 +438,7 @@ def test_quantized_only_is_not_calibrated():
     stats = index.get_stats()
     assert stats["rerank_calibrated"] == "false"
     assert "rerank_calibration_ms" not in stats
-    # It fetches the page and nothing more, and reports exactly that rather
-    # than the 2 percent fallback it used to report and never fetched.
+    # It fetches the page and nothing more, and reports exactly that.
     assert int(stats["rerank_default_fetch"]) == 10
 
 
@@ -474,11 +460,11 @@ def test_the_calibration_survives_a_save_and_load(tmp_path, calibrated_index):
 
 def test_an_index_saved_without_a_calibration_loads_and_uses_the_fallback(
         tmp_path, calibrated_index):
-    """A directory written before the calibration existed still opens.
+    """A directory whose quantization.json holds no calibration opens.
 
-    quantization.json gained one field. Removing it reproduces a directory
-    written by an earlier build, which has to load, search, and take the corpus
-    term the way that build did.
+    Removing the rerank_calibration field from a save gives such a directory,
+    which has to load, search, and take the fetch an index with no calibration
+    takes.
     """
     import json
 
@@ -576,7 +562,7 @@ def test_the_calibration_reports_the_pages_it_fitted(calibrated_index):
 #
 # Fifty Gaussian clusters over 8,000 records put a whole page of 100 inside one
 # cluster of 160, and a fetch sized for a page of ten already covers that
-# cluster, so recall at 100 reads 1.0000 either way and the corpus cannot tell
+# cluster, so recall at 100 is the same either way and the corpus cannot tell
 # the two behaviours apart. This one has no cluster structure and a power law
 # covariance spectrum, which is the model this project uses for embedding-like
 # data, and on it the hundredth true neighbour really does sit deeper than the
@@ -649,10 +635,10 @@ def test_the_default_fetch_scales_with_the_requested_page(page_index):
 def test_recall_at_a_hundred_clears_the_bound_the_old_fetch_missed(page_index):
     """Recall at a page of 100, against a bound the page of ten fetch fails.
 
-    The fetch used to be measured for a page of ten and applied at every page,
-    so a search at `top_k=100` paid for a hundred results with a fetch sized for
-    ten. The bound below is what the page term buys and it is chosen so that the
-    old behaviour, reproduced in the second arm, does not reach it.
+    A fetch sized for a page of ten, applied at `top_k=100`, pays for a hundred
+    results with a fetch sized for ten. The bound below is what the page term
+    buys and it is chosen so that a fetch sized for ten, reproduced in the
+    second arm, does not reach it.
 
     The second arm names `ef_search`. An unset one resolves to `max(2 * top_k,
     100)` and the crate then raises the traversal to the candidate count, so
@@ -675,11 +661,11 @@ def test_recall_at_a_hundred_clears_the_bound_the_old_fetch_missed(page_index):
 
 
 def test_recall_at_ten_is_untouched_by_the_page_term(calibrated_index):
-    """The reference page asks for exactly what it asked for before.
+    """The reference page asks for what it would with no page term.
 
     This is the whole guarantee. The page ratio is one at the reference page
     whatever the exponent is, so the fetch, the candidate set and the page are
-    identical to the ones the calibration shipped without a page term.
+    the ones the calibration gives with no page term.
     """
     case = calibrated_index
     index, data, ids = case["index"], case["data"], case["ids"]
@@ -717,12 +703,11 @@ def test_the_page_term_survives_a_save_and_load(tmp_path, calibrated_index):
 
 def test_an_index_calibrated_without_a_page_term_takes_the_default(
         tmp_path, calibrated_index):
-    """A directory written before the page term still opens and still deepens.
+    """A directory whose calibration holds no page term opens and deepens.
 
-    quantization.json gained two fields inside the calibration. Removing them
-    reproduces a directory written by the previous build, which has to load,
-    keep its record scaling, and fall back to the shipped page exponent rather
-    than to no page term at all.
+    Removing page_fetches and page_exponent from a save's calibration gives
+    such a directory, which has to load, keep its record scaling, and fall back
+    to the default page exponent rather than to no page term at all.
     """
     import json
 
@@ -809,24 +794,14 @@ def test_the_calibration_holds_recall_on_records_that_arrive_in_order():
 
 
 # ------------------------------------------------------------
-# Test 119: the low dimension warning
+# Test 119: no creation warning claims a saving for quantized_with_raw
 # ------------------------------------------------------------
 def test_no_creation_warning_claims_a_saving_for_quantized_with_raw():
     """Nothing create() says credits quantized_with_raw with saving memory.
 
-    Two warnings used to. The low dimension warning quoted a modelled share and
-    a five dimension table, all of it measured while an unquantized index held
-    every vector twice, and the break even warning named a record count above
-    which the mode started saving. There is one copy of a raw vector now, held
-    in a store the graph is handed, so the mode adds two codes and two tables to
-    what an unquantized index holds and takes nothing away. Measured resident on
-    50,000 real embeddings, it holds 1.08 times an unquantized index at dim 1536
-    and 1.14 times at dim 128.
-
-    The low dimension warning is gone rather than corrected. Its gate needed the
-    graph's neighbour lists in the denominator, and those measured 823 bytes a
-    record on sift-128 against 1,152 on dbpedia-openai at the same record count
-    and the same degree, so no constant fits them.
+    A raw vector has one copy, held in a store the graph is handed, so the mode
+    adds the codes and the quantizer's tables to what an unquantized index
+    holds and takes nothing away.
     """
     vdb = VectorDatabase()
     forbidden = ("less memory than an unquantized index",
@@ -849,7 +824,7 @@ def test_no_creation_warning_claims_a_saving_for_quantized_with_raw():
                     if "is the accuracy mode rather than the memory mode" in m], (
                 f"dim {dim}, expected_size {declared}: the mode warning is missing")
 
-    # The removed model is gone from the class rather than merely unused.
+    # The class carries no saving model for the mode, not even an unused one.
     assert not hasattr(vdb, "_memory_saving_share")
     assert not hasattr(vdb, "MEASURED_RECORD_OVERHEAD_BYTES")
     assert not hasattr(vdb, "QUANTIZATION_REPAYS_SAVING_SHARE")
@@ -858,13 +833,10 @@ def test_no_creation_warning_claims_a_saving_for_quantized_with_raw():
 def test_every_creation_warning_names_the_callers_own_line():
     """A UserWarning points at the create() the caller wrote.
 
-    Every quantization warning carried stacklevel=2 and none of them reached
-    the caller. The mode warning is raised inside
-    `_validate_quantization_config`, so 2 named `create`'s own body, and the
-    four in `_check_memory_usage` are a frame deeper still, so 2 named the line
-    inside `_validate_quantization_config` that calls it. A warning attributed
-    to library internals tells a caller nothing about which of their calls
-    caused it. `_warn_if_selection_disabled` had this right already.
+    The mode warning is raised inside `_validate_quantization_config` and the
+    four in `_check_memory_usage` a frame deeper still, so each carries the
+    stacklevel that reaches the caller's line. A warning attributed to library
+    internals tells a caller nothing about which of their calls caused it.
     """
     vdb = VectorDatabase()
     with warnings.catch_warnings(record=True) as caught:
@@ -894,18 +866,14 @@ def test_every_creation_warning_names_the_callers_own_line():
 
 
 def test_the_break_even_counts_both_codes_and_both_tables():
-    """The one surviving memory model, checked against its own arithmetic.
+    """The memory model, checked against its own arithmetic.
 
     It needs no fitted constant. The fixed bytes are the codebook and the
     centroid distance table, both exact from dim, subvectors and bits, and the
     per record saving is the vector less the two codes that replace it.
 
     It counts the codes and the tables and nothing else, so it names a record
-    count at or below the true one. Measured resident against the same three
-    terms, the unmodelled remainder came to 135 bytes a record on sift-128 at
-    50,000 records, 327 on dbpedia-openai at 50,000 and 851 on dbpedia-openai
-    at 12,500, all of them positive, so the true crossing is above this figure
-    rather than below it.
+    count at or below the true one.
     """
     vdb = VectorDatabase()
 
@@ -935,7 +903,8 @@ def test_the_break_even_counts_both_codes_and_both_tables():
 # Training reproducibility. The trainer draws under a fixed seed, the level
 # generator draws under a fixed seed, and the training rebuild inserts in
 # internal id order, so building twice on identical data is building the same
-# index. Each check would fail on the unseeded trainer on every run.
+# index. Each check on identical data would fail on a trainer that draws
+# without a seed, on every run.
 # ------------------------------------------------------------
 
 def _repro_corpus(seed):
@@ -1029,13 +998,14 @@ def _pq_index(space, storage_mode, corpus, subvectors=8, metadatas=None):
 
 
 def test_quantized_l2_reports_the_same_scale_as_raw_l2():
-    """The property the square root restores.
+    """The property the square root keeps.
 
     `DistPQ::eval` sums a table of squared L2 distances and takes no root,
-    while `L2Dist` does, so one index reported two scales. A quantized score is
-    a distance to the record's reconstruction rather than to the vector that was
-    inserted, so it does not equal the raw score; what it must do is live on the
-    same scale, which a squared quantity does not.
+    while `L2Dist` does, so the index roots a product quantized l2 page to keep
+    one index on one scale. A quantized score is a distance to the record's
+    reconstruction rather than to the vector that was inserted, so it does not
+    equal the raw score; what it must do is live on the same scale, which a
+    squared quantity does not.
     """
     corpus = _pq_corpus()
     # Held out rather than a corpus member, so neither page's top score is the
@@ -1062,17 +1032,17 @@ def test_quantized_l2_reports_the_same_scale_as_raw_l2():
         )
 
     # And the two pages are within a factor of each other rather than a square
-    # apart. Before the root the quantized top score was 159.416 where the scan
-    # reported 12.626 on one index.
+    # apart.
     assert 0.2 <= q_page[0]["score"] / raw_page[0]["score"] <= 5.0
 
 
 def test_one_l2_index_reports_one_scale_whatever_the_filter():
     """The traversal and the exact scan a narrow filter takes must agree.
 
-    The scan scores with `raw_distance_fn`, which roots, and the traversal
-    scores with the ADC sum, which did not. Which number a caller saw therefore
-    depended on how selective their filter was.
+    On an index that keeps codes alone, both score a record by its codes
+    through the graph's own kernel and both root a product quantized l2 score,
+    so the number a caller sees does not depend on how selective their filter
+    is.
     """
     corpus = _pq_corpus()
     metadatas = [{"tag": "rare" if i < 30 else "common"} for i in range(len(corpus))]
@@ -1165,17 +1135,15 @@ def _measure_recall(index, corpus, queries, truth, k, rerank=None):
 
 
 # space, storage mode, rerank, floor. The floors are what this configuration
-# measured on this corpus, less a margin, and not a figure anyone hoped for.
+# reaches on this corpus, less a margin, and not a figure anyone hoped for.
 # Corpus: 3,000 Gaussian records of dimension 32, subvectors 8, bits 8,
 # training_size 1,000, 40 queries drawn from the corpus, ef_search 200,
-# top_k 10. Measured: cosine 1.0000 / 0.6425 / 1.0000 / 0.6425, l2 1.0000 /
-# 0.5800 / 1.0000 / 0.5800, l1 raw 1.0000, dot raw 1.0000.
+# top_k 10.
 #
-# The two quantized cosine rows measured 0.6175 while the scorer ranked by
-# squared L2 to the reconstruction and 0.6425 since it ranks by cosine. The
-# floors below are not set between those two, because a floor that tight would
-# fail on float differences that are not a regression. What catches a return to
-# the old ordering is
+# No floor is set tight enough to tell a quantized cosine scorer ranking by
+# cosine from one ranking by squared L2 to the reconstruction, because a
+# floor that tight would fail on float differences that are not a regression.
+# What catches the squared L2 ordering is
 # `test_quantized_cosine_reports_the_cosine_distance_to_the_reconstruction`
 # and `test_quantized_cosine_ranks_by_cosine_and_not_by_squared_l2`, which pin
 # the scorer against the reconstructions themselves. These catch a collapse.
@@ -1195,11 +1163,12 @@ _RECALL_FLOORS = [
 
 @pytest.mark.parametrize("space,storage_mode,rerank,floor", _RECALL_FLOORS)
 def test_recall_against_an_exact_ranking(space, storage_mode, rerank, floor):
-    """Every metric and storage mode that survives, held to what it measured.
+    """Every metric and product quantized storage mode, held to its floor.
 
-    `l1` appears unquantized only, because `create()` refuses the quantized
-    pair. A quantized graph ranks by squared L2 whatever the space, and squared
-    L2 does not order the same points L1 does.
+    `l1` and `dot` appear unquantized only, because `create()` refuses each
+    quantized pair. A quantized l1 graph would rank by squared L2, which does
+    not order the same points L1 does, and the codebook is fitted by squared
+    L2 and cannot rank by the inner product.
     """
     corpus = _floor_corpus()
     queries = corpus[:_FLOOR_NQ]
@@ -1250,7 +1219,6 @@ def test_candidate_recall_is_measured_before_rerank():
     candidates = _measure_recall(index, corpus, queries, truth, _FLOOR_K, rerank=0)
     reranked = _measure_recall(index, corpus, queries, truth, _FLOOR_K)
 
-    # Measured 0.5800 and 1.0000 on this corpus.
     assert candidates >= 0.52, f"candidate recall {candidates:.4f} below its floor"
     assert reranked >= 0.99, f"reranked recall {reranked:.4f} below its floor"
     assert reranked - candidates >= 0.15, (
@@ -1295,11 +1263,10 @@ def _reconstructions(index, ids):
 def test_quantized_cosine_reports_the_cosine_distance_to_the_reconstruction():
     """The score is on the scale a raw cosine index reports.
 
-    A quantized graph sums a table of squared L2 distances, and under cosine
-    that is `1 + norm(c)^2 - 2 dot(q, c)` against a reconstruction whose norm is
-    not one. It used to be reported as it stood, which ran at about 1.86 times
-    the cosine distance on 25,000 dbpedia records and could not be converted by
-    the caller, because the conversion needs that record's own `norm(c)`.
+    Under cosine the ADC sum of squared L2 distances is
+    `1 + norm(c)^2 - 2 dot(q, c)` against a reconstruction whose norm is not
+    one, and a caller cannot convert it, because the conversion needs that
+    record's own `norm(c)`.
 
     `DistPQ` under `PqMetric::Cosine` does the conversion inside the scorer,
     where `norm(c)` is available as a sum over the codes.
@@ -1325,8 +1292,8 @@ def test_quantized_cosine_ranks_by_cosine_and_not_by_squared_l2():
 
     Squared L2 to the reconstruction carries `norm(c)^2`, which varies from
     record to record, so it is not a monotone function of the cosine distance
-    and the two do not rank the same records the same way. That is why the score
-    could not be converted on the page and the scorer had to move.
+    and the two do not rank the same records the same way. That is why the
+    conversion is made inside the scorer rather than on the page.
     """
     corpus = _pq_corpus(n=3000, dim=32)
     index = _pq_index("cosine", "quantized_only", corpus)
@@ -1358,13 +1325,9 @@ def test_quantized_cosine_ranks_by_cosine_and_not_by_squared_l2():
 def test_one_cosine_index_reports_one_scale_whatever_the_filter():
     """The traversal and the exact scan a narrow filter takes must agree.
 
-    The scan scores a reconstruction with the space's raw distance, and
-    `CosineDist` is `1 - dot` on a pair assumed to be unit. A reconstruction is
-    not unit, so the scan answered a third quantity, neither the squared L2 the
-    traversal returned nor the cosine distance either of them should have. On
-    25,000 dbpedia records one record read 0.19678 from the traversal and
-    0.19118 from the scan against a true cosine distance of 0.10381, and the
-    gap between the two paths ran with the distance rather than being constant.
+    On an index that keeps codes alone, the scan scores each record by its
+    codes through the graph's own kernel, as the traversal does, so both paths
+    give a record the cosine distance to its reconstruction.
     """
     corpus = _pq_corpus(n=3000, dim=32)
     metadatas = [{"tag": "rare" if i < 30 else "common"} for i in range(len(corpus))]
@@ -1491,8 +1454,7 @@ def test_a_quantized_cosine_page_survives_a_save_and_load(storage_mode, tmp_path
 
     The metric is chosen from the space at `create()` and from the dump's own
     discriminant at load, so a saved directory scores the way the graph inside
-    it was wired. Nothing about the format moved, so the codebook, the codes and
-    the graph are the same bytes as before.
+    it was wired.
     """
     corpus = _pq_corpus(n=3000, dim=32)
     query = np.random.default_rng(81).normal(size=corpus.shape[1]).astype(np.float32)

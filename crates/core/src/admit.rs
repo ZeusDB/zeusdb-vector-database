@@ -2,16 +2,16 @@
 //!
 //! A search is asked under an [`Admit`] set, which says which records it may
 //! return. The collection builds one from the live set, from a filter's
-//! bitmap, from a previous arm's page, or from a conjunction of those, and
-//! the index it hands it to never sees a metadata store or a column.
+//! bitmap, from the positions a filter's walk matched, from a predicate over
+//! metadata, or from a filter's bound conjoined with that predicate, and the
+//! index it hands it to never sees a metadata store or a column.
 //!
 //! # Two doors, so the hot loop pays for neither
 //!
 //! `admits` is one indirect call per candidate, which a graph traversal asks
-//! once per six to eight distance evaluations and a postings scan asks once
-//! per posting. Measured on a postings scan the call is 28 to 33 percent of
-//! the whole loop, so an admit set that is a bitmap hands it over through
-//! `as_bitmap` and the index runs a loop monomorphised over the bit test.
+//! for each node it keeps as a candidate and a postings scan asks once per
+//! posting. An admit set that is a bitmap hands itself over through
+//! `as_bitmap`, and the index runs a loop monomorphised over the bit test.
 //! `enumerate` is the other door. An admit set that can walk itself in
 //! position order lets an index score the members directly rather than
 //! traverse or scan, which is what the exact scan under a selective filter
@@ -31,8 +31,7 @@ pub trait Admit: Sync {
     fn len_hint(&self) -> Option<usize>;
 
     /// Whether this set admits every record, which a caller with no filter
-    /// passes. An index then runs under its own live set alone, which is the
-    /// traversal an unfiltered search has always run.
+    /// passes. An index then runs under its own live set alone.
     fn admits_all(&self) -> bool {
         false
     }
@@ -72,7 +71,7 @@ impl Admit for Bitmap {
     }
 }
 
-/// A filter's answer, or a previous arm's page turned into an admit set.
+/// A filter's answer, or a page turned into an admit set.
 #[derive(Clone, Default)]
 pub enum Candidates {
     /// Every record the index holds. A caller with no filter passes this and
@@ -85,7 +84,7 @@ pub enum Candidates {
 }
 
 impl Candidates {
-    /// Turn a page into a candidate set, which is how one arm feeds the next.
+    /// Turn a page into a candidate set.
     pub fn from_hits(hits: &Hits) -> Self {
         let mut positions: Vec<Position> = hits.items.iter().map(|h| h.position).collect();
         positions.sort_unstable();
@@ -139,7 +138,7 @@ impl Admit for Candidates {
 }
 
 /// Both must admit. The collection conjoins a filter's bound with the
-/// predicate that finishes it, and a chained arm's candidates with a filter.
+/// predicate that finishes it.
 pub struct And<'a>(pub &'a dyn Admit, pub &'a dyn Admit);
 
 impl Admit for And<'_> {
@@ -215,8 +214,8 @@ mod tests {
         assert_eq!(ids(&bitmap), Some(vec![3, 64, 65, 200]));
     }
 
-    /// Every candidate shape answers the four questions the way its name
-    /// says, and a page becomes a sorted, deduplicated set.
+    /// The all and sorted candidate shapes answer the four questions the way
+    /// their names say, and a page becomes a sorted, deduplicated set.
     #[test]
     fn candidates_answer_by_shape() {
         assert!(Candidates::All.admits(Position(9)));

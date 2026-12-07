@@ -25,16 +25,16 @@
 //!
 //! Layer zero needs no indirection, because every node owns a layer zero slab:
 //! node `n` holds slots `[n * base_cap, n * base_cap + base_cap)`. Only the
-//! upper layers are sparse, holding `1 / (m - 1)` lists per node at the default
-//! scale, so a node carries one `u32` naming its first upper list word and the
-//! words of a node of level `L` are the `L` consecutive ones from there.
+//! upper layers are sparse, holding `1 / (m - 1)` wide lists per node at the
+//! default scale, so a node carries one `u32` naming its first upper list word
+//! and the words of a node of span `S` are the `S` consecutive ones from there.
 //!
 //! **The graph holds targets alone.** The distance between a list's owner and
 //! a target is the kernel's value between two stored vectors, both immutable,
 //! and every kernel is symmetric to the bit, so the value is the same whichever
 //! of the two is the query. The builder therefore recomputes it where it reads
-//! it rather than holding an `f32` beside every target, which is what a layer
-//! zero slab of `2 * m + 1` slots used to spend half its bytes on. What the
+//! it rather than holding an `f32` beside every target, which would be half the
+//! bytes of a layer zero slab of `2 * m + 1` slots. What the
 //! builder reads is bounded: a reverse link is placed into a list that is
 //! already ordered, so [`MutableGraph::place_last`] evaluates the distance to
 //! the entries a binary search touches and to nothing else. A dump records each
@@ -42,25 +42,23 @@
 //! it in that order. The traversal reads no stored distance, since it scores
 //! every neighbour against the query.
 //!
-//! ## The capacity is one slot above the vendored threshold
+//! ## The capacity is one slot above the threshold
 //!
-//! `2 * m + 1` at layer zero and `m + 1` above. The vendored reverse update
-//! pushes into a neighbour's list first and shrinks second, testing
-//! `len > threshold` after the push, so a list transiently holds one more entry
-//! than the threshold while patch 3's guarded pop chooses which entry to evict,
-//! and the entry just pushed is itself a candidate. Reproducing that guard
-//! means the structure has to be able to hold that state, so the overflow slot
-//! is part of the layout rather than an implementation detail. A push into a
-//! list already at capacity is refused: it is a state the vendored algorithm
-//! cannot reach, so it is a bug rather than a growth event.
+//! `2 * m + 1` at layer zero and `m + 1` above. The reverse update pushes into
+//! a neighbour's list first and shrinks second, testing `len > threshold` after
+//! the push, so a list transiently holds one more entry than the threshold
+//! while the guarded pop chooses which entry to evict, and the entry just
+//! pushed is itself a candidate. The structure has to be able to hold that
+//! state, so the overflow slot is part of the layout rather than an
+//! implementation detail. A push into a list already at capacity is refused:
+//! the reverse update cannot reach that state, so it is a bug rather than a
+//! growth event.
 //!
 //! # Lists above a node's own level
 //!
 //! **A node owns a list at every layer up to its span, and its span can exceed
-//! its level.** This is what the vendored structure has always done, and what
-//! the layout here reproduces: `Point::new` gives every point
-//! sixteen layer vectors whatever level it was drawn at, and the builder writes
-//! into the ones above the level from two directions.
+//! its level.** The builder writes into the lists above the level from two
+//! directions.
 //!
 //! The descent writes there. Install site 1 records the entry point it passed at
 //! each layer above the new point's own level into the new point's list there,
@@ -74,16 +72,14 @@
 //! level drawn before it, its own search at that layer is entered at the old
 //! entry point and returns it, so the old entry point takes a reverse link at a
 //! layer above its own level. From there it is reachable at that layer, so the
-//! link is not a one-off: measured on a 2,000 point cosine graph at `m` 16,
-//! 4,289 above-level lists exist, 4,287 of them holding one entry and two
-//! holding ten and sixteen. **An above-level list grows, is ordered, is evicted
+//! link is not a one-off. **An above-level list grows, is ordered, is evicted
 //! from and is counted into, exactly as a list at or below the level is.**
 //!
 //! So the layout carries them as ordinary lists, in two forms. A list at or
 //! below its owner's level is **wide**: a descriptor holding an offset, a
 //! length and an inbound counter, and `m + 1` slots in the target arena,
 //! because install site 2 fills it wholesale. A list above the level is one
-//! **word**, which is what 99.95 percent of them ever hold. The word is the
+//! **word**, which is what nearly all of them ever hold. The word is the
 //! target itself where the list holds one entry, [`WORD_EMPTY`] where it holds
 //! none, and otherwise the index of the wide descriptor the list was promoted
 //! to. A word is promoted on the push that gives its list a second entry and
@@ -105,23 +101,20 @@
 //! layer, and a wide list exists only where the dump fills a list or an entry
 //! names its owner.
 //!
-//! Keeping these lists is not a choice. The vendored
-//! descent increments the pivot's inbound counter at the layer it files the edge
-//! at, and the overflow pop guard reads that counter, so a build that skips them
-//! evicts different entries. And the traversal reads them, so a build that
-//! cannot see them chooses different neighbours. See [`insert`].
+//! Keeping these lists is not a choice. Every edge the descent files raises
+//! the pivot's inbound counter at its layer, and the overflow pop guard reads
+//! that counter, so a build that skips them evicts different entries. And the
+//! traversal reads them, so a build that cannot see them chooses different
+//! neighbours. See [`insert`].
 //!
 //! # The inbound counters
 //!
 //! One `u32` per node at layer zero and one per wide upper list, which is what
-//! the guarded overflow pop reads. Every counter the vendored crate touches is
-//! at a layer the target owns a list at, so the counters need no table of their
-//! own: they sit in step with the lists they count into, and a list held as one
-//! word is promoted the first time it is counted into.
+//! the guarded overflow pop reads. Every counter the insert touches is at a
+//! layer the target owns a list at or is given one at, so the counters need no
+//! table of their own: they sit in step with the lists they count into, and a
+//! list held as one word is promoted the first time it is counted into.
 //!
-//! The vendored equivalent is a `[AtomicU32; 16]` on every point whatever its
-//! level, which is 64 bytes per node against about four here at `m` 16, and
-//! which carries a recorded read-then-act race on the parallel insertion path.
 //! These are plain integers because the mutator is serialised.
 
 #[cfg(any(test, feature = "test-support"))]
@@ -160,8 +153,8 @@ const WORD_EMPTY: u32 = u32::MAX;
 /// A target is a node index, so a node index has to stay below this bit and
 /// away from [`WORD_EMPTY`], and so does a wide descriptor's index. Both are
 /// held there by their ceilings, [`MAX_NODES`] and [`MAX_WIDE_LISTS`]; at the
-/// smallest layer zero slab a graph of that many nodes holds twenty gigabytes
-/// of targets.
+/// smallest layer zero slab the index builds, five slots at `m` 2, a graph of
+/// that many nodes holds forty gibibytes of layer zero targets.
 const WORD_WIDE: u32 = 1 << 31;
 
 /// The most nodes a graph holds, so that every node index is below
@@ -186,7 +179,7 @@ const MAX_SLOTS: usize = u32::MAX as usize;
 ///
 /// The room an insertion is admitted under holds a graph to these, and so do
 /// the loading constructors. A test lowers them through
-/// [`GRAPH_CEILINGS`] to reach the refusals without gigabytes of graph.
+/// `GRAPH_CEILINGS` to reach the refusals without gigabytes of graph.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GraphCeilings {
     /// Nodes.
@@ -270,7 +263,7 @@ fn within(arena: usize, held: usize, more: usize, ceiling: usize) -> Result<(), 
 /// admitted and not yet installed may take of it.
 ///
 /// One insertion at level `L`, meeting an entry level `E`, grows each arena by
-/// at most what [`GraphRoom::bound`] gives, whatever the records around it
+/// at most what `GraphRoom::bound` gives, whatever the records around it
 /// do. It appends one node. Its own run of words is the higher of `L` and the
 /// highest layer its descent files an edge at, which is at most `E`, and
 /// where `L` is above `E` the old entry point is named at layer `L` and its
@@ -373,14 +366,14 @@ impl GraphRoom {
 /// behaviour, so capping what it reserves costs a caller nothing beyond the
 /// reallocations of a build larger than this budget. See [`MutableGraph::new`].
 ///
-/// 128 mebibytes holds 21,224 records at dimension 1,536 and `m` 16, 199,728 at
-/// dimension 128, and 663,956 at the dimension 8 that
+/// At a declaration of five million records, 128 mebibytes holds 21,216
+/// records at dimension 1,536 and `m` 16, 193,397 at dimension 128, and 627,185
+/// at the dimension 8 that
 /// `test_empty_index_at_a_large_declared_size_stays_under_the_bound` declares
 /// five million records at. That test is what fixes the order of magnitude: it
 /// requires an empty index to commit under 256 MB and under 64 bytes per
-/// declared record whatever it declares, and this budget is what keeps both true
-/// now that a declared record reserves the graph's own copy of its vector rather
-/// than one pointer.
+/// declared record whatever it declares, and this budget is what keeps both
+/// true, since a declared record reserves the graph's own copy of its vector.
 ///
 /// What it costs is reallocation on a build past the budget. The arenas grow
 /// geometrically, so a 50,000 record build at dimension 1,536 crosses it twice
@@ -449,23 +442,17 @@ fn expected_span(m: usize, expected_size: usize) -> usize {
 /// One chosen edge, as phase one hands it to phase two and as the sort orders
 /// it.
 ///
-/// This type used to carry no derives at all, because the sorts were
-/// `sort_unstable` and that dispatches on the element type: a `Copy` pair of
-/// eight bytes takes a different path from a non-`Copy` one and orders equal
-/// keys differently from length 21 up. Reproducing the vendored builder's
-/// permutation meant matching its `Vec<Arc<PointWithOrder>>` on both counts.
+/// The sort is stable, so the permutation over equal keys is the insertion
+/// order whatever the element is. `the_entry_sort_keeps_its_insertion_order`
+/// holds that property.
 ///
-/// The sorts are stable now, so the permutation over equal keys is the
-/// insertion order whatever the element is, and the constraint is gone with the
-/// sort that imposed it. `the_entry_sort_keeps_its_insertion_order` holds the
-/// property that replaced it.
-///
-/// The width still matters, for a different reason. A stable sort takes scratch
-/// space, and the standard library serves it from a 4 KiB stack buffer whenever
-/// the request fits, reaching the allocator only above that. At eight bytes a
-/// list would have to run past 512 entries to allocate, and the longest one the
-/// index can build is `2 * m + 1`, which is 129 at the largest `m` accepted.
-/// `an_entry_is_eight_bytes` holds the width so that argument stays checkable.
+/// The width matters. A stable sort takes scratch space, and the standard
+/// library serves it from a 4 KiB stack buffer whenever the request fits,
+/// reaching the allocator only above that. At eight bytes a list would have to
+/// run past 512 entries to allocate, and the longest list the sort runs over is
+/// the `2 * m` a layer zero selection keeps, which is 512 at the largest `m`
+/// accepted. `an_entry_is_eight_bytes` holds the width so that argument stays
+/// checkable.
 #[derive(Clone, Copy)]
 pub(super) struct Entry {
     /// Distance from the new point to the target, as the traversal computed it.
@@ -474,8 +461,8 @@ pub(super) struct Entry {
     pub(super) target: u32,
 }
 
-/// The order both sorts impose, which is the vendored `PointWithOrder` order:
-/// the distance alone, with the same panic on a NaN.
+/// The order the sort of a chosen list imposes: the distance alone, with a
+/// panic on a NaN.
 fn by_distance(a: &Entry, b: &Entry) -> std::cmp::Ordering {
     if !a.dist.is_nan() && !b.dist.is_nan() {
         a.dist.partial_cmp(&b.dist).unwrap()
@@ -497,7 +484,7 @@ pub(super) fn entries_for_test(dists: &[f32]) -> Vec<Entry> {
         .collect()
 }
 
-/// The sort every list maintenance site runs, for the sort order test.
+/// The sort phase one runs over a chosen list, for the sort order test.
 #[cfg(test)]
 pub(super) fn sort_entries_for_test(entries: &mut [Entry]) {
     entries.sort_by(by_distance);
@@ -514,10 +501,10 @@ enum Slab {
     Wide,
 }
 
-/// The mutable graph: an arena of nodes, a vector slab, and slab adjacency.
+/// The mutable graph: an arena of nodes and slab adjacency.
 ///
-/// Generic exactly as the vendored `Hnsw` is generic, over the element type the
-/// vectors hold and the distance evaluated between a query and a stored vector.
+/// Generic over the element type the vectors hold and the distance evaluated
+/// between a query and a stored vector.
 pub(super) struct MutableGraph<T, D> {
     /// Values per stored vector.
     dim: usize,
@@ -585,14 +572,12 @@ pub(super) struct MutableGraph<T, D> {
     upper_targets: Vec<u32>,
 
     /// Times the reverse update pushed an entry past its layer's cap and had to
-    /// remove one. The vendored counterpart is a process-wide static, which
-    /// cannot be attributed to one graph; this is per graph.
+    /// remove one, counted for this graph alone.
     overflows: u64,
     /// Times the guard skipped the farthest entry because removing it would
     /// have taken its target to zero inbound links.
     saves: u64,
-    /// Times no candidate qualified and the guard removed the farthest entry,
-    /// which is the unmodified crate behaviour.
+    /// Times no candidate qualified and the guard removed the farthest entry.
     fallbacks: u64,
 
     /// The distance, evaluated between the query and a stored vector.
@@ -602,8 +587,7 @@ pub(super) struct MutableGraph<T, D> {
     ///
     /// The graph itself holds no vector, so nothing else here mentions `T`.
     /// Keeping the parameter is what stops a graph of one element type being
-    /// bound to a store of another, which is the mistake the type system was
-    /// catching before the vectors moved out.
+    /// bound to a store of another.
     _elem: std::marker::PhantomData<T>,
 }
 
@@ -614,13 +598,10 @@ where
 {
     /// Build the structure from the topology the dump reader produces.
     ///
-    /// The same acceptance rules as the vendored `Hnsw::from_loaded_points`,
-    /// because both are fed the same parsed dump and have to agree on what a
-    /// malformed one is, plus one rule the other does not need. A neighbour
-    /// list longer than the cap its layer allows is
-    /// refused, since the vendored builder cannot produce one and this layout
-    /// caps a list at what the guarded pop needs. A refusal reaches the loader's
-    /// rebuild path, which is what every other refusal reaches too.
+    /// The acceptance rules are the ones [`Self::from_adjacency`] applies for
+    /// the reader. A neighbour list longer than the cap its layer allows is
+    /// refused, since the insert cannot produce one and this layout caps a list
+    /// at what the guarded pop needs.
     ///
     /// Each list is ordered by its entries' distances and the distances are
     /// then dropped, since the structure holds targets alone. Every one is
@@ -1040,12 +1021,11 @@ where
 
     /// An empty graph, ready to be built by insertion.
     ///
-    /// `expected_size` sizes the reservation and nothing else. It is the same
-    /// hint `Hnsw::new` takes and it bounds no behaviour, so a graph that
-    /// outgrows it grows geometrically from there. Overshooting it costs the
-    /// per node arithmetic in `memory_bytes` per unused record, of which the
-    /// layer zero slab at `(2m + 1) * 4` is nearly all; the unpatched vendored
-    /// reservation this replaces cost 3,025 bytes per unused record.
+    /// `expected_size` sizes the reservation and nothing else. It is a hint
+    /// that bounds no behaviour, so a graph that outgrows it grows
+    /// geometrically from there. Overshooting it costs what
+    /// [`reserved_records`] prices per unused record, the store's copy of the
+    /// vector included.
     ///
     /// The upper words are reserved at one per expected span per node, which
     /// is the entry level a graph this size reaches rather than a bound, and
@@ -1055,13 +1035,10 @@ where
     ///
     /// # The reservation is capped in bytes
     ///
-    /// A declared record costs far more here than it did in the structure this
-    /// replaces, because the reservation covers the graph's own copy of the
-    /// vector and its layer zero slab where the vendored one covered a single
-    /// `Arc` slot. That was measured at 8.02 bytes per declared record, and
-    /// `expected_size` is capped at 100 million on the strength of it, which put
-    /// the creation-time reservation at 764 MB. The same declaration here at
-    /// dimension 1,536 asks for 632 GB, and `Vec::with_capacity` aborts the
+    /// The reservation covers the graph's own copy of each declared record's
+    /// vector and its layer zero slab, and `expected_size` admits at most 100
+    /// million. A declaration of 100 million at dimension 1,536 and `m` 16
+    /// would ask for 633 GB uncapped, and `Vec::with_capacity` aborts the
     /// process on allocation failure rather than unwinding, so that is a
     /// declaration a caller could make and never see an exception for.
     ///
@@ -1218,7 +1195,7 @@ where
         reserved_records::<T>(self.dim, self.m, span, expected_size)
     }
 
-    /// Slots one layer zero list holds, being the vendored threshold plus the
+    /// Slots one layer zero list holds, being the threshold `2 * m` plus the
     /// overflow slot the guarded pop needs.
     #[inline]
     fn base_cap(&self) -> usize {
@@ -1324,8 +1301,8 @@ where
         base + upper
     }
 
-    /// Edges sitting at layers above their owner's level, which the vendored
-    /// descent files and the vendored reverse update adds to.
+    /// Edges sitting at layers above their owner's level, which the descent
+    /// files and the reverse update adds to.
     #[expect(
         clippy::cast_possible_truncation,
         reason = "the node count, held below 2^31 by append_node and loading_layout"
@@ -1500,8 +1477,8 @@ where
             .collect()
     }
 
-    /// The distance from one node to one target, which is what a stored
-    /// distance was.
+    /// The distance from one node to one target, recomputed from the two
+    /// stored vectors.
     ///
     /// The kernel is symmetric to the bit, so this is the value the traversal
     /// computed when it found `target` for the query that became `node`, and
@@ -1544,10 +1521,9 @@ where
     // LIST MAINTENANCE
     //
     // What insertion does to a list, as operations on the layout rather than as
-    // algorithm. Each of these is the slab form of one line of the vendored
-    // insert, and each panics rather than growing where the vendored algorithm
-    // cannot reach the state: a list at capacity is the transient the guarded
-    // pop works in, and a push past it is a bug rather than a growth event.
+    // algorithm. Each panics rather than growing where the insert cannot
+    // reach the state: a list at capacity is the transient the guarded pop
+    // works in, and a push past it is a bug rather than a growth event.
     // ========================================================================
 
     /// Entries in one node's list at one layer, and zero where it owns none.
@@ -1753,10 +1729,8 @@ where
     ///
     /// A node can be named at a layer above its own level, so this opens a list
     /// there rather than assuming one, and promotes a list held as one word,
-    /// since the counter lives on the wide descriptor. The vendored counterpart
-    /// never has to, since it carries sixteen counters on every point whatever
-    /// its level. Refused where the span or the promotion would take an arena
-    /// past its ceiling.
+    /// since the counter lives on the wide descriptor. Refused where the span
+    /// or the promotion would take an arena past its ceiling.
     #[inline]
     fn try_bump_in_degree(&mut self, node: u32, layer: usize, delta: i32) -> Result<(), String> {
         let slot = if layer == 0 {
@@ -1876,10 +1850,9 @@ where
     /// Append one edge to one list, which is what the reverse update and the
     /// descent do.
     ///
-    /// The entry lands at the end of the list, which is where the vendored
-    /// push put it; [`Self::place_last`] then moves it to where the order has
-    /// it. A list held as one word takes its first entry in the word and is
-    /// promoted for its second.
+    /// The entry lands at the end of the list; [`Self::place_last`] then moves
+    /// it to where the order has it. A list held as one word takes its first
+    /// entry in the word and is promoted for its second.
     fn push_edge(&mut self, node: u32, layer: usize, target: u32) {
         self.grow_span(node, layer);
         let (at, len, slab) = match self.slice_of(node, layer) {
@@ -1935,8 +1908,7 @@ where
         }
     }
 
-    /// Move the entry a push just appended to where the list's order has it,
-    /// which is what the vendored sort after every reverse push did.
+    /// Move the entry a push just appended to where the list's order has it.
     ///
     /// Every list is ordered by the distance from its owner to each target
     /// whenever no push is in flight: install site 2 writes a list phase one
@@ -1951,7 +1923,7 @@ where
     /// `dist` is the distance the traversal computed between the new point and
     /// this list's owner, which is the distance from the owner to the new
     /// point, since the kernel is symmetric. The entry goes after every entry
-    /// at that distance or nearer, which is where a stable sort put it as the
+    /// at that distance or nearer, which is where a stable sort puts it as the
     /// last element of its input, so two targets at an equal distance keep the
     /// order they were filed in. `dist` is a number, since the traversal kept
     /// it, and a distance to an entry that is not a number orders that entry
@@ -2040,9 +2012,9 @@ where
     /// Append one node with its vector, its level and the lists the descent
     /// left above that level, and hand back the index it took.
     ///
-    /// This is the vendored `generate_new_point`: it files the point in its
-    /// layer and gives it empty lists, and it runs before any edge is chosen.
-    /// The regions that grow do so here and nowhere else on the ordinary path.
+    /// It files the point in its layer and opens its lists, and it runs in
+    /// phase two, after phase one has chosen every edge. The regions that grow
+    /// do so here and nowhere else on the ordinary path.
     /// The per node arrays and the layer zero slab take one entry and
     /// `2 * m + 1` slots. The node's upper lists are opened at the same moment,
     /// from layer one up to its span, so they stay consecutive and no later node
@@ -2124,18 +2096,16 @@ where
         }
     }
 
-    /// The overflow pop counters, as (overflows, saves, fallbacks). The same
-    /// three the vendored crate reported, so a fixture can be checked for
-    /// actually reaching the guard rather than assumed to.
+    /// The overflow pop counters, as (overflows, saves, fallbacks), so a fixture
+    /// can be checked for actually reaching the guard rather than assumed to.
     pub(super) fn guard_stats(&self) -> (u64, u64, u64) {
         (self.overflows, self.saves, self.fallbacks)
     }
 
-    /// One node's adjacency by layer, as the vendored `get_neighborhood_id`
-    /// reports the same point's: every layer the structure carries, each entry
-    /// naming the id its target was inserted under and the distance from the
-    /// node to it, recomputed. The descent residue sits at the layer it was
-    /// filed at, which is where the vendored point carries it too.
+    /// One node's adjacency by layer: every layer the structure carries, each
+    /// entry naming the id its target was inserted under and the distance from
+    /// the node to it, recomputed. The descent residue sits at the layer it was
+    /// filed at.
     ///
     /// This is the shape two builds are compared in. It resolves targets to
     /// origin ids rather than to node indices, because two structures may
@@ -2303,9 +2273,10 @@ where
     /// A graph built by insertion grows its arenas geometrically from whatever
     /// [`MutableGraph::new`] reserved, so the last growth leaves the largest of
     /// them holding close to twice what it uses. A graph produced by
-    /// [`MutableGraph::from_loaded`] has no such slack, because the node count
-    /// is known before the first write, which is why the same index measures
-    /// smaller after a save and load round trip than it did when it was built.
+    /// [`MutableGraph::from_adjacency`] has no such slack, because the node
+    /// count is known before the first write, which is why the same index
+    /// measures smaller after a save and load round trip than it did when it
+    /// was built.
     ///
     /// Thirteen reallocations, one per buffer, each copying the live bytes. No
     /// node is touched, no edge is read and no distance is evaluated, so the
@@ -2427,8 +2398,7 @@ where
     /// The empty case is answered here rather than in the traversal, which has
     /// no early return for it because neither loading constructor accepts a
     /// graph of no points. [`Self::new`] does, since a graph being built by
-    /// insertion starts empty, and the vendored `search_filter` answers the same
-    /// question the same way.
+    /// insertion starts empty.
     ///
     /// Never inlined, so the traversal of each distance, each path and each
     /// predicate is compiled alone and shares no registers and no stack
@@ -2530,9 +2500,9 @@ where
 ///
 /// The graph holds links, levels and origin ids and no vectors at all, so a
 /// traversal needs both. This pairs them for the length of one operation, which
-/// is the whole of what design B costs at a distance evaluation: one load of
-/// the store's base pointer, which the optimiser hoists out of the neighbour
-/// loop, and then the same multiply and slice the arena used.
+/// is the whole of what the separate store costs at a distance evaluation: one
+/// load of the store's base pointer, which the optimiser hoists out of the
+/// neighbour loop, and then a multiply and a slice.
 pub(in crate::graph) struct Bound<'a, T, D, P> {
     pub(in crate::graph) graph: &'a MutableGraph<T, D>,
     pub(in crate::graph) store: &'a VectorStore<T>,
@@ -2583,18 +2553,13 @@ where
 
     /// The neighbour list of one node at one layer.
     ///
-    /// The whole list, at every layer the node owns one at, which is what the
-    /// vendored `Point::neighbours[layer]` returns. That includes the layers
-    /// above the node's own level.
+    /// The whole list, at every layer the node owns one at, which includes the
+    /// layers above the node's own level.
     ///
-    /// An earlier layout dropped those edges from the read-only form and held
-    /// them out of this accessor, on the reasoning that no traversal reaches a
-    /// node at a layer above its level. That reasoning has a hole, which
-    /// porting the insert found: `search_layer` seeds its result heap with
-    /// the point it was entered at whatever that point's level, so a point below
-    /// the layer can enter a list there and be reached from it afterwards. The
-    /// insertion traversal reads these lists on the vendored path, so it has to
-    /// read them here.
+    /// `search_layer` seeds its result heap with the point it was entered at
+    /// whatever that point's level, so a point below the layer can enter a list
+    /// there and be reached from it afterwards, and a traversal reads these
+    /// lists.
     #[inline]
     fn neighbours(&self, node: u32, layer: usize) -> &[u32] {
         self.graph.neighbours_at(node, layer)
@@ -2783,9 +2748,9 @@ where
 
 /// Check one edge against the layer table and hand back its node index.
 ///
-/// The same three rules `Hnsw::from_loaded_points` applies to every edge: a
-/// finite distance, a target layer the graph carries, and a target rank the
-/// layer holds. Applied to every edge whatever layer its list sits at.
+/// Three rules: a finite distance, a target layer the graph carries, and a
+/// target rank the layer holds. Applied to every edge whatever layer its list
+/// sits at.
 fn edge_target(edge: &LoadedEdge, layer_offsets: &[u32; LAYERS + 1]) -> Result<u32, String> {
     if !edge.distance.is_finite() {
         return Err(format!("an edge carries a distance of {}", edge.distance));

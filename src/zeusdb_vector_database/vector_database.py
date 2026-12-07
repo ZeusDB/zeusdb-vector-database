@@ -1,19 +1,13 @@
 """
 vector_database.py
 
-Factory for creating vector indexes with support for multiple types and quantization.
-Currently supports HNSW (Hierarchical Navigable Small World) with extensible design.
+Factory for creating vector indexes, with optional quantization.
+HNSW (Hierarchical Navigable Small World) is the one index type it builds.
 """
 import operator
 from typing import Dict, Any, Optional
 from ._engine import _create_hnsw_index
 # Index types are registered in _index_types and dispatched in _build_index.
-
-# A _MemoryInfo TypedDict used to sit here, describing a __memory_info__ entry
-# _check_memory_usage wrote into the config. Its only reader took the
-# compression ratio out of it and printed it as a memory multiplier, which it
-# is not. With that reader gone the entry was written and never read, and
-# create() stripped it before the config reached Rust, so it is gone too.
 
 
 def _integer_text(value: Any) -> str:
@@ -42,7 +36,7 @@ def _setting_text(value: Any) -> str:
 
 class VectorDatabase:
     """
-    Factory for creating various types of vector indexes with optional quantization.
+    Factory for creating vector indexes with optional quantization.
     Each index type is registered in _index_types and built in _build_index.
     """
 
@@ -50,13 +44,9 @@ class VectorDatabase:
     # a constructor. A registry that held one would hand a user a way to build
     # an index without the defaults create() applies, which is the second
     # construction path this factory exists to prevent.
-    # One entry, and the two commented placeholders that used to sit beside it
-    # are gone. A registry holding a commented line is a promise, and this one
-    # was not costed: everything except the graph seam is a method on
-    # HNSWIndex, so a second index type is a very large piece of work and
-    # nothing has established what it would buy. If one is ever built it can be
-    # added then, and a reader is better served by a registry that describes
-    # what exists.
+    # One entry. A registry holding a commented line for an index type that does
+    # not exist is a promise, so it describes what exists, and an index type is
+    # added here when it is built.
     _index_types: Dict[str, str] = {
         "hnsw": "Hierarchical Navigable Small World graph",
     }
@@ -93,19 +83,12 @@ class VectorDatabase:
     def _default_m(expected_size: Any) -> int:
         """Graph degree for an index of this declared size.
 
-        A fixed m of 16 was adequate up to about 25,000 records and clearly
-        inadequate above it. On clustered 768 dimensional data at the default
-        search width, recall at 10 was 1.0000 at 10,000 records, 0.9475 at
-        50,000 and 0.8025 at 100,000. At m 32 the same three cells are 1.0000,
-        0.9985 and 0.9870, and no search width recovers what m 16 loses.
-        Raising m is not free, so the ladder only pays where it buys something:
-        at 10,000 records m 16 already returns 1.0000 and m 32 would cost 1.10x
-        the memory and 1.30x the build time for nothing.
+        16 up to an expected_size of 25,000 and 32 above it. A graph too
+        sparse for its record count loses recall that no search width
+        recovers, and raising m costs memory and build time, so the ladder
+        raises m only where the declared size needs it.
 
-        The ladder stops at 32 because that is where the measurements stop. At
-        100,000 records m 64 bought 0.0060 recall over m 32 for 1.55x the build
-        time. An index well past 250,000 records may want 64, but nothing here
-        measured that, so it is left to the caller rather than guessed at.
+        The ladder stops at 32, and an m above that is left to the caller.
 
         expected_size is a declaration rather than a limit, so understating it
         leaves the graph under-provisioned for the data that actually arrives.
@@ -137,11 +120,11 @@ class VectorDatabase:
         nearest unexplored candidate a member of it and leaves the early
         return unable to fire. The traversal
         therefore stops either at `ef` results or with the whole reachable
-        component visited. Measured at m 8 over 2,000 records, mean layer zero
-        out-degree is 16.000 at ef_construction 16 with every node at the cap,
-        and 7.170 at ef_construction 17 with 6.5 percent of nodes at it, so the
-        flip lands exactly on `2 * m` and needs no margin. That measurement is
-        `neighbour_selection_threshold_is_twice_m` in the Rust guard tests.
+        component visited. At ef_construction `2 * m` layer zero keeps every
+        candidate the construction search returns, and one above it the
+        heuristic runs and prunes, so the flip lands exactly on `2 * m` and
+        needs no margin. `neighbour_selection_threshold_is_twice_m` in the
+        Rust guard tests holds that.
 
         The threshold is therefore `ef_construction <= 2 * m` and the warning
         carries no slack. Slack would claim something the source does not say
@@ -239,8 +222,7 @@ class VectorDatabase:
                 - dim (int): Vector dimension. **Required**, and the only
                   required parameter. It has to equal the width of the vectors
                   you will add, since an index built at any other width rejects
-                  every one of them. It defaulted to 1536 up to 0.7.0, which
-                  silently built an index sized for one vendor's model family.
+                  every one of them.
                 - space (str): Distance metric, one of 'cosine', 'l2', 'l1' or
                   'dot' (default: 'cosine'). 'dot' is the inner product, and
                   search() reports it as 1 - dot so that lower stays better;
@@ -256,10 +238,7 @@ class VectorDatabase:
                   index of that space reports. A quantization_config of type
                   'int8' takes all four spaces, since its kernel applies the
                   space's own arithmetic to the decoded values with no table
-                  between them; measured at 100,000 records it sits between
-                  0.017 and 0.039 of recall at 10 below a raw index under
-                  'dot' and 'l1', against 0.006 to 0.018 under 'cosine' and
-                  'l2'.
+                  between them.
                 - m (int): The most links a node keeps per layer, twice that at
                   layer zero (min: 2, max: 256). Defaults
                   to 16 up to an expected_size of 25,000 and 32 above it. A graph
@@ -272,11 +251,8 @@ class VectorDatabase:
                 - ef_construction (int): Width of the candidate search each
                   insertion runs (default: 200, max: 4,096). It sets the supply the
                   neighbour selection draws from, and m caps how much of it is
-                  kept. Build time is linear in it above 100.
-                  Recall at 10 plateaus at 100 on SIFT and at 200 on OpenAI
-                  embeddings, and on GloVe raising ef_search on the graph
-                  already built buys more than raising this. create() warns
-                  where this is at or below 2 * m.
+                  kept. Build time grows with it. create() warns where this is
+                  at or below 2 * m.
                   index.rebuild(ef_construction=...) changes it afterwards, at
                   the cost of a full rebuild.
                 - expected_size (int): Expected number of vectors (default: 10000,
@@ -285,20 +261,19 @@ class VectorDatabase:
                   past twice its declaration logs a warning.
                 - indexed_fields (list[str]): Metadata fields this index builds a
                   column for, so that a search filtering on them does not have to
-                  read every record. Empty by default, which is what every index
-                  did before this existed. Up to 32 names, each a metadata field
-                  name, no duplicates, and none of "$and", "$or" or "$not", which
-                  are filter keys rather than fields.
+                  read every record. Empty by default. Up to 32 names, each a
+                  metadata field name that is not empty, no duplicates, and none
+                  of "$and", "$or" or "$not", which are filter keys rather than
+                  fields.
                 - sparse (dict): A sparse vector space beside the dense one,
                   which a record fills under `sparse` in add() with term ids
                   and weights, or, where the space has a text layer, under
                   `text` with a string and under nothing else, and which
                   query() asks with a sparse or a text arm the same way. None
-                  by default, which is an index holding the dense
-                  space alone, as every index did before this existed. The
-                  mapping's keys are the fields a saved directory records for
-                  the space, so a declaration and its config.json spell them
-                  the same way:
+                  by default, which is an index holding the dense space alone.
+                  The mapping's keys are the fields a saved directory records
+                  for the space, so a declaration and its config.json spell
+                  them the same way:
                     - name (str): The space's name, which is the directory its
                       artefacts are saved under. Default "sparse". It is one
                       folder name every system holds: not empty, not "." or
@@ -337,16 +312,16 @@ class VectorDatabase:
                   lists sparse among the features its manifest records, and
                   text as well where the space takes text.
 
-                  A filter naming only declared fields is answered from the
-                  columns. A filter naming anything else returns exactly the same
-                  records and reads records' metadata to do it, which costs about
-                  250 nanoseconds a record. Declaring a field is not required and
-                  nothing becomes unfilterable by being left out.
+                  A filter naming only fields declared in indexed_fields is
+                  answered from the columns. A filter naming anything else
+                  returns exactly the same records and reads records' metadata
+                  to do it. Declaring a field is not required and nothing
+                  becomes unfilterable by being left out.
 
-                  What it costs is four bytes a record for a field with few
-                  distinct values. A field whose value differs on nearly every
-                  record is held a second time in full, so declare the fields you
-                  filter on rather than every field you store.
+                  What a declared field costs is four bytes a record for a
+                  field with few distinct values. A field whose value differs on
+                  nearly every record is held a second time in full, so declare
+                  the fields you filter on rather than every field you store.
 
             Quantization config format, product quantization:
                 {
@@ -375,11 +350,7 @@ class VectorDatabase:
             raw. The graph scores against the decoded values inside the
             distance, so all four spaces are served. A value its byte cannot
             hold is clipped rather than refused; get_stats() counts such
-            values under quantization_saturated_values. Measured on this
-            engine's own corpora at 100,000 records, a scalar index sits
-            between 0.006 and 0.018 of recall at 10 below a raw index and
-            searches no slower, and it holds about a third of what a raw
-            index holds at 100 dimensions and a fifth at 1,536.
+            values under quantization_saturated_values.
             'quantized_with_raw' is refused for it, and 'subvectors' and
             'bits' are refused under it as 'scale' is refused under 'pq'.
             get_records() returns the decoded vector once fitted, at unit
@@ -399,8 +370,10 @@ class VectorDatabase:
             Under 'quantized_only' the records collected for training are held at
             full width only until training completes, then released. get_stats()
             reports the codes, the raw vectors, the codebook, the centroid
-            distance table, the graph and the hash tables that find a record,
-            and sums them under total_memory_mb. Every one of those keys prices
+            distance table, the table of centroid norms, the graph, the
+            bookkeeping that holds the hash tables that find a record and,
+            where one is declared, the sparse space, and sums them under
+            total_memory_mb. Every one of those keys prices
             the capacity its structure asked the allocator for, so the sum is
             the request rather than what the process holds, and either can be
             the larger. reserved_memory_mb is the part of the request no record
@@ -462,9 +435,9 @@ class VectorDatabase:
                 keyword is not one the index type takes.
             ValueError: If index_type is not supported, a parameter breaks the
                 rules above, or the quantization config is invalid.
-            OverflowError: If dim, m, ef_construction, expected_size,
-                training_size or max_training_vectors lies outside the signed
-                64 bit range.
+            OverflowError: If dim, m, ef_construction or expected_size lies
+                outside the signed 64 bit range, or training_size or
+                max_training_vectors is 2^64 or more.
             RuntimeError: If the call fails inside the engine.
         """
         # A wrong type is a TypeError, as the docstring says, before the
@@ -481,17 +454,16 @@ class VectorDatabase:
         
         # dim is required, and it is the only parameter here that is.
         #
-        # It defaulted to 1536 up to 0.7.0, so vdb.create("hnsw") built a
-        # 1,536 wide index and then rejected every vector of any other width
-        # with a dimension mismatch, reporting the mistake at the add rather
-        # than at the call that made it. There is no safe default: a width
-        # is either declared or inferred from the first batch, and this
-        # engine declares it.
+        # A default width would build an index that rejects every vector of
+        # any other width with a dimension mismatch, reporting the mistake at
+        # the add rather than at the call that made it. There is no safe
+        # default: a width is either declared or inferred from the first
+        # batch, and this engine declares it.
         #
         # There is no value that could be right. Every other default here is
         # either measured on this index's own data or right for the large
-        # majority of callers, and 1536 is right only for one vendor's one
-        # model family. TypeError rather than ValueError, because this is a
+        # majority of callers, and a width is right only for the models that
+        # produce it. TypeError rather than ValueError, because this is a
         # missing argument and that is what Python raises for one.
         if index_type == "hnsw" and 'dim' not in kwargs:
             raise TypeError(
@@ -507,8 +479,7 @@ class VectorDatabase:
         dim = kwargs['dim']
 
         # The declared filterable fields, checked against the caller's argument
-        # before anything else runs. Absent and None both mean no declaration,
-        # which is what an index carried before this parameter existed.
+        # before anything else runs. Absent and None both mean no declaration.
         if kwargs.get("indexed_fields") is None:
             kwargs.pop("indexed_fields", None)
         else:
@@ -517,7 +488,7 @@ class VectorDatabase:
         # Apply index-specific defaults
         #
         # Before the quantization validation rather than after it, because that
-        # validation now needs expected_size to decide whether the fixed memory
+        # validation needs expected_size to decide whether the fixed memory
         # quantization costs can be repaid. The default of 10,000 has to be in
         # place by then, since an unset expected_size is the case where the
         # answer is most often no.
@@ -565,9 +536,9 @@ class VectorDatabase:
         mutation the journal holds since the directory was last saved is
         replayed, the journal is reopened, and the index keeps recording to
         it. See HNSWIndex.journal_to for what a journal is. A journaled
-        directory saved by a release before 0.14.0 is upgraded by its first
-        load to format 5.0.0, which those releases do not open, so keep a
-        copy from before the upgrade where you may need to go back.
+        directory below format 5.0.0 is upgraded by its first load to format
+        5.0.0, which a build reading only formats below 5.0.0 does not open,
+        so keep a copy from before the upgrade where you may need to go back.
 
         The load holds the directory's lock, a file beside it named
         <path>.zdblock, while it reads where that file can be locked, and a
@@ -592,8 +563,8 @@ class VectorDatabase:
         save and no save can record the generation after it, and add() names
         every record in errors, and every other
         change, save, checkpoint() and backup() is refused with RuntimeError
-        naming that generation. A directory a release before 0.14.0 wrote
-        from values past a bound, being a raw vector of an l2, dot or l1
+        naming that generation. A directory holding a value past a bound,
+        being a raw vector of an l2, dot or l1
         index whose Euclidean norm passes 2^62, a codebook value past 2^62, a
         scale past the largest one vectors within 2^62 fit, a sparse value
         whose magnitude passes 2^40 or a term weighting k1 past 2^40, opens
@@ -606,8 +577,8 @@ class VectorDatabase:
         A codebook or a scale so far past its bound that a centroid's squared
         norm, the squared distance between two centroids or 254 times a scale
         passes what a float32 holds raises RuntimeError naming it, since every
-        distance the index takes reads them. A directory an earlier release
-        saved under a sparse space name that leads outside it opens and reads,
+        distance the index takes reads them. A directory whose sparse space
+        name leads outside it opens and reads,
         and every save, checkpoint(), journal_to() and backup() of
         it is refused with RuntimeError before anything is written, since a
         save would put that space's files outside the directory. Where the
@@ -704,13 +675,14 @@ class VectorDatabase:
 
         Args:
             config: Raw quantization configuration
-            dim: Vector dimension for validation. A dim the engine refuses
-                skips every rule that derives from it and leaves the Rust
-                layer to report the real validation error.
-            expected_size: The declared record count, used only to decide
+            dim: Vector dimension for validation. Under 'pq', a dim the engine
+                refuses skips every rule after the key checks and leaves the
+                Rust layer to report the real validation error.
+            expected_size: The declared record count, used only to warn where
+                the index would never reach its training size and to decide
                 whether the fixed memory quantization costs can be repaid.
-                None, a non-integer or a value the engine refuses skips that
-                check and leaves the Rust layer to report the real validation
+                None, a non-integer or a value the engine refuses skips both
+                checks and leaves the Rust layer to report the real validation
                 error.
 
         Returns:
@@ -756,17 +728,17 @@ class VectorDatabase:
             )
         self._refuse_unread_keys(validated_config, 'pq', self._PQ_KEYS, ('scale',))
 
-        # Every rule below derives from dim, and the engine refuses a dim it
-        # does not take before it reads this config, so for such a dim the
-        # rules stand aside and the engine's refusal names dim.
+        # The engine refuses a dim it does not take before it reads this
+        # config, so for such a dim every rule below stands aside and the
+        # engine's refusal names dim.
         if not self._engine_takes(dim, self._ENGINE_MAX_DIM):
             return validated_config
 
         # Validate subvectors
         #
-        # An unset subvectors is derived from the dimension rather than fixed at
-        # 8. See _default_subvectors for what 8 produced and why the quantity
-        # that has to be held steady is the compression ratio.
+        # An unset subvectors is derived from the dimension. See
+        # DEFAULT_SUBVECTOR_WIDTH for why the quantity that has to be held
+        # steady is the compression ratio.
         subvectors = validated_config.get('subvectors')
         subvectors_was_derived = subvectors is None
         if subvectors_was_derived:
@@ -836,7 +808,7 @@ class VectorDatabase:
         validated_config['storage_mode'] = storage_mode
 
         # Calculate and warn about memory usage. It returns whether this
-        # configuration will ever train at its declared size, which the storage
+        # configuration never trains at its declared size, which the storage
         # mode warning below needs, because a mode warning describing what a
         # trained index holds describes a state an untrained one never reaches.
         never_trains = self._check_memory_usage(validated_config, dim, expected_size,
@@ -844,35 +816,25 @@ class VectorDatabase:
 
         # Say what the mode is for, and what it costs.
         #
-        # Three earlier versions of this warning each got the memory wrong in a
-        # different way. It quoted the compression ratio as a memory multiplier,
-        # which is a different quantity. Then it said the mode drops nothing.
-        # Then it said the mode drops the graph's own copy of every point, and
-        # quoted 0.69 times an unquantized index at 10,000 records of dimension
-        # 768 and 0.59 times at 100,000.
-        #
         # The graph has no copy of its own. A raw vector is held once, in a
         # store the graph is handed, and quantized_with_raw keeps that store and
         # adds the codes and the trained tables to it. Every term is an
         # addition, so the mode holds more than an unquantized index at every
         # record count and there is no break even to name.
         #
-        # The figures below are exact from this configuration rather than
-        # measured on somebody else's corpus, which is what every superseded
-        # version quoted. A ratio needs the graph's neighbour lists in the
-        # denominator and those are data dependent; these two terms are not.
+        # The figures below are exact from this configuration. A ratio needs the
+        # graph's neighbour lists in the denominator and those are data
+        # dependent; these two terms are not.
         #
-        # The warning names the query cost as well as the memory. It named the
-        # memory alone, and the memory is the smaller of the two: the mode is
-        # the only one that reranks, a rerank fetches candidates in proportion
-        # to the record count and rescores every one of them against a raw
-        # vector, and the traversal has to be as wide as the fetch. So the
-        # search cost grows with the record count where an unquantized search
-        # grows with its logarithm, and on a corpus whose codes rank badly the
-        # default fetch measured at 11.4 percent of the records. That is not a
-        # figure create() can predict, since it is a property of the caller's
-        # data, which is why the sentence points at the three keys that report
-        # it rather than quoting a number.
+        # The warning names the query cost as well as the memory, and the
+        # memory is the smaller of the two: the mode is the only one that
+        # reranks, a rerank fetches candidates in proportion to the record count
+        # and rescores every one of them against a raw vector, and the traversal
+        # has to be as wide as the fetch. So the search cost grows with the
+        # record count where an unquantized search grows with its logarithm.
+        # How deep the default fetch goes is a property of the caller's data
+        # that create() cannot predict, which is why the sentence points at the
+        # three keys that report it rather than quoting a number.
         #
         # Suppressed where the configuration never trains, because then no
         # codebook is built, no code is stored and the index holds exactly what
@@ -907,8 +869,8 @@ class VectorDatabase:
                 stacklevel=3
             )
         
-        # Final safety check: ensure all expected keys are present
-        # This is a final defensive programming - all the keys should already be set above, but added just in case
+        # Every key below is set above except max_training_vectors, which is
+        # None where it was not given.
         validated_config.setdefault('type', 'pq')
         validated_config.setdefault('subvectors', self._default_subvectors(dim))
         validated_config.setdefault('bits', 8)
@@ -941,12 +903,7 @@ class VectorDatabase:
     #
     # The scales are the largest magnitude a dimension reaches over the
     # sample, so what the sample has to see is the range of each dimension
-    # rather than its shape. Fitted on the first 10,000 records of three
-    # corpora of 100,000 and applied to all of them, the scales clipped a
-    # hundredth of a percent of the values and moved recall at 10 by between
-    # 0.0002 and 0.0014 against scales fitted on every record, once upward,
-    # so the sample is fit for the purpose at this size and a larger one
-    # would buy nothing measurable.
+    # rather than its shape.
     DEFAULT_INT8_TRAINING_SIZE = 10_000
 
     def _validate_int8_config(self, config: Dict[str, Any], dim: int,
@@ -1078,30 +1035,13 @@ class VectorDatabase:
         # centroid is fitted or guessed is how many points fall to it. At the
         # default of 8 bits the floor governs and the effective rate is 39
         # points per centroid.
-        #
-        # 39 points per centroid is the floor below which a codebook is
-        # fitted on too little data to be stable. Raising it to 256 was
-        # measured rather than assumed, at dim 768 over 100,000 records on an
-        # anisotropic embedding-like corpus, 100 queries:
-        #
-        #   training_size   per centroid   recall@10   build     90th pct depth
-        #        1,000            3.9        0.987      64 s          1,722
-        #       10,000           39.1        0.989     121 s          1,506
-        #       65,536          256.0        0.980     408 s          1,841
-        #
-        # 6.5 times the training set costs 3.4 times the build and returns
-        # slightly less recall, which is inside the 0.013 a codebook draw moves
-        # a quantized recall figure by. Training alone costs 3.1 s at 1,000
-        # vectors, 40.6 s at 10,000 and 306.2 s at 65,536, being linear in the
-        # training set. The default stays where it is because the measurement
-        # found nothing to buy.
         centroids_per_subvector = 2 ** bits
         min_samples_per_centroid = 20
 
         statistical_minimum = centroids_per_subvector * min_samples_per_centroid
 
         # Practical bounds
-        reasonable_minimum = 10000    # Always need at least this for diversity
+        reasonable_minimum = 10000    # The default's floor, for diversity
         reasonable_maximum = 200000   # Diminishing returns beyond this point
 
         return min(max(statistical_minimum, reasonable_minimum), reasonable_maximum)
@@ -1116,49 +1056,25 @@ class VectorDatabase:
     # The compression ratio is dim * 4 / subvectors, and dim / subvectors is the
     # subvector width, so the ratio is exactly four times the width. A fixed
     # subvector count is therefore a fixed code length and a ratio that moves
-    # with the dimension. The old default of 8 gave 32x at dim 64, 128x at 256,
-    # 384x at 768 and 768x at 1,536, so one configuration landed a caller in a
-    # different accuracy regime for every embedding model.
+    # with the dimension. A count of 8 gives 32x at dim 64, 128x at 256, 384x at
+    # 768 and 768x at 1,536, so one count lands a caller in a different
+    # accuracy regime for every embedding model.
     #
     # Recall follows the ratio and not the dimension, which is what makes a
-    # fixed width the right shape for the default. Measured on the realistic
-    # corpus at 10,000 records, recall at 10 with no rerank reads 0.187, 0.182
-    # and 0.184 at 128x for dims 256, 768 and 1,536, and 0.405 and 0.406 at 32x
-    # for dims 256 and 768. Two indexes at the same ratio return the same recall
-    # at different dimensions and two at the same subvector count do not.
+    # fixed width the right shape for the default. Two indexes at the same ratio
+    # return the same recall at different dimensions and two at the same
+    # subvector count do not.
     #
-    # A width of 32 is 128x. That is the highest ratio that returns recall at 10
-    # above 0.99 at the fetch the default rerank produces, at every corpus size
-    # measured. Recall at 10 at the default fetch, dim 768, 200 queries:
-    #
-    #   ratio   10,000 records   100,000 records
-    #   384x    0.9800           0.9935
-    #   192x    0.9850           0.9980
-    #   128x    0.9925           0.9980
-    #    64x    0.9995           1.0000
-    #
-    # The binding size is the smaller one, which is not where it was expected.
-    # At 100,000 records the fetch is 2 percent of the corpus and the deepest
-    # true neighbour sits at 1.92 percent, so even 384x clears the bar. At
-    # 10,000 records the fetch was the rerank floor of 200 when this was
-    # measured, and 384x needs 208.
-    #
-    # Going further down the ratio costs memory and build time and returns
-    # nothing on recall. At 100,000 records of dim 768, 32x holds 111MB more
-    # resident memory and builds in 521s against 170 for the same recall, and
-    # 16x holds 160MB more and builds in 846s. At 10,000 records 16x holds
-    # 93.8MB where an unquantized index holds 89.6, so the memory case is gone
-    # by then and a default cannot sit there.
+    # A width of 32 is 128x. Going further down the ratio costs memory and build
+    # time and returns nothing on recall.
     #
     # Query time is the one axis where a lower ratio can win, and it wins only
     # at the bottom of the range and only at scale. A lower ratio needs a
     # shallower fetch and pays more per candidate. Between 384x and 32x the two
-    # cancel and the latency at matched recall is flat. At 16x the fetch
-    # collapses, from 1,921 candidates at 128x to 222 at 100,000 records, and
-    # the query falls to 4.32ms against 13.08. That is a real trade and it is
+    # cancel and the latency at matched recall is flat, and at 16x the fetch
+    # collapses and the query time falls. That is a real trade and it is
     # documented in the README rather than taken by default, because it costs
-    # more memory than not quantizing at 10,000 records and five times the build
-    # at 100,000.
+    # memory and build time.
     DEFAULT_SUBVECTOR_WIDTH = 32
 
     # Floor on the derived count. A code is one byte per subvector, so a small
@@ -1174,40 +1090,10 @@ class VectorDatabase:
     # the subvector count. It binds above dim 6,144.
     DEFAULT_SUBVECTOR_CEILING = 192
 
-    # MEASURED_RECORD_OVERHEAD_BYTES, QUANTIZATION_REPAYS_SAVING_SHARE and
-    # _memory_saving_share used to sit here, modelling the share of an
-    # unquantized index that quantization removes. All three are gone, and the
-    # low dimension warning they drove is gone with them.
-    #
-    # The model had an unquantized record at two copies of its vector, one in a
-    # storage map and one inside the graph, and credited quantized_with_raw
-    # with replacing the graph's copy. There is one copy now, held in a store
-    # the graph is handed rather than owns, so the first half was wrong by a
-    # factor of two and the second half described a saving that does not
-    # happen.
-    #
-    # It was not replaced by a corrected version, because the quantity it
-    # returned cannot be computed from the configuration. The share is
-    # `dim * 4 - 2 * subvectors` over what a record costs in total, and that
-    # total carries the graph's neighbour lists, which are data dependent. On
-    # 50,000 records at m 32 the links and the bookkeeping came to 823 bytes a
-    # record on sift-128 and 1,152 on dbpedia-openai, a spread of 40 percent
-    # between two real corpora at the same record count and the same degree.
-    # The old constant of 2,740 was fitted as the residual after subtracting
-    # two copies of the vector, so it absorbed that spread into a figure that
-    # looked flat.
-    #
-    # Under any overhead in that range the share crosses one fifth below dim 64
-    # for quantized_only, which is under every embedding model in use, and it
-    # is negative at every dimension for quantized_with_raw. A gate that cannot
-    # fire on real data and a gate that is meaningless are not worth a fitted
-    # constant, so what survives is the break even arithmetic in
-    # _check_memory_usage. That needs no fitting, because the fixed bytes and
-    # the per record saving are both exact from the configuration alone.
-
     @staticmethod
     def _fixed_quantization_bytes(dim: int, subvectors: int, bits: int) -> int:
-        """Bytes a trained quantizer holds whatever the record count.
+        """The codebook and the centroid distance table a trained quantizer
+        holds whatever the record count, in bytes.
 
         The codebook is one centroid set per subvector, each of `2 ** bits`
         centroids of `dim // subvectors` float32, so `subvectors` cancels and
@@ -1248,7 +1134,8 @@ class VectorDatabase:
                    if self.DEFAULT_SUBVECTOR_FLOOR <= d <= self.DEFAULT_SUBVECTOR_CEILING]
 
         # A dimension below the floor, or one whose only divisors fall outside
-        # the clamp, has nothing to pick from. Fall back to every divisor.
+        # the clamp, has nothing to pick from. Fall back to every divisor no
+        # larger than the ceiling.
         if not allowed:
             allowed = [d for d in sorted(divisors) if d <= self.DEFAULT_SUBVECTOR_CEILING]
 
@@ -1275,8 +1162,12 @@ class VectorDatabase:
         Args:
             config: Validated quantization configuration
             dim: Vector dimension
-            expected_size: The declared record count, or None to skip the break
-                even check
+            expected_size: The declared record count, or None to skip the
+                check that the index reaches training_size and the break even
+                check. A value the engine refuses is read as None.
+            subvectors_was_derived: Whether subvectors was derived from dim,
+                which holds the compression warning to
+                4 * DEFAULT_SUBVECTOR_WIDTH rather than to 50.
 
         Every warning here carries stacklevel=4, because it is raised four
         frames below the caller: this method, `_validate_quantization_config`,
@@ -1305,10 +1196,9 @@ class VectorDatabase:
         # pair of centroids within a subvector. The matrix is symmetric and its
         # diagonal is zero, so only the strict upper triangle is held, being
         # subvectors * k * (k - 1) / 2 float32 for k centroids. That is 0.996MB
-        # at the default 8 subvectors of 8 bits, where the full square was
-        # 2.00MB. It is built at training and it is usually the larger of the
-        # two fixed costs, so a warning that counted only the codebook was
-        # looking at the smaller number.
+        # at 8 subvectors of 8 bits. It is built at training and it is usually
+        # the larger of the two fixed costs, so the warnings below count it
+        # beside the codebook.
         k = num_centroids_per_subvector
         sdc_bytes = subvectors * (k * (k - 1) // 2) * 4
         sdc_memory_mb = sdc_bytes / (1024 * 1024)
@@ -1372,10 +1262,7 @@ class VectorDatabase:
         # per record delta is plus 2 * subvectors and its fixed delta is plus
         # the tables. Both terms are positive and no N turns the sum negative,
         # so the mode has no break even and does not reach this arithmetic. The
-        # warning that names the mode says so directly instead. It was excluded
-        # here until recently on the claim that it drops nothing, then admitted
-        # on the claim that it drops the graph's own copy of every point. The
-        # graph has no copy of its own to drop.
+        # warning that names the mode says so directly instead.
         break_even = None
         per_record = original_bytes_per_vector - 2 * subvectors
         if storage_mode == 'quantized_only' and per_record > 0:
@@ -1404,11 +1291,8 @@ class VectorDatabase:
         # pay and does train, since the warnings above already cover the other
         # cases. At most one of the three fires.
         #
-        # The threshold was 100MB while the table was a full square. Halving the
-        # table halved the quantity the threshold measures, so it halves with
-        # it, keeping the same configurations in scope. At dim 1536 with 512
-        # subvectors of 8 bits the fixed memory is 65.2MB, which fired at 129.5MB
-        # against 100 before this change and fires at 65.2MB against 50 after it.
+        # At dim 1536 with 512 subvectors of 8 bits the fixed memory is 65.2MB,
+        # which is above the threshold of 50MB.
         if fixed_memory_mb > 50 and not cannot_pay and not never_trains:
             warnings.warn(
                 f"Large fixed quantization memory: {fixed_memory_mb:.1f}MB, being "
@@ -1420,19 +1304,9 @@ class VectorDatabase:
                 stacklevel=4
             )
 
-        # A low dimension warning used to sit here, firing where a model put the
-        # saving below a fifth of what an unquantized index holds. The model is
-        # gone and this went with it; the note where it stood says why. Both
-        # halves of what it was for are still covered. quantized_with_raw is
-        # described by the warning that names the mode, and quantized_only is
-        # covered by the break even warning above, which is exact rather than
-        # modelled.
-
-        # A `compression_ratio < 4` branch used to sit here, advising a larger
-        # subvectors count for better compression. It could not fire and the
-        # advice was backwards. subvectors is validated at no more than dim, so
-        # the ratio is at least dim * 4 / dim, which is exactly 4 and never
-        # below it. Raising subvectors lowers the ratio rather than raising it.
+        # subvectors is validated at no more than dim, so the ratio is at least
+        # dim * 4 / dim, which is exactly 4 and never below it. Raising
+        # subvectors lowers the ratio rather than raising it.
 
         # Warn about extremely high compression. The ratio is dim * 4 /
         # subvectors, so only subvectors moves it. bits sets the centroid count

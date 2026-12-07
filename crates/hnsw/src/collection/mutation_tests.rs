@@ -93,11 +93,12 @@ fn terms_by_id(collection: &Collection) -> Vec<String> {
 /// record carries terms across that gap and not ids: the ids are issued
 /// under the mutation guard as the record is inserted, after the clear.
 ///
-/// The sequence this holds is the one that used to go wrong. A caller
-/// counted "zebra yak" into ids 0 and 1 outside the mutation guard, `clear`
-/// emptied the dictionary, the caller inserted its postings over 0 and 1,
-/// the next text "apple" took id 0, and a search for "apple" returned the
-/// record that never held it while a search for "zebra" returned nothing.
+/// The sequence this guards against: were the ids issued outside the
+/// mutation guard, a caller could count "zebra yak" into ids 0 and 1,
+/// `clear` could empty the dictionary, the caller would insert its postings
+/// over 0 and 1, the next text "apple" would take id 0, and a search for
+/// "apple" would return the record that never held it while a search for
+/// "zebra" would return nothing.
 #[test]
 fn clear_between_a_records_tokenizing_and_its_insert_cannot_reissue_its_terms() {
     let collection = text_collection();
@@ -215,10 +216,11 @@ fn a_search_never_returns_a_record_that_never_held_the_term_under_concurrent_cle
 /// held through the search, so the clear waits at the record set's guard
 /// until the page is made.
 ///
-/// The sequence this holds is the read half of the one above. A query
-/// counted "zebra" into id 0 and released the dictionary, `clear` emptied
-/// it, the next text "apple" took id 0, and the query then searched the
-/// postings over id 0 and returned the record that never held "zebra".
+/// The sequence this guards against is the read half of the one above: were
+/// the dictionary let go between the count and the search, a query could
+/// count "zebra" into id 0, `clear` could empty the dictionary, the next text
+/// "apple" would take id 0, and the query would search the postings over id
+/// 0 and return the record that never held "zebra".
 /// The interleaving is arranged rather than raced for. The mutation is
 /// started from the hook the query runs once its ids are counted, with
 /// every guard the query holds still held, and the hook waits for the

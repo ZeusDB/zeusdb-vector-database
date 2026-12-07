@@ -84,7 +84,7 @@ def test_another_process_holding_the_journal_refuses_a_load_and_a_save(tmp_path)
 
 def test_a_killed_holder_releases_the_lock(tmp_path):
     """The system releases a killed holder's lock with its process. Windows
-    may take a few milliseconds after the process has exited, so the load is
+    may release it a moment after the process has exited, so the load is
     tried again for a bounded time."""
     child, path, _ = holder(tmp_path, "killed.zdb")
     child.kill()
@@ -387,7 +387,7 @@ def test_a_save_or_backup_whose_lock_file_this_process_cannot_write_writes_nothi
 def test_a_save_writes_nothing_while_another_holder_holds_the_lock(tmp_path):
     """A save writes nothing while another holder holds the directory's lock
     shared, where this process cannot write the lock file. The other holder
-    stands for a second such save, which held the lock shared beside the
+    stands for a second such save, which would hold the lock shared beside the
     first."""
     path = tmp_path / "held.zdb"
     lock = tmp_path / "held.zdb.zdblock"

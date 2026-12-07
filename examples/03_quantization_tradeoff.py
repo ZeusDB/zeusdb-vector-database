@@ -1,7 +1,7 @@
 """Measure what product quantization costs you, on your own machine.
 
-Quantization is a memory decision that costs accuracy, and above about 25,000
-records it costs query time as well. The size of the accuracy cost is much
+Quantization is a memory decision that costs accuracy, and past some record
+count it costs query time as well. The size of the accuracy cost is much
 larger than most people expect, and one of the two storage modes cannot recover
 it at all. This file builds the same 3,000 vectors three ways, measures the
 memory each holds and the recall each returns against exact search, and prints
@@ -10,9 +10,8 @@ the comparison.
 At 3,000 records the reranked quantized search is still faster than an
 unquantized one. It stops being faster somewhere above that, because the rerank
 fetch grows with the corpus and the graph traversal has to be as wide as the
-fetch. Where it stops depends on your data. On clustered vectors of dimension
-768 it is between 10,000 and 15,000 records, and on real OpenAI embeddings it is
-near 25,000. See the README for the measured tables.
+fetch. Where it stops depends on your data. See the README for the measured
+tables.
 
 How deep the fetch has to go is measured on your own data when training
 completes, not set by a formula, so `get_stats()["rerank_default_fetch"]` tells
@@ -80,7 +79,7 @@ def build(vectors, ids, storage_mode):
         config = dict(PQ, storage_mode=storage_mode)
 
     # create() warns when a configuration looks unbalanced, and quantized_with_raw
-    # always warns because it holds raw vectors as well as codes. The warnings are
+    # warns because it holds raw vectors as well as codes. The warnings are
     # silenced here so that the measurements below are the only output.
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
@@ -142,18 +141,15 @@ def main():
     # they are larger than everything the records themselves hold, which is why
     # they are in the total rather than left out of it.
     # get_stats() reports the codes, the raw vectors, the codebook, the table,
-    # the graph and the hash tables that find a record, and total_memory_mb is
-    # the sum of those six. The bookkeeping is not one of the columns here, and
-    # it is why every total below exceeds the columns beside it. It is set by
-    # the record count rather than by the dimension, and the mode holding both
-    # a raw vector and a code carries one more table than the other two. The
-    # graph
-    # owns a second copy of every point on top of its neighbour lists, and that
-    # copy used to be a second one: the index held a map of raw vectors and
-    # the graph held its own arena of the same bytes. The map is gone,
-    # so there is one copy, the raw column prices it, and the graph column
-    # prices what the graph holds apart from it. That is why the graph column
-    # is close to equal across the three modes and the total is not.
+    # the table of centroid norms, the graph and the bookkeeping, which holds
+    # the hash tables that find a record, and total_memory_mb is the sum of
+    # those seven. The norm table and the bookkeeping are not columns here, and
+    # they are why every total below exceeds the columns beside it. The
+    # bookkeeping is set by the record count rather than by the dimension.
+    # There is one copy of every raw vector, the raw column prices it, and the
+    # graph column prices what the graph holds apart from it. That is why the
+    # graph column is close to equal across the three modes and the total is
+    # not.
     print("stored per mode")
     print(f"  {'mode':<20s} {'raw':>6s} {'codes':>6s} {'raw MB':>7s} {'code MB':>8s} "
           f"{'fixed MB':>9s} {'graph MB':>9s} {'total':>6s}")
@@ -229,8 +225,8 @@ def main():
     print()
 
     # With rerank on, a score is a raw vector distance. With rerank=0 it is an
-    # ADC estimate off the codes. The two are on different scales and comparing
-    # them across a configuration change is meaningless.
+    # ADC estimate off the codes, the distance to the record's reconstruction.
+    # The two are on the scale of the space and differ by the quantization error.
     reranked = with_raw.search(queries[0], top_k=1)[0]["score"]
     estimated = with_raw.search(queries[0], top_k=1, rerank=0)[0]["score"]
     print(f"same query, same index, scores on different scales: "

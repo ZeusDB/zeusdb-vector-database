@@ -1,14 +1,17 @@
 //! What the journal's tests share: a temporary folder, a journal read back
 //! by hand, a journal damaged for a repair, a graph dump whose topology is
-//! damaged, faults armed on a journal's directory, a record of the interval
-//! thread's syncs through that directory, a storage on a medium that
-//! refuses every write, and what a thread says while a test holds a write.
+//! damaged, the journaled directories at older formats kept as fixtures,
+//! faults armed on a journal's directory, a record of the interval thread's
+//! syncs through that directory, a storage on a medium that refuses every
+//! write, and what a thread says while a test holds a write.
 //!
 //! A device fault cannot be produced on demand, so a failure is injected
-//! through a journal directory that fails a chosen write, sync, cut or
-//! creation, and a medium that refuses writes is a storage that answers
-//! every write with the system's refusal. Both wrap the filesystem storage
-//! and pass every other call through.
+//! through a storage whose journal directory fails a chosen write, sync,
+//! cut, creation, removal or opening and whose sync of the directory in
+//! place can fail, and a medium that refuses writes is a storage that
+//! answers every write with the system's refusal and has nothing of its
+//! own to sync. Both wrap the filesystem storage and pass every other call
+//! through.
 
 #![allow(clippy::disallowed_types)]
 
@@ -271,8 +274,9 @@ pub(super) const DAMAGED_CALL_RECORDS: usize = 3;
 ///
 /// Returns the calls a repair keeps, being every call before the one the
 /// damage touches, and the bytes the repair sets aside, being that call's
-/// first byte and every byte after it, segment by segment. Each call is
-/// four records, three inserts and the commit, from sequence one.
+/// first byte and every byte after it, segment by segment, or for `header`
+/// every byte from the first of the segment whose header is damaged. Each
+/// call is four records, three inserts and the commit, from sequence one.
 ///
 /// For `stale` a checkpoint follows the first four calls, so the second
 /// segment holds the last two calls and the first is deleted, and a copy of
@@ -407,9 +411,9 @@ pub(super) fn damaged_journal(
     (kept, aside)
 }
 
-/// What a quarantine holds: every file but the reports, by name in name
-/// order with its bytes, the folders in name order, and whether any folder
-/// holds the marker of an unfinished repair.
+/// What a quarantine holds: every file but the reports and the markers, by
+/// name in name order with its bytes, the folders in name order, and whether
+/// any folder holds the marker of an unfinished repair.
 pub(super) type Quarantine = (Vec<(String, Vec<u8>)>, Vec<String>, bool);
 
 /// What the quarantine of the journal beside `directory` holds.
@@ -440,14 +444,14 @@ pub(super) fn quarantine_of(directory: &Path) -> Quarantine {
 }
 
 // ============================================================================
-// THE FIXTURES OLDER RELEASES WROTE
+// THE FIXTURES AT OLDER FORMATS
 // ============================================================================
 
-/// The journaled directories older releases wrote, under
-/// `tests/fixtures/formats`: a raw index at 3.0.0 and one trained with
-/// scalar quantization at 3.1.0, both by 0.11.0, and one with a text space
-/// at 4.0.0 by 0.13.0. Each folder holds `journaled.zdb`, the journal of
-/// format version 1 beside it, ending in a torn tail, and `expected.json`.
+/// The journaled directories at older formats, under
+/// `tests/fixtures/formats`: a raw index at 3.0.0, one trained with scalar
+/// quantization at 3.1.0, and one with a text space at 4.0.0. Each folder
+/// holds `journaled.zdb`, the journal of format version 1 beside it, ending
+/// in a torn tail, and `expected.json`.
 pub(super) const FIXTURES: [&str; 3] = [
     "v3.0.0-journaled",
     "v3.1.0-journaled-int8",
@@ -467,7 +471,7 @@ pub(super) fn fixture_folder(name: &str) -> PathBuf {
 
 /// A copy of the fixture `name` under `into`, and the directory in it to
 /// load. A load upgrades the directory it opens, so a test loads a copy and
-/// the fixture stays as the release wrote it.
+/// the fixture stays as it is.
 pub(super) fn copy_fixture(name: &str, into: &Path) -> PathBuf {
     let target = into.join(name);
     copy_tree(&fixture_folder(name), &target);
@@ -491,8 +495,8 @@ fn vector_hex(vector: &[f32]) -> String {
 
 /// Hold `collection` to what the fixture `name` records: every record it
 /// names held with its vector, bit for bit, and its metadata, no record it
-/// names absent held, nothing else held, and the term count where it records
-/// one.
+/// names absent held, nothing else held, and the term count it records, or
+/// no term count where it records none.
 pub(super) fn holds_fixture(collection: &super::Collection, name: &str) -> Result<(), String> {
     let expected = fixture_expected(name);
     let records = expected["records"].as_object().unwrap();
@@ -908,8 +912,9 @@ impl JournalFile for FaultyFile {
     }
 }
 
-/// A collection's storage on the filesystem whose journal is reached through
-/// the faults a test arms. Every other call is the filesystem's.
+/// A collection's storage on the filesystem whose journal, and whose sync of
+/// the directory in place, are reached through the faults a test arms. Every
+/// other call is the filesystem's.
 #[derive(Debug)]
 pub(super) struct FaultyStorage {
     inner: FsStorage,
@@ -1212,9 +1217,10 @@ pub(super) fn among(guards: &[String], name: &str) -> bool {
 
 /// The guard a thread waits at among `guards`, the guards a held phase
 /// holds, read from what it says past any wait at another guard. A thread
-/// that answers first went on without waiting for the phase, and one that
-/// says nothing more within `limit` hung, and either fails the check with
-/// `expected`, the words of what the check needs.
+/// that answers first went on without waiting for the phase, one that says
+/// nothing more within `limit` hung, and one whose channel closes without a
+/// word ended first, and each fails the check with `expected`, the words of
+/// what the check needs.
 pub(super) fn waited_among<T>(
     said: &mpsc::Receiver<Said<T>>,
     limit: Duration,

@@ -27,7 +27,7 @@ def test_pq_basic_configuration():
         'training_size': 1000
     }
     
-    # ✅ EXPECT the compression warning (1536÷8 = 192x compression > 50x)
+    # ✅ EXPECT the compression warning (1536 * 4 / 8 = 768x compression > 50x)
     with pytest.warns(UserWarning, match="Very high compression ratio.*768.0x.*may significantly impact recall quality"):
         index = vdb.create(
             "hnsw", 
@@ -51,7 +51,7 @@ def test_pq_basic_configuration():
     assert not quant_info['is_trained']
 
 # ------------------------------------------------------------
-# Test 31: PQ Configuration Validation - FIXED
+# Test 31: PQ Configuration Validation
 # ------------------------------------------------------------
 def test_pq_configuration_validation():
     vdb = VectorDatabase()
@@ -76,21 +76,19 @@ def test_pq_configuration_validation():
         invalid_config = {'type': 'ivf', 'subvectors': 8, 'bits': 8, 'training_size': 1000}
         vdb.create("hnsw", dim=1536, quantization_config=invalid_config)
 
-    # ✅ FIXED: Update expected compression ratio from 96.0x to 192.0x
+    # ✅ EXPECT the compression warning (1536 * 4 / 32 = 192x compression > 50x)
     with pytest.warns(UserWarning, match="Very high compression ratio.*192.0x.*may significantly impact recall quality"):
         warning_config = {'type': 'pq', 'subvectors': 32, 'bits': 4, 'training_size': 1000}
         index = vdb.create("hnsw", dim=1536, quantization_config=warning_config)
         assert index is not None  # Should still create successfully
     
-    # A ratio below the threshold does not draw the compression warning. dim 64
-    # draws the warning that quantization does not repay there, which
-    # test_quantization_warns_where_the_dimension_cannot_repay is the subject
-    # of, so this asserts the absence of the compression one rather than the
-    # absence of every warning.
+    # A ratio below the threshold does not draw the compression warning. This
+    # asserts the absence of the compression one rather than the absence of
+    # every warning.
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         reasonable_config = {'type': 'pq', 'subvectors': 8, 'bits': 8, 'training_size': 1000}
-        index = vdb.create("hnsw", dim=64, quantization_config=reasonable_config)  # 64÷8=8x compression
+        index = vdb.create("hnsw", dim=64, quantization_config=reasonable_config)  # 64*4/8=32x compression
         assert index is not None
     assert not [w for w in caught if "compression ratio" in str(w.message)]
 
@@ -136,8 +134,7 @@ def test_pq_training_trigger_and_progress():
     assert result.is_success()
     
     # Exactly 50% progress. This is a collected count over a configured target,
-    # 500 over 1000, so nothing about it is approximate and the tolerance of 5.0
-    # it carried was hiding that.
+    # 500 over 1000, so nothing about it is approximate.
     progress = index.get_training_progress()
     assert progress == 50.0
     assert index.training_vectors_needed() == 500
@@ -175,7 +172,7 @@ def test_pq_memory_usage_and_compression():
         'training_size': 1000
     }
     
-    # ✅ EXPECT the compression warning (1536÷16 = 96x compression > 50x)
+    # ✅ EXPECT the compression warning (1536 * 4 / 16 = 384x compression > 50x)
     with pytest.warns(UserWarning, match="Very high compression ratio.*384.0x.*may significantly impact recall quality"):
         index = vdb.create(
             "hnsw", 
@@ -220,11 +217,8 @@ def test_pq_memory_usage_and_compression():
 def test_pq_quantized_search_and_batch_operations():
     """Search behaviour on a quantized index, built from one oversized batch.
 
-    This carries the distinguishing content of two earlier tests that each
-    built their own PQ index, added 1000 to 1500 vectors, asserted
-    is_quantized() and then asserted a search returned results. The shared
-    setup is now a single index and a single k-means run, and every clause that
-    distinguished the two is asserted below exactly once.
+    One index and one k-means run carry every clause below, each asserted
+    once.
     """
     vdb = VectorDatabase()
 
@@ -315,11 +309,11 @@ def test_pq_different_configurations():
     vdb = VectorDatabase()
     
     configs = [
-        # High compression, lower quality
+        # Lowest compression of the three, 512 * 4 / 32 = 64x
         {'subvectors': 32, 'bits': 4, 'name': 'high_compression', 'expected_ratio': 64.0},
         # Balanced
         {'subvectors': 16, 'bits': 8, 'name': 'balanced', 'expected_ratio': 128.0},
-        # Lower compression, higher quality  
+        # Highest compression of the three, 512 * 4 / 8 = 256x
         {'subvectors': 8, 'bits': 8, 'name': 'high_quality', 'expected_ratio': 256.0},
     ]
     
@@ -373,9 +367,7 @@ def test_pq_different_configurations():
     for name, index in indexes.items():
         results = index.search(query_vector, top_k=5)
         # 1,000 records and top_k of 5, so the traversal has no shortage of
-        # candidates and returns a full page. The count is a golden value tied to
-        # the seed above and to the current graph construction, which is what
-        # makes it worth asserting exactly.
+        # candidates and returns a full page.
         assert len(results) == 5
 
         # All configurations should return valid results
@@ -676,10 +668,8 @@ def test_storage_mode_configuration():
             expected_size=1500
         )
     
-    # Verify we got both warnings. The storage mode warning used to quote the
-    # compression ratio as a memory multiplier and this asserted the 128.0x it
-    # printed. That was the wrong quantity, so it quotes no multiplier now and
-    # this asserts the fact it does state.
+    # Verify we got both warnings. The storage mode warning quotes no memory
+    # multiplier, and this asserts the fact it does state.
     warning_messages = [str(w.message) for w in warning_info.list]
     assert any("Very high compression ratio" in msg for msg in warning_messages)
     assert any("storage_mode='quantized_with_raw' is the accuracy mode rather than "
@@ -735,8 +725,7 @@ def test_storage_mode_configuration():
     assert raw_memory_with_raw > raw_memory_only  # quantized_with_raw uses more memory
 
     # Which records still have a raw vector, which is what raw_vectors_stored
-    # above can be checked against. This key replaced memory_savings, which read
-    # "maximum" under quantized_only and was not a maximum of anything.
+    # above can be checked against. get_stats reports no memory_savings key.
     assert stats1["raw_vectors_retained"] == "none_once_trained"
     assert stats2["raw_vectors_retained"] == "all_records"
     assert "memory_savings" not in stats1 and "memory_savings" not in stats2
@@ -754,14 +743,11 @@ def test_storage_mode_configuration():
         assert float(stats["sdc_table_memory_mb"]) == pytest.approx(expected_sdc_mb,
                                                                    abs=0.01)
 
-    # And the point the storage mode warning used to get wrong. The codes are
-    # 128x smaller than the vectors. quantized_only now holds codes alone once
-    # trained, so on vectors and codes the gap between the modes is close to
-    # that ratio rather than the fifth it was while the training records stayed
-    # at full width. It lands at 118 rather than 128 here only because the
-    # reported figures carry two decimal places. Both modes still pay the same
-    # 1.25 MB of fixed cost, which at this record count is larger than
-    # everything the records themselves hold.
+    # The codes are 128x smaller than the vectors. quantized_only holds codes
+    # alone once trained, so on vectors and codes the gap between the modes is
+    # close to that ratio. Both modes pay the same 1.25 MB of fixed cost, which
+    # at this record count is larger than everything the records themselves
+    # hold.
     assert stats1["quantization_compression_ratio"] == "128.0x"
 
     # The vectors, not the block that holds them. `raw_vectors_memory_mb` is the
@@ -794,8 +780,7 @@ def test_storage_mode_configuration():
     # vector and quantized_only kept only its code. The first reads back exactly,
     # to float32 precision against the unit vector cosine normalization produced
     # on insert. The second reads back a reconstruction, which is close but not
-    # equal. This used to be a comment saying exactness could not easily be
-    # tested.
+    # equal.
     supplied = np.asarray(training_data[1100]["vector"], dtype=np.float64)
     supplied /= np.linalg.norm(supplied)
     from_raw = np.asarray(records2[0]["vector"], dtype=np.float64)
@@ -811,9 +796,7 @@ def test_storage_mode_configuration():
     search1 = index_only.search(query_vector, top_k=5)
     search2 = index_with_raw.search(query_vector, top_k=5)
 
-    # 1,200 records and top_k of 5, so both modes return a full page. The counts
-    # are golden values tied to the seed above and to the current graph
-    # construction.
+    # 1,200 records and top_k of 5, so both modes return a full page.
     for hits in (search1, search2):
         assert len(hits) == 5
         assert all(r["id"].startswith("doc_") for r in hits)
@@ -825,12 +808,6 @@ def test_storage_mode_configuration():
     filtered1 = index_only.search(query_vector, filter={"category": "A"}, top_k=3)
     filtered2 = index_with_raw.search(query_vector, filter={"category": "A"}, top_k=3)
 
-    # Left as an upper bound deliberately. The filter is applied to the
-    # candidates the graph returned rather than driving the traversal, so a
-    # filtered search can legitimately return nothing. The two modes measured 1
-    # and 3 here on the same data and the same query, which is the evidence that
-    # the count is a property of the traversal rather than of the data, so an
-    # exact assertion would be wrong in principle even though it passes today.
     # What holds is that every result matches the filter.
     assert len(filtered1) <= 3 and len(filtered2) <= 3
     for result in filtered1 + filtered2:
@@ -894,8 +871,9 @@ def test_storage_mode_error_handling():
     # get_stats reports the configured storage mode from construction, while
     # get_storage_mode reports the current lifecycle state, so the default is
     # observable without adding any data. What quantized_only then does at
-    # runtime, storing raw vectors up to training_size and codes for every
-    # vector, is asserted for the explicit mode in test_storage_mode_configuration.
+    # runtime, holding raw vectors until training completes and codes alone
+    # after it, is asserted for the explicit mode in
+    # test_storage_mode_configuration.
     assert default_index.get_stats()["storage_mode"] == "quantized_only"
     assert default_index.get_storage_mode() == "raw_collecting_for_training"
 
@@ -925,10 +903,9 @@ def test_storage_mode_error_handling():
     search_results = no_quant_index.search(query, top_k=2)
     assert len(search_results) == 2
 
-    # The lifecycle transition that used to close this test, a
-    # raw_collecting_for_training to quantized_active walk at dim 192 with
-    # quantized_with_raw, is covered without a second k-means run. The
-    # transition itself is asserted phase by phase in
+    # A raw_collecting_for_training to quantized_active walk under
+    # quantized_with_raw is covered by other tests, without a second k-means
+    # run here. The transition itself is asserted phase by phase in
     # test_pq_storage_mode_transition_completes_training, the pre-training
     # state in test_pq_training_trigger_and_progress, the quantized_active
     # state in test_pq_stats_and_information, and the quantized_with_raw
@@ -936,19 +913,18 @@ def test_storage_mode_error_handling():
     # test_pq_overwrite_after_training_quantized_with_raw.
 
 # ------------------------------------------------------------
-# Shared setup for the ported overwrite and rebuild coverage
+# Shared setup for the overwrite and rebuild coverage
 # ------------------------------------------------------------
 # Every test below uses dim 8 over 4 subvectors with training_size set
-# explicitly. Benchmark 43 omitted training_size, so
-# _calculate_smart_training_size(4, 8) returned 10,000 against 5,500 added
-# vectors, training never completed, and every overwrite it claimed to test in
-# a quantized state actually ran in raw_collecting_for_training. Setting
-# training_size to its 1000 minimum and adding 1,010 vectors reaches the
-# quantized state for the cost of one k-means run at sub dimension 2.
+# explicitly, since an unset one resolves through
+# _calculate_smart_training_size(4, 8) to 10,000. Setting training_size to its
+# 1000 minimum and adding 1,010 vectors reaches the quantized state for the
+# cost of one k-means run at sub dimension 2.
 #
 # 8 * 4 / 4 is 8x compression, below the 50x threshold in _check_memory_usage,
-# so quantized_only emits no warning. quantized_with_raw warns unconditionally
-# and that warning is matched where it is used.
+# so neither mode draws the compression warning. quantized_only warns that it
+# cannot repay its fixed cost at the sizes declared below, and the
+# quantized_with_raw warning is matched where it is used.
 PQ_DIM = 8
 PQ_TRAINING_SIZE = 1000
 PQ_TOTAL = 1010
@@ -1002,7 +978,6 @@ def _duplicate_ids(hits):
 # Test 78: Overwrite while still collecting vectors for training
 # ------------------------------------------------------------
 def test_pq_overwrite_while_collecting_for_training():
-    """The state benchmark 43 actually exercised, which was itself untested."""
     vdb = VectorDatabase()
     index = vdb.create("hnsw", dim=PQ_DIM,
                        quantization_config=_overwrite_pq_config("quantized_only"),
@@ -1099,10 +1074,7 @@ def test_pq_overwrite_after_training_quantized_only():
     assert after["storage_mode"] == "quantized_only"
 
     # contains, list and get_records agree on which ids the index holds, and
-    # they agree with get_vector_count. All three read the id map now. contains
-    # and list used to read the raw vector map, so under quantized_only they
-    # were blind to a record added after training while get_records
-    # reconstructed it from its code.
+    # they agree with get_vector_count. All three read the id map.
     assert index.contains("target")
     assert len(index.list(number=PQ_TOTAL + 100)) == PQ_TOTAL + 1
     assert "target" in {rid for rid, _ in index.list(number=PQ_TOTAL + 100)}
@@ -1147,7 +1119,7 @@ def test_pq_overwrite_after_training_quantized_with_raw():
     assert int(after["quantized_codes_stored"]) == PQ_TOTAL + 1
     assert after["storage_mode"] == "quantized_with_raw"
 
-    # Unlike quantized_only, the raw map keeps the record visible everywhere.
+    # As under quantized_only, the id map keeps the record visible everywhere.
     assert index.contains("target")
     assert len(index.list(number=PQ_TOTAL + 100)) == PQ_TOTAL + 1
 
@@ -1166,7 +1138,7 @@ def test_pq_overwrite_after_training_quantized_with_raw():
 # Test 81: The storage mode transition through all three phases
 # ------------------------------------------------------------
 def test_pq_storage_mode_transition_completes_training():
-    """The lifecycle benchmark 43 named but never reached, at 1010 vectors."""
+    """The storage mode lifecycle through every phase, at 1010 vectors."""
     vdb = VectorDatabase()
     index = vdb.create("hnsw", dim=PQ_DIM,
                        quantization_config=_overwrite_pq_config("quantized_only"),
@@ -1233,7 +1205,7 @@ def test_pq_storage_mode_transition_completes_training():
 # Test 82: rebuild_with_quantization
 # ------------------------------------------------------------
 def test_pq_rebuild_with_quantization():
-    """The only call site anywhere was benchmark 23, which is otherwise obsolete."""
+    """rebuild_with_quantization on a plain, an untrained and a trained index."""
     vdb = VectorDatabase()
 
     # An index with no quantization configured returns False rather than raising.
@@ -1241,8 +1213,7 @@ def test_pq_rebuild_with_quantization():
     plain.add({"id": "a", "vector": [0.1] * PQ_DIM, "metadata": {}})
     assert plain.rebuild_with_quantization() is False
 
-    # A configured but untrained index also returns False. This is the case
-    # benchmark 23 asserted.
+    # A configured but untrained index also returns False.
     untrained = vdb.create("hnsw", dim=PQ_DIM,
                            quantization_config=_overwrite_pq_config("quantized_only"),
                            expected_size=2000)
@@ -1275,7 +1246,7 @@ def saved_pq_index(tmp_path_factory):
     Training runs k-means over PQ_TRAINING_SIZE vectors, so the index and the
     directory are built once and shared. No record holds a raw vector, since
     the mode releases the training records' raw copies at training completion,
-    so the loader reconstructs everything from the stored codes.
+    so a loaded index reconstructs every record from its stored codes.
     """
     index = _make_trained_pq_index("quantized_only")
     rng = np.random.default_rng(20260802)
@@ -1285,8 +1256,8 @@ def saved_pq_index(tmp_path_factory):
     code_only = ids[PQ_TRAINING_SIZE:]
 
     # What the live index returns for a record that exists only as codes. It
-    # reconstructs through the codebook, which is the same path the loader now
-    # uses, so this is the reference the reload must match.
+    # reconstructs through the codebook, as a loaded index does, so this is the
+    # reference the reload must match.
     before = {r["id"]: np.asarray(r["vector"], dtype=np.float64)
               for r in index.get_records(code_only, return_vector=True)}
     assert len(before) == PQ_TOTAL - PQ_TRAINING_SIZE
@@ -1303,11 +1274,9 @@ def saved_pq_index(tmp_path_factory):
 def test_pq_codebook_survives_save_and_load(tmp_path, saved_pq_index):
     """The restored codebook is the one that was written, byte for byte.
 
-    pq_centroids.bin used to be written and never read, so a reloaded index
-    held the zeros a fresh PQ starts with while reporting itself trained. Saving
-    that index wrote the zeros back, which destroyed the only thing that made
-    its coded records readable. The file is a Vec<Vec<Vec<f32>>>, whose encoding
-    is ordered, so comparing bytes across the two saves is meaningful.
+    pq_centroids.bin is a frame holding the centroid count, the width and
+    every value in subvector and centroid order, so comparing bytes across the
+    two saves is meaningful.
     """
     vdb = VectorDatabase()
     first = (saved_pq_index["path"] / "pq_centroids.bin").read_bytes()
@@ -1322,7 +1291,7 @@ def test_pq_codebook_survives_save_and_load(tmp_path, saved_pq_index):
     second = (second_dir / "pq_centroids.bin").read_bytes()
     assert second == first
 
-    # A third cycle is what used to be unrecoverable, so it is checked too.
+    # A third cycle is checked too.
     third_dir = tmp_path / "resaved_again.zdb"
     vdb.load(str(second_dir)).save(str(third_dir))
     assert (third_dir / "pq_centroids.bin").read_bytes() == first
@@ -1339,12 +1308,11 @@ def test_pq_codebook_survives_save_and_load(tmp_path, saved_pq_index):
 def test_pq_reconstructed_record_fidelity(saved_pq_index):
     """A reconstructed record is exactly what the live index returned.
 
-    A record with no raw vector is rebuilt through the codebook on load. Its
-    stored codes are put back as written rather than recomputed from the
-    reconstruction, which is why the reload adds no error at all rather than
-    compounding the quantization loss. The similarity against the original input
-    is asserted as a bound because the codebook comes from k-means, which is
-    seeded afresh on every training run.
+    A record with no raw vector is reconstructed through the codebook when it
+    is read. Its stored codes are put back as written rather than recomputed
+    from the reconstruction, which is why the reload adds no error at all
+    rather than compounding the quantization loss. The similarity against the
+    original input is asserted as a bound.
     """
     vdb = VectorDatabase()
     loaded = vdb.load(str(saved_pq_index["path"]))
@@ -1365,10 +1333,9 @@ def test_pq_reconstructed_record_fidelity(saved_pq_index):
         original = saved_pq_index["vectors"][int(record_id.split("_")[1])]
         similarities.append(cosine(after[record_id], original.astype(np.float64)))
 
-    # Measured at 0.9984 to 0.9993 over three training seeds at these settings,
-    # being 256 centroids over a two dimensional subvector. The bound leaves
-    # room for k-means variation while still failing on a wrong codebook, which
-    # scores near zero, or an all-zero one, which cannot be normalized at all.
+    # 256 centroids over a two dimensional subvector. The bound fails on a wrong
+    # codebook, which scores near zero, or an all-zero one, which cannot be
+    # normalized at all.
     assert min(similarities) > 0.95
     assert sum(similarities) / len(similarities) > 0.98
 
@@ -1385,17 +1352,10 @@ def test_pq_reconstructed_record_fidelity(saved_pq_index):
 # ------------------------------------------------------------
 # Shared setup for the quantized graph quality coverage
 # ------------------------------------------------------------
-# Until the symmetric distance table landed, DistPQ::eval returned infinity
-# whenever no query lookup table was set, and no insertion path sets one. Every
-# distance the graph builder saw was therefore the same value, the diversity
-# heuristic in select_neighbours rejected every candidate after the first, and
-# layer zero out-degree was exactly one for 99.64 percent of nodes. A traversal
-# reached 33 nodes of 10,000 whatever ef_search was set to, and recall at top_k
-# 10 was 0.0035 against 0.9995 for the raw path on the same data.
-#
-# The tests below are the public API half of that guard. The graph structure
-# itself is not reachable from Python, so the shuffle test that proves the
-# adjacency depends on the codes lives in the extension crate's own test module.
+# The tests below guard the graph built over codes through the public API.
+# The graph structure itself is not reachable from Python, so the shuffle test
+# that proves the adjacency depends on the codes lives in the core crate's
+# graph guard tests.
 #
 # 16 * 4 / 8 is 8x compression, below the 50x threshold in
 # _check_memory_usage, so neither mode warns about the ratio. Clustered unit
@@ -1406,9 +1366,7 @@ def test_pq_reconstructed_record_fidelity(saved_pq_index):
 # relative to this data that a handful of records quantize to identical codes,
 # and a record whose codes another record shares cannot be told apart from it
 # by any quantized search. That is the quantizer rather than the graph, but it
-# makes the self query assertion flap. Measured over three data seeds, four
-# subvectors gave 1 to 4 colliding records and recall 0.58 to 0.60, while eight
-# gave none and recall 0.78 to 0.79.
+# makes the self query assertion flap.
 GRAPH_DIM = 16
 GRAPH_SUBVECTORS = 8
 GRAPH_TRAINING_SIZE = 1000
@@ -1429,8 +1387,8 @@ def quantized_graph(request):
     """A trained quantized index over clustered data, plus its ground truth.
 
     Module scoped and parametrised, so both storage modes are covered for the
-    cost of two k-means runs. Both route through insert_pq_codes, so both were
-    affected identically and both have to be asserted.
+    cost of two k-means runs. Both build the graph over codes, so both are
+    asserted.
     """
     all_vectors = _graph_vectors(GRAPH_TOTAL + GRAPH_QUERIES, GRAPH_DIM, 20260804)
     data = all_vectors[:GRAPH_TOTAL]
@@ -1445,8 +1403,9 @@ def quantized_graph(request):
         "storage_mode": request.param,
     }
     with warnings.catch_warnings():
-        # quantized_with_raw warns unconditionally about its memory use, which
-        # is asserted where it is the subject rather than here.
+        # quantized_with_raw warns about its memory use unless expected_size is
+        # declared below training_size, which is asserted where it is the
+        # subject rather than here.
         warnings.simplefilter("ignore")
         index = VectorDatabase().create(
             "hnsw", dim=GRAPH_DIM, expected_size=GRAPH_TOTAL,
@@ -1482,10 +1441,8 @@ def _recall_at_10(index, fixture, ef_search=100):
 def test_quantized_graph_reaches_every_record(quantized_graph):
     """A request for every record returns every record.
 
-    This is the cheapest proxy for a sound graph and it fails hardest against
-    the old behaviour. The star the collapsed heuristic produced was reachable
-    only 33 nodes deep, so this request came back with 34 results regardless of
-    index size or ef_search. Any test that asked for a single page of ten saw
+    This is the cheapest proxy for a sound graph: a traversal that cannot reach
+    every node returns a short page here, where a single page of ten shows
     nothing wrong.
     """
     index = quantized_graph["index"]
@@ -1504,9 +1461,7 @@ def test_quantized_search_recall(quantized_graph):
     """Recall against brute force over the original vectors.
 
     The threshold is a floor rather than a match against the raw path, because
-    the remaining gap is quantization loss and not a graph defect. Measured at
-    0.78 to 0.79 at these settings over three data seeds. The old behaviour
-    scored under 0.01, so the margin is wide in the direction that matters.
+    the remaining gap is quantization loss and not a graph defect.
     """
     recall = _recall_at_10(quantized_graph["index"], quantized_graph)
     assert recall > 0.60, (
@@ -1520,14 +1475,11 @@ def test_quantized_search_recall(quantized_graph):
 def test_quantized_self_query(quantized_graph):
     """Handing a record's own vector back returns that record.
 
-    On the collapsed graph this succeeded 4 times in 500. It is the plainest
-    statement of whether the index works at all.
+    It is the plainest statement of whether the index works at all.
 
     A small allowance is left rather than demanding a clean sweep. Two records
     that quantize to the same codes are indistinguishable to any quantized
-    search, so whichever the ranking puts first is arbitrary, and the codebook
-    comes from k-means, which is seeded afresh on every run. Measured at zero
-    misses over three data seeds at these settings.
+    search, so whichever the ranking puts first is arbitrary.
     """
     index = quantized_graph["index"]
     data = quantized_graph["data"]
@@ -1552,11 +1504,6 @@ def test_quantized_self_query(quantized_graph):
 def test_rebuild_with_quantization_produces_a_sound_graph(quantized_graph):
     """The documented rebuild call has to build the same graph as training did.
 
-    It is the one place a quantized graph is built in bulk rather than one
-    record at a time, and it used to rebuild the degenerate star: calling it on
-    a healthy index took recall from 0.1220 back to 0.0065. A user reaching for
-    it to restore quantized search got the opposite.
-
     The index is rebuilt in place, which is safe because every later test takes
     its own copy of the results rather than the index state.
     """
@@ -1573,9 +1520,8 @@ def test_rebuild_with_quantization_produces_a_sound_graph(quantized_graph):
         f"{quantized_graph['mode']}"
     )
     # The rebuild quantizes from the same codebook, so it should land where it
-    # started rather than merely above the floor. Measured identical to four
-    # decimal places over three data seeds, and the bound leaves room for the
-    # insertion order to differ.
+    # started rather than merely above the floor, and the bound leaves room for
+    # the insertion order to differ.
     assert abs(after - before) < 0.05, (
         f"rebuild_with_quantization() moved recall from {before:.4f} to {after:.4f}"
     )
@@ -1592,13 +1538,14 @@ def test_quantized_symmetric_table_memory(quantized_graph):
     """The centroid pair table is the strict upper triangle, not the square.
 
     The distance from centroid i to centroid j equals the distance from j to i
-    and a centroid is at distance zero from itself, so a full square held every
-    value twice plus a zero diagonal. Only subvectors * k * (k - 1) / 2 floats
-    are stored, which at 16 subvectors of 8 bits is 1.99 MiB rather than 4 MiB.
+    and a centroid is at distance zero from itself, so a full square holds
+    every value twice plus a zero diagonal. Only subvectors * k * (k - 1) / 2
+    floats are stored, which at 16 subvectors of 8 bits is 1.99 MiB rather
+    than 4 MiB.
 
     The bound below is the halved figure with a little headroom. The square
-    layout is 2.008x it, so this fails against the previous behaviour by
-    slightly more than a factor of two.
+    layout is 2.008x it, so a square table fails the bound by nearly a factor
+    of two.
 
     It is reported apart from the codebook because it scales with subvectors
     and bits alone while the codebook also scales with the dimension.
@@ -1617,23 +1564,19 @@ def test_quantized_symmetric_table_memory(quantized_graph):
 # ------------------------------------------------------------
 # Shared setup for the rerank coverage
 # ------------------------------------------------------------
-# A sound quantized graph over lossy codes still loses recall. At top_k 10 it
-# was measured at 0.1235 against 0.9995 for the raw path on the same data, with
-# the graph returning exactly what an exhaustive scan of every code returns, so
-# the shortfall is the 64x compression rather than the traversal.
+# A sound quantized graph over lossy codes still loses recall, and the
+# shortfall is the compression rather than the traversal.
 #
 # Rerank closes it by over-fetching candidates with the codes and rescoring
 # them against the raw vectors the index kept. It applies to
 # quantized_with_raw, which holds a raw vector for every record, and not to
-# quantized_only, which holds one only for the records collected before
-# training. Rescoring a code held record against its reconstruction gains
-# nothing, because the reconstruction carries exactly the information the ADC
-# distance already used.
+# quantized_only, which holds none once trained. Rescoring a code held record
+# against its reconstruction gains nothing, because the reconstruction carries
+# exactly the information the ADC distance already used.
 #
 # Dimension 64 over 4 subvectors is 64x compression, the ratio every rerank
-# measurement here uses, which puts recall without rerank near 0.35 and leaves
-# the bounds below a wide margin. Twenty clusters and the same 0.15
-# perturbation as the graph fixture above.
+# measurement here uses. Twenty clusters and the same 0.15 perturbation as the
+# graph fixture above.
 RERANK_DIM = 64
 RERANK_SUBVECTORS = 4
 RERANK_TRAINING_SIZE = 1000
@@ -1656,8 +1599,8 @@ def _rerank_fixture(mode, seed=20260804):
     }
     with warnings.catch_warnings():
         # 64x compression trips the ratio warning, and quantized_with_raw warns
-        # about its memory unconditionally. Both are asserted where they are the
-        # subject rather than here.
+        # about its memory unless expected_size is declared below training_size.
+        # Both are asserted where they are the subject rather than here.
         warnings.simplefilter("ignore")
         index = VectorDatabase().create(
             "hnsw", dim=RERANK_DIM, expected_size=RERANK_TOTAL,
@@ -1707,10 +1650,8 @@ def _rerank_recall(fixture, **kwargs):
 def test_rerank_lifts_recall(rerank_index):
     """The whole point of the feature, asserted as a gap rather than a level.
 
-    Measured over two data seeds at these settings: 0.346 and 0.360 with rerank
-    off, 0.948 and 0.920 at factor 5, and 1.000 at the default factor of 20.
-    The pre-rerank behaviour is the rerank off arm, so the bound of 0.90 on the
-    default fails against it by more than half.
+    The rerank off arm is the search without rerank, and the bound of 0.90 on
+    the default fails against it.
     """
     off = _rerank_recall(rerank_index, rerank=0)
     on = _rerank_recall(rerank_index)
@@ -1730,8 +1671,8 @@ def test_rerank_lifts_recall(rerank_index):
 def test_rerank_returns_ordered_raw_distances(rerank_index):
     """What comes back is the cosine distance to the stored vector.
 
-    This is the behaviour change a caller feels. Without rerank the score is the
-    ADC distance, a sum of squared subvector distances against the codebook.
+    This is the behaviour change a caller feels. Without rerank the score is
+    the cosine distance from the query to the reconstruction the codes give.
     With it the score is 1 minus the cosine similarity against the raw vector,
     which is exactly what a raw index reports for the same pair.
     """
@@ -1768,10 +1709,7 @@ def test_quantized_only_does_not_rerank(rerank_index_code_only):
 
     The mode holds no raw vectors once trained, so the only thing available to
     rescore any candidate against is its reconstruction, and that carries
-    exactly the information the ADC distance already used. Measured at 10,000
-    records of dimension 768, recall at top_k 10 over the code held records
-    moved from 0.1320 to 0.1330 on one data draw and from 0.1440 to 0.1400 on
-    another, which is noise in both directions.
+    exactly the information the ADC distance already used.
     """
     index = rerank_index_code_only["index"]
     stats = index.get_stats()
@@ -1792,7 +1730,8 @@ def test_quantized_only_does_not_rerank(rerank_index_code_only):
                 f"rerank={setting} changed the page on a quantized_only index"
             )
 
-    # The scores are still ADC distances rather than cosine distances.
+    # The scores are still ADC distances, to the reconstruction, rather than
+    # cosine distances to the stored vector.
     query = rerank_index_code_only["queries"][0]
     hit = index.search(query.tolist(), top_k=10)[0]
     stored = rerank_index_code_only["data"][int(hit["id"].split("_")[1])]
@@ -1837,18 +1776,14 @@ def test_rerank_factor_is_honoured(rerank_index):
         )
 
 # ------------------------------------------------------------
-# Test 94: metadata filters still hold, and the pages get longer
+# Test 94: metadata filters still hold, and the pages are full
 # ------------------------------------------------------------
 def test_rerank_with_metadata_filter(rerank_index):
     """A filtered page is full whether rerank is on or off.
 
-    This test used to assert the opposite, and it was right to. The filter ran
-    after the graph had cut to top_k, so a filter admitting a quarter of the
-    index left a page of 2.74 results out of ten, and over-fetching for rerank
-    was the only thing that refilled it. The filter now decides which records
-    are ranked, on both paths, so neither the page length nor the page contents
-    depend on whether rerank is in play. Rerank still reorders the page it is
-    given, which is what the other rerank tests measure.
+    The filter decides which records are ranked, on both paths, so the page
+    length does not depend on whether rerank is in play. Rerank still reorders
+    the page it is given, which is what the other rerank tests measure.
     """
     index = rerank_index["index"]
 
@@ -1877,9 +1812,9 @@ def test_rerank_with_metadata_filter(rerank_index):
 def test_rerank_batch_matches_single(rerank_index):
     """Both batch paths rerank, and they agree with the single query path.
 
-    batch_search_internal switches to the parallel path above five queries, so
-    four and eight cover both. All three paths take the same plan, which is
-    resolved once in search rather than per query.
+    search_batch switches to the parallel path above five queries, so four and
+    eight cover both. All three paths take the same plan, which is resolved
+    once in search rather than per query.
     """
     index = rerank_index["index"]
     queries = [q.tolist() for q in rerank_index["queries"][:8]]
@@ -1936,11 +1871,12 @@ def test_rerank_excludes_removed_records(rerank_index):
     """The live record predicate runs inside the traversal, ahead of everything.
 
     It exists so a stranded graph node routes the search without consuming a
-    result slot. Over-fetching multiplies the slots, so a leak here
-    would be twenty times as visible as it was.
+    result slot. Over-fetching multiplies the slots, so a leak here would be
+    more visible than on an unreranked page.
 
-    This test removes records from the shared index, so it is last in the module
-    and nothing after it may rely on that fixture being whole.
+    This test removes records from the shared index, so it is the last test in
+    the module to use that fixture, and nothing after it may rely on that
+    fixture being whole.
     """
     index = rerank_index["index"]
     removed = [f"r_{i}" for i in range(400)]
@@ -1970,7 +1906,7 @@ def test_rerank_excludes_removed_records(rerank_index):
 def test_sdc_table_is_triangular_at_the_default_configuration():
     """The table holds subvectors * k * (k - 1) / 2 floats, not subvectors * k * k.
 
-    The matrix is symmetric and its diagonal is zero, so the square held every
+    The matrix is symmetric and its diagonal is zero, so the square holds every
     off diagonal value twice and a row of zeros besides. At the default 8
     subvectors of 8 bits that is 0.996 MiB rather than 2.000 MiB.
 
@@ -2002,7 +1938,7 @@ def test_sdc_table_is_triangular_at_the_default_configuration():
     assert float(index.get_stats()["sdc_table_memory_mb"]) < 1.05
 
 # ------------------------------------------------------------
-# Test 107: the triangular table still orders neighbour selection
+# Test 107: the triangular table orders neighbour selection
 # ------------------------------------------------------------
 def test_recall_survives_the_triangular_table(quantized_graph):
     """Recall at a fixed configuration, which a mis-indexed table would sink.
@@ -2010,9 +1946,7 @@ def test_recall_survives_the_triangular_table(quantized_graph):
     The table is read on every graph construction comparison, so an offset that
     lands on the wrong pair, or spills into the next subvector's plane, feeds
     neighbour selection values belonging to other centroids. That does not
-    raise, it degrades. Measured at 0.78 to 0.79 here, and under 0.01 when the
-    distance was a constant, so the floor is far below the working value and
-    far above the broken one.
+    raise, it degrades.
     """
     recall = _recall_at_10(quantized_graph["index"], quantized_graph, ef_search=100)
     assert recall > 0.60, (
@@ -2027,12 +1961,11 @@ def test_fixed_memory_warning_fires_when_quantization_cannot_pay():
     """Below the break even record count the warning fires, above it it does not.
 
     Break even is fixed bytes / (dim * 4 - 2 * subvectors), independent of
-    training_size now that the training records are released at training
+    training_size, since the training records are released at training
     completion. A record is held once, and a quantized index holds two codes
     for it, one in the store the graph is handed and one in the map keyed by
     external id. At dim 64 with 8 subvectors of 8 bits the fixed cost is
-    1,110,016 bytes and each record saves 240, so the figure is 4,626. It read
-    4,476 while the arithmetic counted one code.
+    1,110,016 bytes and each record saves 240, so the figure is 4,626.
     """
     vdb = VectorDatabase()
     config = {"type": "pq", "subvectors": 8, "bits": 8, "training_size": 1000}
@@ -2066,11 +1999,9 @@ def test_fixed_memory_warning_fires_when_quantization_cannot_pay():
 
     # quantized_with_raw has no break even and never reaches this warning. It
     # keeps the raw vector and adds two codes and both tables to it, so every
-    # term is an addition and no record count turns the sum negative. It was
-    # excluded here on the claim that it drops nothing, then admitted on the
-    # claim that it drops the graph's own copy of every point. The graph holds
-    # no copy of its own: a raw vector lives in a store the graph is handed.
-    # The warning that names the mode carries the cost instead.
+    # term is an addition and no record count turns the sum negative. The graph
+    # holds no copy of its own: a raw vector lives in a store the graph is
+    # handed. The warning that names the mode carries the cost instead.
     for declared in (3000, 50000):
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
@@ -2153,10 +2084,10 @@ def test_every_record_retrievable_after_training():
     assert index.contains("train_0") and index.contains(f"train_{PQ_TOTAL - 1}")
     assert len(index.list(number=PQ_TOTAL + 10)) == PQ_TOTAL
 
-    # Every search path serves a vector for every hit. The two batch paths
-    # used to read the raw store alone, which this mode now leaves empty, so
-    # the pages below pin the reconstruction fallback in both: a batch of
-    # three runs sequentially and a batch of eight fans out in parallel.
+    # Every search path serves a vector for every hit. This mode leaves the raw
+    # store empty, so the pages below pin the reconstruction fallback in both
+    # batch paths: a batch of three runs sequentially and a batch of eight fans
+    # out in parallel.
     rng = np.random.default_rng(20260807)
     single = index.search(rng.random(PQ_DIM).astype(np.float32).tolist(),
                           top_k=5, return_vector=True)
@@ -2175,12 +2106,11 @@ def test_every_record_retrievable_after_training():
 # Test 111: recall holds with no raw vectors anywhere
 # ------------------------------------------------------------
 def test_recall_holds_after_the_training_records_are_released(quantized_graph):
-    """Recall at 10 stays above the floor now that nothing is stored raw.
+    """Recall at 10 stays above the floor where nothing is stored raw.
 
-    The release changes storage alone: the codebook is trained on the same
-    vectors, the codes are unchanged, and the graph is built from the same
-    codes, so recall sits where it always did. Measured 0.78 to 0.79 at these
-    settings over three data seeds before the release and the same after it.
+    The release of the training records changes storage alone: the codebook is
+    trained on the same vectors, the codes are unchanged, and the graph is
+    built from the same codes.
     """
     index = quantized_graph["index"]
     if quantized_graph["mode"] == "quantized_only":
@@ -2188,16 +2118,18 @@ def test_recall_holds_after_the_training_records_are_released(quantized_graph):
     assert _recall_at_10(index, quantized_graph) > 0.60
 
 # ------------------------------------------------------------
-# Test 112: the default configuration no longer warns at creation
+# Test 112: the default configuration does not warn at creation
 # ------------------------------------------------------------
 def test_creation_warning_is_silent_at_the_default_configuration():
-    """The default index does not warn that it cannot pay, at any dimension.
+    """The default index does not warn that it cannot pay, at dim 64, 256, 768
+    or 1,536.
 
     The default training_size equals the default expected_size, so training
     records held at full width would put break even above the declared size at
     every dimension. With the records released at training, break even is
-    fixed_bytes / (dim * 4 - subvectors), which the default expected_size of
-    10,000 clears at every dimension from 64 up.
+    fixed_bytes / (dim * 4 - 2 * subvectors), which the default expected_size
+    of 10,000 clears wherever the derived subvectors is at most a quarter of
+    dim, as at each of those four.
     """
     vdb = VectorDatabase()
 
@@ -2230,11 +2162,8 @@ def test_creation_warning_is_silent_at_the_default_configuration():
 def test_subvectors_default_holds_the_compression_ratio():
     """An unset subvectors resolves to dim / 32, so the ratio is 128x.
 
-    The old default was the constant 8, which is a constant code length and a
-    ratio that moved with the dimension: 32x at dim 64, 128x at 256, 384x at
-    768 and 768x at 1,536. Recall follows the ratio and not the dimension,
-    measured at 0.187, 0.182 and 0.184 without reranking at 128x for those
-    three dimensions against 0.405 and 0.406 at 32x for two of them, so the
+    A constant subvector count is a constant code length and a ratio that moves
+    with the dimension. Recall follows the ratio and not the dimension, so the
     ratio is the quantity a default has to hold steady.
 
     The floor of 8 subvectors binds below dim 256, because a code is one byte
@@ -2286,10 +2215,10 @@ def test_subvectors_default_holds_the_compression_ratio():
 # Test 114: an explicit subvectors is left exactly as given
 # ------------------------------------------------------------
 def test_explicit_subvectors_is_unaffected_by_the_derived_default():
-    """A caller who names subvectors gets that value and the old warning.
+    """A caller who names subvectors gets that value and the ratio warning.
 
-    The default moved. Anything passed explicitly did not, including the ratio
-    warning, which still fires on a caller's own high ratio.
+    The derived default leaves anything passed explicitly alone, including the
+    ratio warning, which fires on a caller's own high ratio.
     """
     vdb = VectorDatabase()
 
@@ -2344,24 +2273,16 @@ def test_a_derived_subvectors_warns_where_its_ratio_passes_128x():
 def test_rerank_default_scales_with_the_live_record_count():
     """The default fetch grows with the corpus, so recall holds as it grows.
 
-    The old default was the constant factor 20, being 200 candidates at top_k
-    10, measured at 10,000 records and correct there. What a fetch has to reach
-    is the group of records the codes cannot tell apart from the query, and on
-    this corpus that is the query's own cluster. The generator draws fifty
-    clusters at every size, so the cluster is one fiftieth of whatever the
-    record count is, and a fixed factor covers a shrinking share of it as the
-    index grows. The same index that returns 0.9975 at 10,000 records returns
-    0.3025 at 100,000.
+    What a fetch has to reach is the group of records the codes cannot tell
+    apart from the query, and on this corpus that is the query's own cluster.
+    The generator draws fifty clusters at every size, so the cluster is one
+    fiftieth of whatever the record count is, and a fixed factor covers a
+    shrinking share of it as the index grows. The default is corpus
+    proportional because it has to cover the coarse case, not because the
+    depth is a fixed share.
 
-    That is a property of this corpus rather than of the codes. A generator
-    drawing 200 clusters over 100,000 records puts 500 records in a cluster and
-    the required depth is 461, being the same rank a fifty cluster corpus needs
-    at 25,000 records. The default is corpus proportional because it has to
-    cover the coarse case, not because the depth is a fixed share.
-
-    This asserts the two arms on one index at two sizes. The larger size here
-    is 20,000 rather than 100,000, because a 100,000 record build takes minutes
-    and this suite has to stay quick. The gap is already decisive at 20,000.
+    This asserts the two arms, the default and the fixed factor 20, on one
+    index at two sizes, 10,000 and 20,000 records.
     """
     dim, first, second, queries = 256, 10_000, 20_000, 100
 
@@ -2404,9 +2325,9 @@ def test_rerank_default_scales_with_the_live_record_count():
 
     assert index.add({"ids": ids[first:], "embeddings": data[first:]}).is_success()
 
-    # At 20,000 the default has doubled its fetch and factor 20 is still 200.
-    # The bounds are set wide of both measured levels, so the assertion is the
-    # gap.
+    # At 20,000 the default has grown its fetch with the record count and
+    # factor 20 is still 200. The bounds are set wide of both measured levels,
+    # so the assertion is the gap.
     grown = recall(second)
     fixed = recall(second, rerank=20)
     assert grown > 0.90, f"the derived default lost recall as the corpus grew: {grown}"
@@ -2416,21 +2337,21 @@ def test_rerank_default_scales_with_the_live_record_count():
 
 
 # ------------------------------------------------------------
-# Test 116: an index saved at the old defaults still loads
+# Test 116: an index saved at 8 subvectors loads with them
 # ------------------------------------------------------------
 def test_index_saved_at_the_old_subvectors_default_loads_and_searches(tmp_path):
-    """subvectors is stored per index, so the default moving cannot reach it.
+    """subvectors is stored per index, so the default cannot reach it.
 
-    An index built when the default was the constant 8 holds 8 in its own
-    quantization config and its codes are 8 bytes. Loading it must reproduce
-    that rather than the value this build would derive, which at dim 768 is 24.
+    An index built with 8 subvectors holds 8 in its own quantization config
+    and its codes are 8 bytes. Loading it must reproduce that rather than the
+    value this build would derive, which at dim 768 is 24.
     """
     dim, count = 768, 1200
     rng = np.random.default_rng(20260807)
     # Clustered rather than uniform, so the top five are separated by more than
     # the float noise. On uniform data the fifth and sixth neighbours sit close
-    # enough that the loaded index, whose graph is rebuilt from the codes in its
-    # own insertion order, can return them in the other order.
+    # enough that a loaded index whose graph is rebuilt from the codes in its
+    # own insertion order can return them in the other order.
     centres = rng.standard_normal((20, dim))
     points = centres[rng.integers(0, 20, count)] + 0.2 * rng.standard_normal((count, dim))
     data = (points / np.linalg.norm(points, axis=1, keepdims=True)).astype(np.float32)
@@ -2481,11 +2402,8 @@ def _parse_training_progress(text):
 def test_training_progress_halves_agree_in_every_state(storage_mode):
     """The fraction and the percentage are one number, not two.
 
-    The fraction used to be printed from the collected id list, which training
-    empties the moment the codebook is fitted, while the percentage came from
-    whether the quantizer is trained. Every trained index therefore read
-    "0/1000 (100.0%)", saying in one breath that nothing had been collected and
-    that collection was complete.
+    Training empties the collected id list the moment the codebook is fitted,
+    so on a trained index both halves come from the threshold it reached.
     """
     def check(index, expected_collected):
         collected, target, percent = _parse_training_progress(

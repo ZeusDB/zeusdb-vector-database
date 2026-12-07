@@ -1,11 +1,11 @@
 """`rebuild(m=...)`, the one creation parameter nothing else can correct.
 
-`m` is chosen from `expected_size` at `create()` and was fixed there, so an
-index declared for a smaller corpus than it received ran at a degree meant for
-that smaller one. Every test here holds the same bar: the graph is the only
-thing that changes. Every record, its vector, its metadata, its external id, its
-internal id, its column entry and every filter's answer survive the rebuild
-unchanged, and what moves is recall.
+`m` is chosen from `expected_size` at `create()`, so an index declared for a
+smaller corpus than it receives runs at a degree meant for that smaller one
+until a rebuild changes it. The bar a rebuild is held to here is that the graph
+is the only thing that changes. Every record, its vector, its metadata, its
+external id, its internal id, its column entry and every filter's answer
+survive the rebuild unchanged, and what moves is recall.
 
 Recall is measured against exact ground truth computed in numpy from the corpus
 itself, so neither the index before the rebuild nor the index after it is the
@@ -136,13 +136,14 @@ def test_every_record_survives_with_its_vector_and_metadata():
 
 
 def test_the_internal_ids_are_the_ones_the_records_already_held():
-    """What makes the columns and both id maps correct without being rewritten."""
+    """What keeps the id store and every column correct, rewritten only where
+    removals have left gaps."""
     index, ids, _, _ = build(m=8)
     before = index.list(number=SIZE)
     index.rebuild(m=24)
     assert index.list(number=SIZE) == before
-    # `list` walks the metadata store, so this is the record set. The graph
-    # having the same node count is the other half.
+    # `list` walks the id store, so this is the record set. The graph having
+    # the same node count is the other half.
     assert index.get_stats()["stranded_graph_nodes"] == "0"
 
 

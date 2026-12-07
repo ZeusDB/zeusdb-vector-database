@@ -16,8 +16,8 @@ documentation.workspace = true
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-# Nothing in this workspace is published to crates.io. The wheel is the only
-# artefact.
+# Nothing in this workspace is published to crates.io. The crates ship
+# compiled in the wheels and as source in the sdist.
 publish = false
 
 [features]
@@ -30,15 +30,16 @@ publish = false
 # nothing else.
 test-support = ["zeusdb-vector-core/test-support"]
 
-# Every version is the workspace's, declared once in the root Cargo.toml with
-# the reason for each pin.
+# Every version is the workspace's, declared once in the root Cargo.toml.
 [dependencies]
 zeusdb-vector-core = { workspace = true }
 serde = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
-# The engine again, with its test support turned on, for the view of a set's
-# words the tests of the close-up read.
+# The engine again, with its test support turned on, for the test build's
+# bounded allocator, for the fuzz mutator and the read bound the persistence
+# tests draw from, and for the view of a set's words the tests of the
+# close-up read.
 zeusdb-vector-core = { workspace = true, features = ["test-support"] }
 tempfile = { workspace = true }

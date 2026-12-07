@@ -2,7 +2,7 @@
 
 The declaration and every refusal a caller can reach, training on the
 `add()` that fills the sample, what `get_stats()`, `get_quantization_info()`
-and `info()` report, the page against a raw index under every space, the
+and `info()` report, the page against brute force under every space, the
 directory a save writes and its version, the scales held to their bounds and
 the rows of a directory before 5.0.0 held to theirs, the journal, and the
 mutations that keep the scales.
@@ -350,8 +350,9 @@ def test_a_scalar_directory_round_trips_with_its_scales(tmp_path):
     assert loaded.get_storage_mode() == "quantized_active"
     assert loaded.get_vector_count() == N
     # Every quantization key survives the round trip. `graph_memory_mb` is
-    # left out because a graph built by insertion carries the slack of its
-    # last doubling and a graph restored from the dump carries none.
+    # left out because a graph built by insertion carries the slack of the
+    # reservation `expected_size` makes and a graph restored from the dump
+    # carries none.
     for key in ("quantization_type", "quantization_scale", "quantization_trained", "quantization_active",
                 "quantized_codes_stored", "quantization_compression_ratio", "quantization_saturated_values",
                 "training_progress", "scale_memory_mb"):
@@ -431,10 +432,8 @@ def test_a_scalar_directory_lists_its_features(tmp_path):
     manifest = json.loads((tmp_path / "journaled.zdb" / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["features"] == {"int8": "incompatible", "journal": "incompatible"}
 
-    # This build reads any 1.x and reads a frame wherever it finds one, so an
-    # earlier label over a scalar directory written as a release before 5.0.0
-    # wrote it opens here; the older reader's refusal is held outside the
-    # suite.
+    # This build reads any 1.x and reads a frame wherever it finds one, so a
+    # scalar directory rewritten below 5.0.0 and labelled 1.1.0 opens here.
     plain, _ = _trained("l2")
     plain.save(str(tmp_path / "plain.zdb"))
     as_before_five(tmp_path / "plain.zdb", "1.1.0")

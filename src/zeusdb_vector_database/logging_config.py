@@ -20,10 +20,9 @@ import shutil
 _logging_configured = False
 _config_lock = Lock()
 
-# The published name for the auto-logging disable flag, and the deprecated
-# alias the Rust layer used to read on its own. Both layers now read both, so
-# the documented variable works and a process that set the old one keeps
-# working.
+# The published name for the auto-logging disable flag, and its deprecated
+# alias. Both layers read both, so the documented variable works and a process
+# that set the alias keeps working.
 _DISABLE_AUTOLOG_VAR = 'ZEUSDB_DISABLE_AUTO_LOGGING'
 _DISABLE_AUTOLOG_VAR_DEPRECATED = 'ZEUSDB_DISABLE_AUTOLOG'
 
@@ -81,7 +80,8 @@ def _auto_configure_logging():
         env_context = _detect_environment()
         config = _get_smart_defaults(env_context)
         
-        # CRITICAL: Always prep Rust so it initializes correctly when extension loads
+        # Prep Rust unless auto-logging is disabled, so it initializes correctly
+        # when extension loads
         # This ensures consistent Python+Rust logging even in enterprise environments
         if not disabled:
             _configure_rust_logging(config)
@@ -127,11 +127,10 @@ def _detect_environment() -> str:
 
 # Every spelling of a level, resolved to the one name this module works in.
 #
-# The two layers disagreed. Python's `logging` calls it WARNING and CRITICAL,
-# and Rust's tracing filter calls it warn and has no critical at all, so
-# ZEUSDB_LOG_LEVEL=warn was rejected here and accepted there, and
-# ZEUSDB_LOG_LEVEL=warning was accepted here and rejected there with an
-# `ignoring zeusdb_vector_database=warning` line on stderr and no filtering.
+# Python's `logging` calls it WARNING and CRITICAL, and Rust's tracing filter
+# calls it warn and has no critical at all, so each layer reads the other's
+# spelling, and ZEUSDB_LOG_LEVEL=warn and ZEUSDB_LOG_LEVEL=warning name the
+# same level in both.
 #
 # This is the Python half of the table. `canonical_level` in bindings/python/src/
 # logging.rs is the Rust half, and it reads every spelling here as the same level.
@@ -149,10 +148,12 @@ _LEVEL_ALIASES = {
 
 
 def _canonical_level(level: str) -> str:
-    """One level name from any spelling of it, or the name as given if unknown.
+    """One level name from any spelling of it, or, if unknown, the name
+    stripped and upper cased.
 
-    An unknown name is returned unchanged so the caller's validation reports the
-    name the user actually typed rather than a substitute for it.
+    An unknown name is not replaced, so the caller's validation reports the
+    name the user typed, stripped and in upper case, rather than a substitute
+    for it.
     """
     upper = level.strip().upper()
     return _LEVEL_ALIASES.get(upper, upper)
@@ -161,7 +162,7 @@ def _canonical_level(level: str) -> str:
 def _get_smart_defaults(env_context: str) -> Dict[str, Any]:
     """
     Get smart defaults based on environment context.
-    Environment variables always override defaults.
+    Environment variables override defaults wherever their value is valid.
     """
     # Base configuration for each environment
     defaults = {
@@ -207,7 +208,7 @@ def _get_smart_defaults(env_context: str) -> Dict[str, Any]:
     # Environment variable overrides with validation
     env_level = _canonical_level(os.getenv('ZEUSDB_LOG_LEVEL', config['level']))
     
-    # ENHANCEMENT: Validate log level
+    # Validate log level
     valid_levels = {'DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL', 'TRACE'}
     if env_level not in valid_levels:
         # Fallback to default - we can't log the warning yet since logging isn't configured
@@ -274,7 +275,7 @@ def _should_configure_logging() -> bool:
     if root_logger.handlers:
         return False
     
-    # Check if any zeusdb loggers already configured
+    # Check if the zeusdb logger already has handlers
     zeusdb_logger = logging.getLogger('zeusdb')
     if zeusdb_logger.handlers:
         return False
@@ -305,11 +306,9 @@ def _configure_rust_logging(config: Dict[str, Any]) -> None:
     else:
         rust_level = py2rs.get(config['level'], "warn")
     # Defaulted rather than assigned, so a value the user set is the value the
-    # Rust side reads. That spelling need not be one `EnvFilter` accepts, and
-    # `warning` is exactly the case that used to break: the filter refused it,
-    # printed `ignoring zeusdb_vector_database=warning` and then filtered
-    # nothing. `canonical_level` in bindings/python/src/logging.rs resolves it
-    # there instead.
+    # Rust side reads. That spelling need not be one `EnvFilter` accepts, such
+    # as `warning`, and `canonical_level` in bindings/python/src/logging.rs
+    # resolves it there to a level the filter reads.
     #
     # Overwriting it here would work for that case and break another: this
     # function is idempotent only if what it writes is what it would read back,
@@ -381,7 +380,7 @@ def _configure_python_logging(config: Dict[str, Any]):
             handlers.append(file_handler)
             
         except (OSError, PermissionError) as e:
-            # ENHANCEMENT: Gather detailed error context. The working folder
+            # Gather detailed error context. The working folder
             # is read in a guard, since where it is gone os.getcwd() raises
             # and so does os.path.abspath of a relative path, and a field it
             # cannot give reads 'unknown'.
@@ -450,7 +449,7 @@ def _configure_python_logging(config: Dict[str, Any]):
     # Log any validation warnings or file errors that occurred during setup
     _log_setup_warnings(logger, config)
     
-    # Configure warning capture for development environments
+    # Configure warning capture where the level is DEBUG or INFO and the console is on
     if config['level'] in ('DEBUG', 'INFO') and config['console_output']:
         logging.captureWarnings(True)
         warnings_logger = logging.getLogger('py.warnings')
@@ -593,7 +592,7 @@ class _JSONFormatter(logging.Formatter):
         if self.include_timestamp:
             # Use the same key Rust emits in tracing JSON
             log_entry['timestamp'] = self.formatTime(record)  # RFC 3339 string
-            # Optional: keep epoch seconds under a different name if you still want it
+            # The same time in epoch seconds, under a key of its own
             log_entry['timestamp_epoch'] = record.created
         
         if self.include_process_info:
@@ -637,17 +636,31 @@ def get_logger(name: str | None = None) -> logging.Logger:
 """
 SUPPORTED ENVIRONMENT VARIABLES:
 
-ZEUSDB_LOG_LEVEL: DEBUG, INFO, WARNING, ERROR, CRITICAL
-    Default: WARNING (development), ERROR (production), CRITICAL (testing)
+ZEUSDB_LOG_LEVEL: TRACE, DEBUG, INFO, WARNING, ERROR, CRITICAL
+    WARN, ERR and FATAL are read as WARNING, ERROR and CRITICAL
+    Default: WARNING (development, ci), ERROR (production), CRITICAL (testing),
+    INFO (jupyter)
 
 ZEUSDB_LOG_FORMAT: human, json  
-    Default: human (development/testing), json (production)
+    Default: human (development, testing, jupyter, ci), json (production)
 
 ZEUSDB_LOG_FILE: /path/to/logfile.log
     Default: None (console only)
 
-ZEUSDB_LOG_CONSOLE: true, false
-    Default: true (development), false (production)
+ZEUSDB_LOG_TARGET: stdout, stderr, file
+    Default: file where ZEUSDB_LOG_FILE is set and not empty, stderr otherwise
+
+ZEUSDB_LOG_CONSOLE: true, false, 1, 0, yes, no, on, off
+    Default: true (development, jupyter, ci), false (production, testing)
+
+ZEUSDB_LOG_ROTATION: daily, never
+    Default: never. Read by the Rust layer alone, for the file target
+
+RUST_LOG: a tracing filter
+    Read by the Rust layer alone, ahead of ZEUSDB_LOG_LEVEL
+
+NO_COLOR: set to any value
+    Turns off coloured output in the Rust layer
 
 ZEUSDB_DISABLE_AUTO_LOGGING: true, 1, yes
     Default: unset (set to one of the above to disable all auto-configuration
@@ -656,7 +669,7 @@ ZEUSDB_DISABLE_AUTO_LOGGING: true, 1, yes
 ZEUSDB_DISABLE_AUTOLOG: true, 1, yes
     Deprecated alias for ZEUSDB_DISABLE_AUTO_LOGGING, honoured for compatibility
 
-ENVIRONMENT: production, development, testing
+ENVIRONMENT: production, development, testing, or prod, dev, test
     Used for auto-detection if set explicitly
 
 USAGE EXAMPLES:

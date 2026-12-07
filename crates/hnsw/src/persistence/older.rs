@@ -1,14 +1,14 @@
-//! A directory this build saved, rewritten as a release before format 5.0.0
-//! wrote one, for the tests that read such a directory.
+//! A directory this build saved, rewritten as a directory below format
+//! 5.0.0 can hold it, for the tests that read such a directory.
 //!
-//! A release before 5.0.0 wrote each record's row twice: in the graph dump,
-//! at version 1, and in the separate store its graph kind took, being
-//! `vectors.bin` for a graph holding raw vectors, `pq_codes.bin` for a
-//! product quantized graph and `int8_rows.zdbint8` for a scalar one. Its
-//! `metadata.json` named every record. [`rewrite_before_five`] writes all of
-//! that from the collection the directory holds, so a rewritten directory is
-//! one an earlier release could hold. A test that needs a release's own
-//! bytes reads a fixture under `tests/fixtures/formats`.
+//! A directory below format 5.0.0 holding `hnsw_index.zdbgraph` holds each
+//! record's row twice: in that graph dump, at version 1, and in the separate
+//! store its graph kind takes, being `vectors.bin` for a graph holding raw
+//! vectors, `pq_codes.bin` for a product quantized graph and
+//! `int8_rows.zdbint8` for a scalar one. Its `metadata.json` names every
+//! record. [`rewrite_before_five`] writes all of that from the collection the
+//! directory holds. A test that needs a release's own bytes reads a fixture
+//! under `tests/fixtures/formats`.
 
 use super::framed;
 use crate::collection::Collection;
@@ -18,8 +18,8 @@ use zeusdb_vector_core::{
     checksum_of, frame, FrameEncoding, FrameKind, FsDir, Position, DUMP_FILENAME,
 };
 
-/// Rewrite the directory at `path`, which this build saved, as a release
-/// before format 5.0.0 wrote it, declaring `version`.
+/// Rewrite the directory at `path`, which this build saved, as a directory
+/// below format 5.0.0 can hold it, declaring `version`.
 ///
 /// The directory is read through a load of its checkpoint alone, so a
 /// collection holding its lock, a journaled one among them, is dropped

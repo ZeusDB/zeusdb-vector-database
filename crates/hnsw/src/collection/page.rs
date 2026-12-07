@@ -24,10 +24,11 @@ use zeusdb_vector_core::RecordFields;
 /// The most bytes the first hit reserves in any one array for the hits after
 /// it.
 ///
-/// A page of records of one shape then grows each array once. A page whose
-/// records differ from its first grows past this by doubling, so one record
-/// with a long value or many fields cannot reserve room for a whole page of
-/// records like it.
+/// A page of records of one shape whose arrays fit under this then grows
+/// each array once. An array that outgrows the reservation, because later
+/// records are larger than the first or the page passes this, grows by
+/// doubling, so one record with a long value or many fields cannot reserve
+/// room for a whole page of records like it.
 const RESERVE_CAP_BYTES: usize = 1 << 20;
 
 /// One metadata value on a page.

@@ -77,8 +77,8 @@ rand = "0.10"
 # The generator itself, named rather than taken from `rand::rngs::StdRng`,
 # which `rand` documents as non-portable and free to change algorithm in any
 # release. Every seeded draw in the engine runs on it, being the level stream a
-# graph is built from and both of the product quantizer's. See
-# crates/core/src/rng.rs.
+# graph is built from, the shuffle of a collection's training sample and both
+# of the product quantizer's. See crates/core/src/rng.rs.
 #
 # `rand` 0.10 builds `StdRng` on the `chacha20` crate rather than on
 # `rand_chacha`, so this is a dependency of its own. The two crates
@@ -95,21 +95,13 @@ wide = "1"
 tracing = "0.1"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "json", "time", "ansi", "registry"] }
-# Terminal detection is `std::io::IsTerminal`, stable since Rust 1.70. The
-# `atty` crate this replaced was unmaintained and carried RUSTSEC-2021-0145.
 tempfile = "3"
 
 # The profile the wheel is built with.
 #
 # Fat LTO with one codegen unit. Thin LTO rebuilds an edit in a fraction of
-# the time and produces the same results, and whether it changes search
-# latency is not decided, because on a developer machine two fat builds of one
-# source differ from each other by as much as a fat build differs from a thin
-# one. The wheel keeps fat so that two wheels built from two commits differ by
-# the code between them alone. What would settle it is a paired comparison of
-# a fat wheel and a thin wheel loaded into one interpreter on the runner that
-# builds the wheel, which is where the wheel runs, rather than on a developer
-# machine.
+# the time and produces the same results. The wheel keeps fat so that two
+# wheels built from two commits differ by the code between them alone.
 [profile.release]
 lto = true          # Fat link-time optimization
 codegen-units = 1   # Single compilation unit

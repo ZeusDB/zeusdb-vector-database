@@ -19,9 +19,11 @@
 //! `prepare` under the space's read guard and `insert` under its write guard,
 //! a removal is `remove`, and a search is `search` under an admit set the
 //! collection builds from its live set, its columns and its metadata. The
-//! collection never reaches past the seam into a structure, except to read
-//! the graph for the rerank rule, the persistence and the statistics, which
-//! is what `DenseIndex::graph` exists for.
+//! collection also reaches past the seam into the dense index, as when it
+//! draws a record's level ahead of the plan, strands a removed record's node,
+//! trades the parts of a close-up, reads the raw vectors for the rerank rule,
+//! and reads the graph through `DenseIndex::graph` for the room a record
+//! takes, the rebuilds, the persistence and the statistics.
 //!
 //! The one path that crosses the two is training. It reads the training ids
 //! from the collection, fetches their vectors through the space's graph, fits
@@ -44,35 +46,44 @@
 //! | `close_up_tests` | the close-up built off to the side, against the one made in place and beside searches, counts and writes |
 //! | `construct` | building a collection and validating the declaration |
 //! | `crash_tests` | what a killed process leaves, and what opening it recovers |
+//! | `dense` | the dense index, being the value under a dense space's graph guard |
 //! | `durability_tests` | the three policies, the interval thread, and what a failed commit leaves |
 //! | `input` | what a vector becomes once it is out of Python |
 //! | `insert` | insertion, replacement, removal, compaction, rebuild, clear |
 //! | `int8_tests` | a scalar quantized space through the collection, its artefacts and its bounds |
 //! | `journal_tests` | a directory and the journal beside it |
+//! | `page` | one dense search's page, owned, in the shape the binding reads |
 //! | `query` | a query over one or more arms, its plan and its fused page |
 //! | `search` | the four paths that reach the graph, and the page they build |
 //! | `stop` | the rule a panic inside a call keeps, which stops the index |
 //! | `stop_tests` | a panic inside a call, and what every later call sees |
-//! | `training` | fitting the codebook and rebuilding over the codes |
+//! | `training` | fitting the codebook or the scales and rebuilding over the codes or the rows |
 //! | `stats` | what the index reports about itself |
-//! | `persist` | the accessors and setters `persistence.rs` speaks to |
+//! | `persist` | saving, backing up, loading and journaling a directory, and the accessors and setters `persistence.rs` speaks to |
+//!
+//! Every other child module is compiled for the tests alone.
 //!
 //! Nothing here names Python. The binding holds the `#[pyclass]` that wraps a
 //! `Collection` by value, parses every argument into the owned Rust these
-//! methods take, releases the interpreter lock around the call, and converts
+//! methods take, releases the interpreter lock around every call that may
+//! wait for the mutation guard or for a writer's storage guard, and converts
 //! what comes back. The error type is [`Error`] throughout, and the binding
 //! maps it to an exception class.
 //!
 //! # Log records
 //!
-//! Every record emitted from this module tree carries the target the module
-//! carried when it lived in the binding, `zeusdb_vector_database::hnsw_index`
-//! and its children, rather than `module_path!()`, which would name this
-//! crate. The filter directive the binding installs and a `RUST_LOG`
+//! Every record emitted from this module tree carries a target under
+//! `zeusdb_vector_database`, rather than `module_path!()`, which would name
+//! this crate. The filter directive the binding installs and a `RUST_LOG`
 //! directive both match a target by prefix, so a record carrying this crate's
-//! name would fall outside both and be dropped. Each file names its target
-//! once, as `LOG_TARGET`, and every macro call and every `#[instrument]`
-//! attribute in it passes that constant.
+//! name would fall outside both and be dropped. Each file that emits a record
+//! names a target once, as `LOG_TARGET`, under
+//! `zeusdb_vector_database::hnsw_index`, and its macro calls and
+//! `#[instrument]` attributes pass it, with these exceptions: the records of
+//! `add` and `clear`, as `ENTRY_TARGET`, and the record `search_params`
+//! writes carry the parent module's target, the records of a sink's fault in
+//! this file carry `zeusdb_vector_database::journal`, and the two records of
+//! a failed quantization in `dense.rs` carry the insert module's target.
 
 mod apply;
 #[cfg(test)]
@@ -185,11 +196,10 @@ const LOG_TARGET: &str = "zeusdb_vector_database::hnsw_index";
 
 /// Records accepted by `add`, after parsing and before insertion, as
 /// (external id, vector, metadata). The vector has been processed for the
-/// index space already; see `Space::process_vector_for_space`.
+/// index space already; see `Collection::process_vector_for_space`.
 ///
-/// It holds no Python object, which is what makes it the boundary the
-/// interpreter lock is released across. The binding produces it and `insert`
-/// consumes it.
+/// It holds no Python object, so it can cross the boundary the interpreter
+/// lock is released across. `add` consumes it.
 pub type ParsedRecords = Vec<(String, Vec<f32>, HashMap<String, Value>)>;
 
 /// What a record hands the sparse space, where it hands anything.
@@ -200,9 +210,9 @@ pub type ParsedRecords = Vec<(String, Vec<f32>, HashMap<String, Value>)>;
 /// mutation guard, issuing an id to every term not seen before. The terms
 /// travel as strings rather than as ids so that nothing between the
 /// tokenizer and the insertion holds an id the dictionary issued. Ids issued
-/// outside the mutation guard were ids a `clear` could reissue: the
-/// dictionary was emptied under a caller's ids, and the caller's postings
-/// then named terms other records had been given.
+/// outside the mutation guard would be ids a `clear` could reissue: the
+/// dictionary would be emptied under a caller's ids, and the caller's
+/// postings would then name terms other records had been given.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SparseHalf {
     /// Term ids and weights, on a space that takes term ids.
@@ -240,18 +250,21 @@ impl From<(String, Vec<f32>, HashMap<String, Value>)> for ParsedRecord {
 /// Where a mutation's record goes, once something is attached to take it.
 ///
 /// Every durable mutation is encoded as an [`Operation`] record and handed
-/// here before it runs, under `writers` and before any storage guard, one
-/// `append` per record and one `commit` per entry point call, so that
-/// nothing a search can see was left unrecorded. A term interned for a
-/// record is handed over under the text layer's dictionary guard at the
-/// moment its id is issued, so the records arrive in id order. The engine
-/// holds one implementation, being [`crate::JournalSink`], a
-/// write-ahead journal beside the collection's directory. A collection is
-/// built with no sink, and then the insert path skips the encode and every
-/// mutation runs as it did. A collection applying recorded operations back,
-/// through [`Collection::apply`], hands nothing here.
+/// here before it runs, under `writers` and with no storage guard held but
+/// the dictionary's for an interning, one `append` per record and one
+/// `commit` per entry point call, an `add` committing once a segment and once
+/// more for a training it sets off, so that nothing a search can see was left
+/// unrecorded. A term interned for a record is handed over under the text
+/// layer's dictionary guard at the moment its id is issued, so the records
+/// arrive in id order. The engine holds two implementations, being
+/// [`crate::JournalSink`], a write-ahead journal beside the collection's
+/// directory, and the sink a collection read only carries, which takes no
+/// record. A collection is built with no sink, and then the insert path skips
+/// the encode and no mutation hands anything over. A collection applying
+/// recorded operations back, through [`Collection::apply`], hands nothing
+/// here.
 ///
-/// Beyond the two a mutation uses, the trait carries what a checkpoint asks
+/// Beyond what a mutation uses, the trait carries what a checkpoint asks
 /// of the sink, being the sync, the sequence it has reached, the roll onto a
 /// segment naming the directory once the directory holds those records, and
 /// the two values a manifest records so that a directory and its records
@@ -385,7 +398,7 @@ pub trait OperationSink: Send + std::fmt::Debug {
     /// the directory it was read from records the largest a manifest can
     /// hold. The collection then refuses every mutation, a checkpoint, a
     /// save into any directory and a backup in the words of
-    /// [`generation_exhausted`], since each records the next generation.
+    /// `generation_exhausted`, since each records the next generation.
     fn read_only_generation(&self) -> Option<u64> {
         None
     }
@@ -418,8 +431,9 @@ pub trait OperationSink: Send + std::fmt::Debug {
 }
 
 /// What the refusal of a sink that takes nothing names: the directory the
-/// collection was read from, why it cannot be written, and the features
-/// that make it read only where those do.
+/// collection was read from, why it cannot be written, and the features,
+/// the generation or the sparse space's name that make it read only where
+/// those do.
 pub(crate) struct Refusing {
     directory: String,
     reason: String,
@@ -489,7 +503,8 @@ pub(crate) struct SinkSlot {
     fault: Option<SinkFault>,
 }
 
-/// What the commit that failed said, and the sequence it had reached.
+/// What the failure that left the fault said, being a commit's, an append's,
+/// an install's or a sync's, and the sequence the sink had reached.
 /// `moved` names the directory a checkpoint moved into place when the fault
 /// is that checkpoint's, whose folder did not sync after the move.
 #[derive(Clone, Debug)]
@@ -717,7 +732,8 @@ impl StorageMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Int8Scale {
     /// One scale a dimension, being the largest magnitude seen in that
-    /// dimension over the training sample divided by 127.
+    /// dimension over the training sample divided by 127, or one where that
+    /// quotient is zero.
     #[serde(rename = "per_dimension")]
     PerDimension,
 }
@@ -868,7 +884,8 @@ pub struct DenseConfig {
 /// One vector space over the collection's records, of whichever kind.
 ///
 /// The dense variant is several times the sparse one, since it carries the
-/// declaration and four guards where the sparse carries one. The enum is
+/// declaration and four guards where the sparse carries one, or two with a
+/// text layer. The enum is
 /// held once per space in a list of at most a few entries, and boxing the
 /// dense variant would put an indirection on every read of the dense space,
 /// which is every operation, so the size difference is accepted.
@@ -895,8 +912,8 @@ pub(crate) struct NamedSpace {
 ///
 /// Its four locks take their ranks from the space's position in the
 /// collection's declaration, so the first dense space's index guard sits at
-/// the rank the graph guard has always had and its codes guard one above,
-/// and a second space's sit two above those. See the order on
+/// `order::HNSW` and its codes guard at the rank after it, and a second
+/// space's sit two ranks after those. See the order on
 /// [`Collection`].
 pub(crate) struct DenseSpace {
     dim: usize,
@@ -907,7 +924,9 @@ pub(crate) struct DenseSpace {
     /// An atomic rather than a plain field because `rebuild` takes `&self`, as
     /// every other mutating operation does. It is written only under
     /// `writers`, which every mutating entry point takes first, and read by
-    /// the saver, the stats and the three rebuild paths. A search never reads
+    /// the saver, the loader, the stats, the binding's `m` property, the
+    /// declaration `space_configs` reports, the three rebuild paths, `clear`,
+    /// `plan_rebuild` and the overgrowth warning. A search never reads
     /// it. `ef_construction` is the same for the same reason.
     m: AtomicUsize,
     ef_construction: AtomicUsize,
@@ -922,8 +941,9 @@ pub(crate) struct DenseSpace {
     /// The scalar codec, once a scalar quantized space has fitted it, and
     /// its trained flag is this slot being filled.
     ///
-    /// Empty when the space is declared, set once by the training trigger
-    /// under `writers` or by the loader through the exclusive borrow it
+    /// Empty when the space is declared, set once by `install_training` under
+    /// `writers`, which the training trigger and a replay of the training's
+    /// record both reach, or by the loader through the exclusive borrow it
     /// holds, and never cleared, since `clear` keeps a fitted codebook as it
     /// does for a product quantized space and nothing untrains one. A read
     /// is an atomic load, so `can_use_quantization` takes no guard on a
@@ -938,36 +958,34 @@ pub(crate) struct DenseSpace {
     /// What training measured about how deep this space's codes bury a true
     /// neighbour, which is what the default rerank fetch is derived from.
     ///
-    /// Written once by `calibrate_rerank` at training completion and by the
+    /// Written once by `install_training`, with what `calibrate_rerank`
+    /// measured or what a replayed training's record carries, and by the
     /// loader from `quantization.json`. `None` on an unquantized space, on a
-    /// `quantized_only` one, before training, and on a space trained before
-    /// the calibration existed. See `RerankCalibration`.
+    /// `quantized_only` one, before training, and on a space loaded from a
+    /// `quantization.json` that records none. See `RerankCalibration`.
     rerank_calibration: RwLockAt<Option<RerankCalibration>>,
 
     /// The index, being the graph, the live set it is searched under, and the
     /// raw vector store addressed by its node indices.
     ///
     /// A read guard covers a traversal and `prepare`, the compute phase of a
-    /// single record insertion. A write guard covers `insert`, the install
-    /// phase of that insertion, a removal, and replacing the whole graph,
-    /// which `compact`, `rebuild_with_quantization` and the persistence
-    /// rebuild each do once.
+    /// single record insertion. A write guard covers, among other writes,
+    /// `insert`, the install phase of that insertion, a removal, and
+    /// replacing the whole graph, which `compact`, `rebuild`,
+    /// `rebuild_with_quantization` and the persistence rebuild each do once,
+    /// as `clear` and a load from a dump do with the whole index.
     ///
     /// The insertion is what takes this lock twice for one operation, a read
     /// guard for the phase that decides and a write guard for the phase that
-    /// writes. It used to take a read guard alone, because the vendored graph
-    /// took `&self` on an insert and did its own interior locking per neighbour
-    /// list. ZeusDB's structure is a set of slabs and a mutator takes `&mut`,
-    /// so the exclusion moved from inside the graph to this lock. See
+    /// writes. The graph is a set of slabs and a mutator takes `&mut`, so the
+    /// exclusion is this lock's rather than the graph's own. See
     /// `insert_one` for the sequence and for what makes the gap between the two
     /// phases safe.
     ///
-    /// **There is one copy of every raw vector and it is in here.** The index
-    /// used to hold a second, in a `HashMap<String, Vec<f32>>` keyed by
-    /// external id, written from the same local on the same insertion as the
-    /// graph's. That map is gone. A raw vector is reached by
-    /// `IdStore::slot_of(ext) -> VectorGraph::raw_vector`, which is one hash lookup the
-    /// caller was already making and then two array reads.
+    /// **There is one copy of every raw vector and it is in here.** A raw
+    /// vector is reached by `IdStore::slot_of(ext) -> DenseIndex::raw_vector`,
+    /// which is one hash lookup the caller was already making and then two
+    /// array reads.
     ///
     /// Which store holds the raws depends on the graph. On a raw graph they
     /// are the store the traversal scores against. On a `quantized_with_raw`
@@ -984,11 +1002,8 @@ pub(crate) struct DenseSpace {
     /// it sits beside the quantizer rather than with the collection's
     /// creation stamp.
     ///
-    /// A directory written by a release that stamped this at save time instead
-    /// carries a save time under the name, and there is no way to recover the
-    /// real one. The loader restores what is there rather than restamping it,
-    /// so the wrong value stops moving instead of being replaced by a newer
-    /// wrong value.
+    /// The loader restores the stamp the directory records rather than
+    /// restamping it.
     training_completed_at: RwLockAt<Option<String>>,
 }
 
@@ -1045,7 +1060,8 @@ impl DenseSpace {
 
     /// Fill the codec slot. Refused, handing the codec back, where the slot
     /// is already filled, which no path reaches: the training trigger runs
-    /// once, under `writers`, and the loader fills an empty collection.
+    /// once, under `writers`, a replay of a training's record is refused where
+    /// the quantizer is fitted, and the loader fills an empty collection.
     pub(crate) fn install_int8_codec(&self, codec: Arc<Int8Codec>) -> Result<(), Arc<Int8Codec>> {
         self.int8.set(codec)
     }
@@ -1218,35 +1234,27 @@ pub(crate) struct TextLayer {
 ///     < id_counter < vector_count
 /// ```
 ///
-/// `hnsw` and `pq_codes` in the prose elsewhere are the first space's index
-/// and codes guards, which sit where they always did. A second space's guards
-/// sit after them, so a search over two spaces takes both between the
-/// id store and the metadata, in declaration order.
+/// A second space's guards sit after the first space's index and codes
+/// guards, so a search over two spaces takes both between the id store and
+/// the metadata, in declaration order.
 ///
 /// **This order is checked rather than believed.** Every lock below, and every
 /// lock on a space, is a [`RwLockAt`] or a [`MutexAt`] given its rank at
 /// construction, and on a debug build each acquisition asserts that the
-/// thread holds none of the same lock and nothing ranked above it. See
-/// [`crate::locks`] for what that catches, what it costs and what it misses.
-/// In release the wrappers are the standard types by another name. A rank is
-/// a number and the registry does not care which struct holds the lock, so
-/// dividing the fields between structs changed nothing it checks.
+/// thread holds none of the same lock and nothing that comes after it in the
+/// order. See [`crate::locks`] for what that catches, what it costs and what
+/// it misses. In release the wrappers are the standard types by another
+/// name. A rank is a number and the registry does not care which struct
+/// holds the lock, so which struct holds a field changes nothing it checks.
 ///
 /// `columns` sits directly below `vector_metadata` because every path that
 /// writes one writes the other, and a filtered search holds both: the columns
 /// to decide which records match and the metadata to fill the page it returns.
 ///
-/// This exists because search and mutation overlap. Until the receivers were
-/// relaxed, PyO3's exclusive borrow kept every mutating method away from every
-/// search, so no reader and no writer were ever in flight together and the
-/// acquisition order could not matter. It matters now. A search holds
-/// the id store for its whole traversal and reads the graph under it, so a
-/// removal taking the graph before the id store, which is what it used to do,
-/// deadlocks against it on the first interleaving that lands.
-///
-/// `vectors` used to sit between `hnsw` and `pq_codes` here. The lock went with
-/// the field when the raw vectors moved into the graph's own store, which the
-/// graph guard already covers, so the order is one shorter than it was.
+/// This exists because search and mutation overlap. A search holds the id
+/// store for its whole traversal and reads the graph under it, so a removal
+/// taking the graph before the id store would deadlock against it on the
+/// first interleaving that lands.
 ///
 /// One further rule, which the order alone does not express. No path forks to
 /// rayon while holding a write guard. Mutations are serialised against each
@@ -1254,18 +1262,20 @@ pub(crate) struct TextLayer {
 /// blocked by that one writer, and a fork under a write guard is exactly the
 /// case where the pool's workers can all end up waiting on the forking thread.
 ///
-/// Four locks sit outside the order. `writers` is taken by the mutating
-/// operations before any guard and never by an internal helper; see the
-/// field. `rerank_calibration`, `training_completed_at` and `created_at` are
-/// never held together with any other guard: training and the loader write them
-/// with nothing held, and every reader takes them alone. The registry ranks
-/// `writers` above everything and the other three below everything, which is
-/// the half of that claim a rank can state. The locks inside `PQ` are leaves,
-/// since nothing in `pq.rs` can name an index guard, so they may be taken under
-/// any of the above but no index guard may be taken under them, which no path
-/// does.
+/// Five locks sit outside the order besides the three the next paragraph
+/// places. `writers` is taken by the mutating operations before any guard and
+/// never by an internal helper; see the field. `rerank_calibration`,
+/// `training_completed_at` and `created_at` are never held together with any
+/// guard of the order: a training and a replay of its record write the first
+/// two with `writers` held and nothing else, the loader writes all three with
+/// nothing held, and every reader takes them alone. `generated_ids` is held
+/// across nothing. The registry ranks `writers` above everything and the
+/// other four below every guard of the order, which is the half of that claim
+/// a rank can state. The locks inside `PQ` are leaves, since nothing in
+/// `pq.rs` can name an index guard, so they may be taken under any of the
+/// above but no index guard may be taken under them, which no path does.
 ///
-/// `sink` is the last leaf, below every rank above. A mutation takes it with
+/// `sink` is a leaf, below every rank above. A mutation takes it with
 /// `writers` held and nothing else, and an interning takes it with the
 /// dictionary's write guard held, so anything may be held while it is taken
 /// and nothing is taken under it. `journal_sequence` and `lineage` rank
@@ -1274,8 +1284,7 @@ pub(crate) struct TextLayer {
 /// Taking the same guard twice on one thread is forbidden even for reads.
 /// The standard library queues readers behind a waiting writer, so a second
 /// read on the thread already holding one deadlocks the moment a writer lands
-/// between them, which is how `get_stats` used to hang against training id
-/// collection. The registry asserts this on every acquisition in a debug build,
+/// between them. The registry asserts this on every acquisition in a debug build,
 /// so it fires in an ordinary single threaded test rather than waiting for a
 /// writer to land in the window.
 pub struct Collection {
@@ -1310,8 +1319,7 @@ pub struct Collection {
     /// returns. A filter naming an undeclared field cannot be answered here.
     /// Where the declared fields still bound which records could match, the
     /// metadata is read for those alone; where they bound nothing, and on an
-    /// index with no declaration, it falls back to the walk, which is what
-    /// every index did before this existed.
+    /// index with no declaration, it falls back to the walk.
     ///
     /// It supplements the metadata store rather than replacing it. `get_records`,
     /// `list`, the result page and the saver all read the store, and a column
@@ -1340,51 +1348,38 @@ pub struct Collection {
     /// against.** The dense index keeps its own copy, maintained on the same
     /// writes, and the traversal runs under that one; this one is what a
     /// debug build checks it against, see [`Collection::positions_agree`].
-    /// It used to be two maps under two guards, one from the id to the
-    /// internal id and one back, each holding its own copy of the text.
     ids: RwLockAt<IdStore>,
 
-    // Mutex for write-only fields
     id_counter: MutexAt<usize>,
 
     /// The counter behind a generated external id, being `vec_N`.
     ///
-    /// **Separate from `id_counter`, and it is not reset by `clear`.** It used
-    /// to be the same counter, which meant two things at once. `clear` resets
-    /// `id_counter` deliberately, because nothing is left for a reissued
-    /// internal id to collide with, and an index cleared and refilled
+    /// **Separate from `id_counter`, and it is not reset by `clear`.**
+    /// `clear` resets `id_counter` deliberately, because nothing is left for a
+    /// reissued internal id to collide with, and an index cleared and refilled
     /// repeatedly would otherwise spend its internal ids up to
-    /// `MAX_INTERNAL_ID`. That reset handed out `vec_1` a second time, so an
-    /// external reference to the first record now named a different one and
-    /// nothing said so.
+    /// `MAX_INTERNAL_ID`. A reset of this one would hand out `vec_1` a second
+    /// time, so an external reference to the first record would name a
+    /// different one and nothing would say so.
     ///
-    /// Splitting them lets each keep the property it needs. `id_counter` still
-    /// resets, so the internal ids start again. This one never goes backwards
-    /// and follows every `vec_N` a record takes, by `follow_generated_id`,
-    /// and a generated id that a record installed since it was issued, or a
-    /// record of the same call, names is moved past under the mutation guard,
-    /// by `add_generated_records`, so a generated id never names a record the
-    /// index holds, across a save and
-    /// a load and a replay of its journal. See `config.json`'s
-    /// `generated_ids`.
+    /// This one never goes backwards and follows every `vec_N` a record takes,
+    /// by `follow_generated_id`, and a generated id that a record installed
+    /// since it was issued, or a record of the same call, names is moved past
+    /// under the mutation guard, by `add_generated_records`, so a generated id
+    /// never names a record the index holds, across a save and a load and a
+    /// replay of its journal. See `config.json`'s `generated_ids`.
     ///
-    /// It also stops a generated id burning an internal one. `generate_id` used
-    /// to call `get_next_id`, so a batch of three records with no ids of their
-    /// own consumed six internal ids and the fourth record added afterwards was
-    /// `vec_7`. `list`'s ordering is unaffected either way, since it reads the
-    /// internal ids the records actually hold.
+    /// A generated id takes no internal one: `generate_id` reads and moves
+    /// this counter alone.
     generated_ids: MutexAt<usize>,
-    vector_count: MutexAt<usize>, // Track total vectors for training trigger
+    vector_count: MutexAt<usize>, // Reported by `get_stats` as `total_vectors`
 
     /// Serialises the mutating operations against each other, not against reads.
     ///
-    /// `add`, `remove_point`, `compact` and `rebuild_with_quantization` were
-    /// serialised against everything by PyO3's exclusive borrow. Relaxing the
-    /// receivers removes that, and their internals are not written to interleave
-    /// with each other. Id allocation, the training trigger and the overwrite
-    /// path each read state and then act on it, so two of them in flight would
-    /// race. This restores exactly the mutual exclusion the borrow flag gave
-    /// them and nothing more, which leaves searches free to run throughout.
+    /// The mutating operations' internals are not written to interleave with
+    /// each other. Id allocation, the training trigger and the overwrite path
+    /// each read state and then act on it, so two of them in flight would
+    /// race. No search takes this guard, so searches run throughout.
     ///
     /// Held by the operations the binding calls, `add_metadata` among them,
     /// and by `save`, which holds it across all four of its phases, so every
@@ -1412,9 +1407,8 @@ pub struct Collection {
     /// from another index is refused by content rather than by name. A load
     /// takes it from the manifest's identity where the manifest records one
     /// and from its journal record where only that does, and keeps the one
-    /// drawn at assembly where neither does, which is a directory saved
-    /// before the identity was recorded. The next save records that one, so
-    /// such a directory is named from its next save on.
+    /// drawn at assembly where neither does. The next save records that one,
+    /// so such a directory is named from its next save on.
     ///
     /// Not a lock. It is drawn once when the collection is built and
     /// replaced once, through an exclusive borrow, by a load that reads one
@@ -1447,9 +1441,8 @@ pub struct Collection {
     /// Timestamp when the index was created, in RFC 3339.
     ///
     /// Restored from `manifest.json` by the loader. `new_empty` stamps
-    /// `Timestamp::now()` because it has nothing better to start from, and until the
-    /// loader wrote the saved value back over it a load reset the field, so a
-    /// save of a loaded index recorded the load as the creation.
+    /// `Timestamp::now()` because it has nothing better to start from, and the
+    /// loader writes the time it restores over it.
     created_at: RwLockAt<String>,
 
     /// Set once the index has warned that it holds materially more records than
@@ -2015,8 +2008,8 @@ impl Collection {
         Refusing::of(sink).map(|refusing| refusing.error())
     }
 
-    /// The directory a collection read from a medium it cannot write was
-    /// read from, where its sink takes nothing.
+    /// The directory a collection read only was read from, where its sink
+    /// takes nothing, whatever makes it read only.
     pub(crate) fn sink_read_only_directory(&self) -> Option<std::path::PathBuf> {
         let slot = self.sink.lock().unwrap();
         let (directory, _) = slot.attached.as_ref()?.read_only()?;
@@ -2059,8 +2052,8 @@ impl Collection {
         slot.attached.take()
     }
 
-    /// Whether a sink is attached. The insert path asks once per batch,
-    /// under `writers`, and skips the encode when none is.
+    /// Whether a sink is attached. `apply`, `apply_legacy`, `apply_withdrawn`
+    /// and `journal_to` ask it under `writers`.
     fn sink_attached(&self) -> bool {
         self.sink.lock().unwrap().attached.is_some()
     }
@@ -2125,7 +2118,7 @@ impl Collection {
     /// Commit what the sink holds, where one is attached, after the last
     /// record of a call and before the call mutates.
     ///
-    /// A commit that fails is the one failure the seam holds on to. The
+    /// A commit that fails is a failure the seam holds on to. The
     /// caller refuses every record the commit was to make durable, and the
     /// sink has withdrawn them where it could. The failure is written onto
     /// the slot with the sequence the sink had reached, and every record
@@ -2303,18 +2296,18 @@ impl Collection {
         &self.dense().metric
     }
 
-    /// The graph degree. See `Space::m`.
+    /// The graph degree. See `DenseSpace::m`.
     pub fn m(&self) -> usize {
         self.dense().m()
     }
 
-    /// The construction width. See `Space::ef_construction`.
+    /// The construction width. See `DenseSpace::ef_construction`.
     pub fn ef_construction(&self) -> usize {
         self.dense().ef_construction()
     }
 
     /// The record count declared at creation. The one read of it, for the
-    /// reason `Space::m` gives.
+    /// reason `DenseSpace::m` gives.
     pub fn expected_size(&self) -> usize {
         self.expected_size.load(Ordering::Acquire)
     }
@@ -2330,7 +2323,7 @@ impl Collection {
         self.dense().has_quantization()
     }
 
-    /// Whether the codebook is fitted.
+    /// Whether the quantizer is fitted, the codebook or the scales.
     pub fn can_use_quantization(&self) -> bool {
         self.dense().can_use_quantization()
     }
@@ -2404,10 +2397,7 @@ impl Collection {
     /// Reads the id store, which is the record set. Every insertion path
     /// writes it, `remove_point_internal` keys its removal on it,
     /// `add(overwrite=True)` keys its collision test on it, and `compact`
-    /// rebuilds the graph from it. It used to read `vectors`, which under
-    /// `quantized_only` holds only the records collected before training, so
-    /// this returned `false` for a record that search returned and
-    /// `remove_point` removed.
+    /// rebuilds the graph from it.
     pub fn contains(&self, id: &str) -> bool {
         self.ids.read().unwrap().contains_name(id)
     }
@@ -2637,7 +2627,7 @@ impl Collection {
         let raws = index.raw_vectors();
 
         for id in ids {
-            // The internal id, and whether the record exists in either storage
+            // The position, and whether the record exists in either storage
             let slot = store.slot_of(&id);
             let exists = slot.is_some() || pq_codes.contains_key(&id);
 
@@ -2733,9 +2723,7 @@ impl Collection {
         };
 
         // The store walks in increasing internal id order, which is the
-        // order the page is in, so the page is a window on that walk. It
-        // used to be collected out of a hash map, partitioned at the end of
-        // the page and sorted, and the page is the same either way.
+        // order the page is in, so the page is a window on that walk.
         let mut results = Vec::with_capacity(number.min(ids.len()));
         for (internal, id) in ids
             .iter()
@@ -2757,7 +2745,7 @@ impl Collection {
     /// Under the mutation guard, taken first as every other durable mutation
     /// takes it, so a save, which holds the guard for its four phases, and
     /// every other mutation are ordered against this one. The metadata mutex
-    /// alone kept the map whole; it did not order this call against the
+    /// alone keeps the map whole and does not order this call against the
     /// mutations a save records. The pairs are what `config.json` writes
     /// under `metadata`. The binding calls this with the interpreter lock
     /// released, since waiting for another writer with it held would stall

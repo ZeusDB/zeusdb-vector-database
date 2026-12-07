@@ -43,10 +43,10 @@
 //! the raw vectors, so a record takes the score a traversal's page or a
 //! rescored page gives it; see `DenseIndex::score_exact`. Everything else
 //! traverses the graph under the admit set as a predicate. The collection
-//! decides what the admit set is, being a
-//! filter's bitmap, the matches of a metadata walk, or a conjunction of a
-//! bound and a predicate, and the threshold is applied here, so the rule is
-//! stated once whatever built the set.
+//! decides what the admit set is, being every record, a
+//! filter's bitmap, the matches of a metadata walk, a conjunction of a
+//! bound and a predicate, or the predicate alone, and the threshold is
+//! applied here, so the rule is stated once whatever built the set.
 //!
 //! # The tie rule
 //!
@@ -54,9 +54,8 @@
 //! internal id order, and it is
 //! cut to `k` keeping every record tied at the distance of the last member
 //! where the caller asked for that. The collection orders equal distances by
-//! external id string, a rule that predates this seam and that every recorded
-//! page holds, and it can apply that rule at the boundary only if the whole
-//! tie group is in the page. A traversal's page is returned in the
+//! external id string, and it can apply that rule at the boundary only if
+//! the whole tie group is in the page. A traversal's page is returned in the
 //! traversal's own order and holds at most `k`.
 //!
 //! # Cost
@@ -68,9 +67,8 @@
 //! it started from. Neither is persisted, since both move with the machine
 //! and the build. A traversal is priced per unit of
 //! `ef` from a whole search timed on the graph, because a traversal's time
-//! is the memory it touches and a kernel timed in a loop runs from cache:
-//! at width 100 a search at `ef` 200 cost as much as eleven thousand kernel
-//! evaluations and visited about a thousand nodes. Both units are timed
+//! is the memory it touches and a kernel timed in a loop runs from cache.
+//! Both units are timed
 //! over records scattered across the store, the kernel under a bitmap test
 //! per record and the search on the traversal a search admitting every
 //! record runs on the graph, and the search is asked for a vector the graph
@@ -79,11 +77,9 @@
 //! falls, from two measured points. An index too small to time takes a
 //! compiled-in floor for each.
 //!
-//! What the figure prices is the arm's own work. At 50,000 records of width
-//! 100 the traversal measured 106 microseconds and a filter admitting every
-//! record added 70 more, being the filter's evaluation over the column
-//! codes and the page's assembly, which no arm's cost includes and which
-//! `ArmPlan::cost` says. A caller reading the plan against a filtered
+//! What the figure prices is the arm's own work. The filter's evaluation
+//! over the column codes and the page's assembly are in no arm's cost,
+//! which `ArmPlan::cost` says. A caller reading the plan against a filtered
 //! query's wall time sees that difference, not a unit that is wrong.
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -133,24 +129,20 @@ use super::query::AdmitShape;
 use super::search::FULL_SCAN_THRESHOLD;
 use crate::{raw_distance_fn, RawVectors};
 
-/// The target every record this file emits carries, being the search
-/// module's, since the records here are the ones the traversal emitted from
-/// there.
+/// The target this file's scan and traversal records carry, being the
+/// search module's. An insertion's records name the insert module's target.
 const LOG_TARGET: &str = "zeusdb_vector_database::hnsw_index::search";
 
 /// What the floor prices one unit of `ef` at, in kernel evaluations, where
 /// the graph is too small to time a search on.
 ///
-/// From one measured point, being 1,192 evaluations for a search at `ef` 200
-/// and `k` 10 over 50,000 records at `m` 16. Linear in `ef` is an assumption
-/// past that point, and it is the floor alone that uses it: an index large
-/// enough to time prices a traversal from a search it ran on itself.
+/// From one measured point. Linear in `ef` is an assumption past that point,
+/// and it is the floor alone that uses it: an index large enough to time
+/// prices a traversal from a search it ran on itself.
 const FLOOR_VISITS_PER_EF: f64 = 6.0;
 
 /// The search timed at open, being `k`, `ef` and how many searches the
-/// median is taken over. A search at these settings on 50,000 points takes
-/// a quarter of a millisecond at width 100 and a millisecond at 1,536, so
-/// the nine together cost a few milliseconds when an index is opened.
+/// median is taken over.
 const CALIBRATION_SEARCH_K: usize = 10;
 const CALIBRATION_SEARCH_EF: usize = 100;
 const CALIBRATION_SEARCHES: usize = 9;
@@ -158,11 +150,9 @@ const CALIBRATION_SEARCHES: usize = 9;
 /// How the traversal's cost grows as the admitted share falls.
 ///
 /// A filtered traversal visits nodes the predicate rejects, and the more it
-/// rejects the further it walks for each result. Fitted to two measured
-/// points on 100,000 records, being four times the unfiltered cost at a tenth
-/// admitted and thirty two times at a hundredth, which an exponent of three
-/// quarters on the inverse of the share reproduces to within a factor of 1.4
-/// at both. An assumption beyond those two points.
+/// rejects the further it walks for each result. The unfiltered cost is
+/// divided by the admitted share raised to this exponent, fitted to two
+/// measured points and an assumption beyond them.
 const SELECTIVITY_EXPONENT: f64 = 0.75;
 
 /// Nodes the store holds before the unit cost is timed rather than taken
@@ -170,11 +160,7 @@ const SELECTIVITY_EXPONENT: f64 = 0.75;
 /// that the figure is a cache figure rather than a kernel figure.
 const CALIBRATION_MIN_NODES: usize = 64;
 
-/// Kernel evaluations timed per round, and rounds, at open. Ten thousand
-/// rather than fewer because a shorter run stays in cache and reads a
-/// figure a scan over scattered records never sees: at width 100 the
-/// figure moved from 14 to 58 nanoseconds between five hundred and ten
-/// thousand evaluations.
+/// Kernel evaluations timed per round, and rounds, at open.
 const CALIBRATION_EVALUATIONS: usize = 10_000;
 const CALIBRATION_ROUNDS: usize = 5;
 
@@ -433,8 +419,7 @@ impl DenseIndex {
 
     /// Return the graph's spare capacity and the numbering's to the
     /// allocator, and report the bytes released. `node_at` gives back its
-    /// slack here, as the map from an id to its node gave back its slack
-    /// with the graph it sat in.
+    /// slack here, with the graph's.
     pub(crate) fn shrink_to_fit(&mut self) -> usize {
         let before = self.node_at_heap_bytes();
         self.node_at.shrink_to_fit();
@@ -523,9 +508,8 @@ impl DenseIndex {
     /// The copy of the positions by node keeps the capacity the graph's
     /// holds. `node_at` keeps what it holds, or the records or the
     /// reservation a graph of this kind declared at `expected_size` takes
-    /// for its nodes, whichever is more, where that is less, which is the
-    /// reservation the map from an id to its node held for the declared
-    /// size, one slot less, since positions count from zero.
+    /// for its nodes, whichever is more, where that is less. Positions count
+    /// from zero, so the declared records need no slot past them.
     pub(crate) fn closed_up(&self, old_of_new: &[u32], expected_size: usize) -> DenseParts {
         let kept = old_of_new
             .len()
@@ -612,16 +596,17 @@ impl DenseIndex {
         ]
     }
 
-    /// Swap the graph and keep the records, which is what a compaction, a
-    /// rebuild and the training transition do.
+    /// Swap the graph and keep the records, which is what a load that
+    /// rebuilds the graph does. A compaction, a rebuild and the training
+    /// transition make the same swap through [`DenseIndex::replaced`] and
+    /// [`DenseIndex::swap_parts`].
     ///
     /// The replacement was built from the records the collection holds, each
     /// node filed at its record's position, so `node_at` and the live count
     /// are read back from the replacement's own numbering in the same pass
     /// that decides whether every node holds a record. `node_at` is built
     /// anew at the extent the records reach, with the reservation the
-    /// replacement holds for its nodes, as the map from an id to its node was
-    /// built anew with the graph it belonged to: a training rebuild keeps the
+    /// replacement holds for its nodes: a training rebuild keeps the
     /// declared size, and a compaction, whose graph is shrunk first, keeps
     /// the extent alone. `timed` is what [`DenseIndex::time_graph`]
     /// measured on the replacement before the caller took the write guard, so
@@ -768,12 +753,11 @@ impl DenseIndex {
     /// Time the two units on the graph's own store, or take the floor where
     /// the store is too small.
     ///
-    /// The kernel's floor is a line through two measured points on a raw
-    /// graph, 174 nanoseconds at width 100 and 1,026 at width 1,536, and one
-    /// point on a quantized graph, which reads one table entry per
-    /// subvector. The traversal's floor is that figure times the visits one
-    /// unit of `ef` was measured to cost. Both are assumptions about this
-    /// machine that a timed figure replaces.
+    /// The kernel's floor is a line in the width on a raw or scalar quantized
+    /// graph, and a line in the subvector count on a product quantized graph,
+    /// which reads one table entry per subvector. The traversal's floor is
+    /// that figure times `FLOOR_VISITS_PER_EF`. Both are assumptions that a
+    /// timed figure replaces.
     pub(crate) fn calibrate(&mut self) {
         let timed = Self::time_graph(&self.graph);
         self.set_units(timed);
@@ -853,7 +837,8 @@ impl DenseIndex {
     /// What a search admitting `admitted` costs where its traversal runs at
     /// width `ef`: an exact scan of the admitted records where they are few
     /// enough to be scanned, and otherwise `ef` units of traversal, divided by
-    /// the admitted share where a filter applies.
+    /// the admitted share raised to `SELECTIVITY_EXPONENT` where a filter
+    /// applies.
     fn cost_at(&self, ef: usize, admitted: Option<&Selectivity>) -> Cost {
         let ef = ef as f64;
         match admitted {
@@ -1123,10 +1108,9 @@ impl DenseIndex {
     /// id, read through the nodes' origin ids, as `(internal id, score)`.
     ///
     /// For the traversal every node names its internal id where it names
-    /// its position, and the positions are put back after it, so the
-    /// traversal is the one the graph ran before records had positions and
-    /// `admits` is asked about internal ids alone, stranded nodes included.
-    /// The scores are put on the scale `traverse` reports.
+    /// its position, and the positions are put back after it, so `admits` is
+    /// asked about internal ids alone, stranded nodes included. The scores
+    /// are put on the scale `traverse` reports.
     #[cfg(test)]
     pub(crate) fn traverse_by_id(
         &mut self,
@@ -1478,8 +1462,7 @@ fn units_of(
 /// `node_at`, the live count and whether every node holds a record, for a
 /// graph built from the records a collection holds, each node filed at its
 /// record's position. `node_at` is built at the extent the records reach,
-/// with the reservation the graph holds for its nodes, as the map from an id
-/// to its node was built anew with the graph it belonged to.
+/// with the reservation the graph holds for its nodes.
 fn numbering_of(graph: &VectorGraph) -> (Vec<u32>, usize, bool) {
     let records = graph.records();
     let extent = records
@@ -1552,7 +1535,7 @@ impl Persist for DenseIndex {
     /// Its length rather than a digest, because the dump streams itself and
     /// seeks back to write its header, so hashing it whole would mean reading
     /// the largest artefact in the directory back off the disk for a
-    /// guarantee its own two checksums already give.
+    /// guarantee its own checksums already give.
     fn write(&self, prefix: &str, dir: &dyn Dir, ledger: &mut dyn Ledger) -> Result<(), Error> {
         let name = dump_name(prefix);
         self.graph
@@ -1727,12 +1710,12 @@ mod tests {
     /// The case each traversal ran and the bytes its predicate closure
     /// captures, for a set admitting everything with every node holding a
     /// record, the same once a node is stranded, a bitmap, and any other set.
-    /// `CEILING` is what the four cases captured when each closure carried
-    /// the live set by id beside its admit set, and `HERE` is what each
-    /// captures, the closure for stranded nodes borrowing the marker and the
-    /// closure for any other set naming it as a constant. A closure's
-    /// captures are held across the whole traversal it is monomorphised
-    /// into, so none may capture more than the ceiling in its case.
+    /// `CEILING` is the most each of the four cases may capture, and `HERE`
+    /// is what each captures, the closure for stranded nodes borrowing the
+    /// marker and the closure for any other set naming it as a constant. A
+    /// closure's captures are held across the whole traversal it is
+    /// monomorphised into, so none may capture more than the ceiling in its
+    /// case.
     #[test]
     fn each_predicate_captures_no_more_than_its_ceiling() {
         const CEILING: [(u8, usize); 4] = [(1, 0), (2, 8), (3, 16), (4, 24)];
@@ -2205,11 +2188,9 @@ mod tests {
         }
     }
 
-    /// A replacement graph hands its reservation to `node_at`, as a training
-    /// rebuild's graph held the declared size for the map from an id to its
-    /// node, and a shrunk replacement hands over the extent alone, as a
-    /// compaction's did. Positions start at zero, so the declaration's
-    /// records need no slot past it.
+    /// A replacement graph hands its reservation to `node_at`, and a shrunk
+    /// replacement hands over the extent alone. Positions start at zero, so
+    /// the declaration's records need no slot past it.
     #[test]
     fn a_replacement_hands_its_reservation_to_the_numbering() {
         let (count, dim, declared) = (40usize, 8usize, 500usize);
@@ -2348,12 +2329,12 @@ mod tests {
     }
 
     /// Each predicate of the traversal answers what the same graph answers
-    /// under the test by internal id that a predicate made before records had
-    /// positions, read through the nodes' origin ids. The reference is a twin
-    /// built from the same records in the same order with nothing removed, so
-    /// it is the same graph node for node and every node reports its id, and
-    /// its closures are those tests: the live bit by id, a bitmap's bit and
-    /// the live bit by id, and the live bit by id and the table call.
+    /// under a test by internal id, read through the nodes' origin ids. The
+    /// reference is a twin built from the same records in the same order
+    /// with nothing removed, so it is the same graph node for node and every
+    /// node reports its id, and its closures are those tests: the live bit by
+    /// id, a bitmap's bit and the live bit by id, and the live bit by id and
+    /// the table call.
     #[test]
     fn a_traversal_through_removed_nodes_answers_what_the_test_by_id_answers() {
         let (count, dim) = (400usize, 8usize);

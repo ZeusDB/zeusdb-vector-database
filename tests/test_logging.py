@@ -10,10 +10,9 @@ import json
 import pytest
 
 # ------------------------------------------------------------
-# Test 46: Logging: file target + JSON format
+# Test 46: Logging: stderr target + JSON format
 # ------------------------------------------------------------
 def test_logging_json_stderr_subprocess(tmp_path):
-    #import os, sys, json, subprocess
 
     code = r"""
 import numpy as np
@@ -28,7 +27,7 @@ idx.add({'vectors': vals})
     env.update({
         "ZEUSDB_LOG_LEVEL": "debug",
         "ZEUSDB_LOG_FORMAT": "json",
-        "ZEUSDB_LOG_TARGET": "stderr",  # preferred; some builds may still log to stdout
+        "ZEUSDB_LOG_TARGET": "stderr",
     })
 
     proc = subprocess.run(
@@ -60,10 +59,10 @@ def test_expected_size_overgrowth_warns_exactly_once(tmp_path):
 
     expected_size is a capacity hint and exceeding it is legal, so this is a
     warning and not an error. What it costs is m, which the factory derives from
-    expected_size and which is fixed at construction, and nothing else told a
-    caller their index had outgrown the value they declared. Three separate
-    add() calls cross and stay past the threshold, and exactly one line is
-    emitted.
+    expected_size at construction and which no add() revises, and nothing else
+    tells a caller their index has outgrown the value they declared. Three
+    separate add() calls cross and stay past the threshold, and exactly one
+    line is emitted.
     """
     log_file = tmp_path / "overgrowth.log"
 
@@ -107,7 +106,6 @@ assert idx.get_vector_count() == 120
 # Test 47: Logging: autolog disabled prevents file init
 # ------------------------------------------------------------
 def test_logging_disabled_autoinit(tmp_path):
-    #import os, sys, subprocess
 
     log_file = tmp_path / "noinit.log"
 
@@ -140,21 +138,18 @@ idx.add({'vectors': vals})
     assert completed.returncode == 0
 
     # With autolog disabled, neither layer configures a file writer, so nothing
-    # is written at all. This used to accept "not created" or "created but
-    # empty", because the Python layer read ZEUSDB_DISABLE_AUTO_LOGGING while
-    # only the Rust layer read the ZEUSDB_DISABLE_AUTOLOG this test sets. Both
-    # layers now honour both names, so the weaker form no longer buys anything.
+    # is written at all. Both layers honour ZEUSDB_DISABLE_AUTOLOG, the name
+    # this test sets, as well as ZEUSDB_DISABLE_AUTO_LOGGING.
     assert not log_file.exists()
     assert list(tmp_path.iterdir()) == []
 
 # ------------------------------------------------------------
-# The environment matrix from benchmark 41
+# The environment matrix
 # ------------------------------------------------------------
-# The script set three environment combinations in one process and re-imported
-# the package each time. That cannot work. _auto_configure_logging() is guarded
-# by a module level _logging_configured flag and _configure_rust_logging uses
-# os.environ.setdefault, so the second and third settings had no effect. One
-# subprocess per combination is the only shape that exercises the matrix.
+# _auto_configure_logging() is guarded by a module level _logging_configured
+# flag and _configure_rust_logging uses os.environ.setdefault, so a second
+# combination set in one process has no effect. One subprocess per combination
+# is the only shape that exercises the matrix.
 _WORKLOAD = r"""
 import numpy as np
 import zeusdb_vector_database as zdb
@@ -283,7 +278,7 @@ def test_logging_env_error_level_file_target(tmp_path):
     assert stderr == ""
 
     # One file, the one the caller named. Both layers open it, and nothing
-    # creates a dated sibling any more.
+    # creates a dated sibling.
     written = sorted(p.name for p in tmp_path.glob("*"))
     assert written == ["zeus.log"]
 
@@ -296,10 +291,7 @@ def test_logging_env_error_level_file_target(tmp_path):
 def test_logging_env_file_target_writes_to_the_named_file(tmp_path):
     """ZEUSDB_LOG_FILE names the file, and the records land in it.
 
-    It previously always went through a daily rotating appender that read the
-    value as a directory plus a base name, so ZEUSDB_LOG_FILE=zeus.log wrote
-    zeus.log.2026-08-03 and the named path stayed empty. Rotation is now asked
-    for through ZEUSDB_LOG_ROTATION rather than imposed.
+    Rotation is asked for through ZEUSDB_LOG_ROTATION rather than imposed.
     """
     log_file = tmp_path / "zeus.log"
 
@@ -457,9 +449,7 @@ def test_disable_flag_stops_both_layers(tmp_path, flag):
     """The published name and the deprecated alias both disable both layers.
 
     ZEUSDB_DISABLE_AUTO_LOGGING is what the documentation site, the package
-    README and the Python layer name. The Rust layer read ZEUSDB_DISABLE_AUTOLOG
-    and nothing else, so the documented variable silently did nothing to it.
-    Both layers now read both names.
+    README and the Python layer name, and both layers read both names.
     """
     log_file = tmp_path / "disabled.log"
 
@@ -479,11 +469,10 @@ def test_disable_flag_stops_both_layers(tmp_path, flag):
 # Test 92: a value outside the truthy set does not disable anything
 # ------------------------------------------------------------
 def test_disable_flag_requires_a_truthy_value(tmp_path):
-    """The flag reads the way the Python layer has always read it.
+    """Both layers read the flag as set only for true, 1 or yes.
 
-    The Rust layer used to disable on the variable merely being present, so
-    ZEUSDB_DISABLE_AUTOLOG=0 silenced the Rust half while the Python half
-    stayed configured. Both now require true, 1 or yes.
+    ZEUSDB_DISABLE_AUTO_LOGGING=0 disables neither layer, so the file is
+    written.
     """
     log_file = tmp_path / "still-on.log"
 
@@ -529,8 +518,8 @@ def test_file_logging_is_drained_at_exit(tmp_path):
     channel and returns. A worker thread is killed at process exit wherever it
     happens to be, and dropping the appender's guard is the only drain that
     channel has, so a guard parked in a static that is never dropped loses the
-    whole backlog rather than a last line. Importing the module now registers
-    the drain with atexit.
+    whole backlog rather than a last line. Importing the module registers the
+    drain with atexit.
 
     Counting the span enters against the span exits is what makes this
     self-checking. A truncated log has fewer of both than the number of

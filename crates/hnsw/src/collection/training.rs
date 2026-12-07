@@ -79,10 +79,7 @@ const LOG_TARGET: &str = "zeusdb_vector_database::hnsw_index::training";
 /// order, the calibration takes its queries by striding it, and the calibration
 /// takes each fitting fraction as a prefix of it. Without the shuffle all three
 /// are slices of insertion order, and a corpus that arrives in a meaningful
-/// order makes a prefix measure something other than the whole. On ada-002
-/// embeddings in DBpedia article order the first half of the sample measured a
-/// fetch of 120 to 135 candidates where the second half measured 165 to 178 and
-/// a random half measured 109 to 156, over three codebook draws.
+/// order makes a prefix measure something other than the whole.
 ///
 /// It is a fixed seed rather than an entropy draw, so two builds over the same
 /// records in the same order produce the same shuffle and the same calibration.
@@ -91,7 +88,8 @@ const LOG_TARGET: &str = "zeusdb_vector_database::hnsw_index::training";
 /// as well and two builds over the same records produce one codebook.
 const TRAINING_SAMPLE_SEED: u64 = 0x5A_EE_5D_B0_5E_ED_57_01;
 impl Collection {
-    /// TRAINING TRIGGER: Uses threshold flag for race condition safety
+    /// Train where the threshold flag is set, the space declares
+    /// quantization and the quantizer is not yet fitted.
     #[instrument(target = LOG_TARGET, level = "info", skip(self, writers), fields(
         threshold_reached = self.training_threshold_reached.load(Ordering::Acquire),
         has_quantization = self.has_quantization()
@@ -304,11 +302,7 @@ impl Collection {
                     error!(target: LOG_TARGET, operation = "pq_rebuild", "Index rebuild returned false");
                     return Err("Index rebuild returned false".to_string());
                 }
-                // The code size against the vector size. A
-                // `memory_savings_percent` field used to sit beside it,
-                // carrying 1 - 1/compression_ratio, which is the same number in
-                // another form and was labelled as a saving the index does not
-                // make.
+                // The code size against the vector size.
                 let compression_ratio = (self.dense().dim as f64 * 4.0) / pq.subvectors() as f64;
                 info!(target: LOG_TARGET, operation = "pq_complete",
                     rebuild_duration_ms = rebuild_start.elapsed().as_millis(),
@@ -356,9 +350,9 @@ impl Collection {
     /// which happens on the record that fills the buffer and before training
     /// runs, so nothing pushes into it again for the life of the index and
     /// the slots it held are dead weight. At the default `training_size` of
-    /// 10,000 the buffer had grown to 16,384 slots of a 24 byte `String`
-    /// header, being 393,216 bytes held inside `index_bookkeeping_memory_mb`
-    /// on every trained index.
+    /// 10,000 the buffer has grown to 16,384 slots of a 24 byte `String`
+    /// header by then, being 393,216 bytes inside `index_bookkeeping_memory_mb`
+    /// that the release gives back.
     fn release_training_ids(&self) {
         let mut training_ids = self.training_ids.write().unwrap();
         training_ids.clear();
@@ -369,8 +363,10 @@ impl Collection {
     /// order, capped at `max_training_vectors`.
     ///
     /// Shared by both schemes, so a scalar fit and a codebook fit see the
-    /// same records in the same order, and a replay of either sees what the
-    /// original saw.
+    /// same records in the same order. A replay of a journal of format
+    /// version 1 draws it again in the seeded order, and a replay of one of
+    /// format version 2 draws none, since it installs what the training's
+    /// record carries.
     fn training_sample(&self, config: &QuantizationConfig) -> Result<Vec<Vec<f32>>, String> {
         // Get consistent training set using collected IDs. The record set and
         // the graph the vectors live in are taken first and in that order, and
@@ -382,7 +378,6 @@ impl Collection {
             let vectors = index.raw_vectors();
             let training_ids = self.training_ids.read().unwrap();
 
-            // ADD EARLY CHECK:
             if training_ids.is_empty() {
                 warn!(target: LOG_TARGET, operation = "pq_training",
                     reason = "no_training_ids",
@@ -658,8 +653,7 @@ impl Collection {
 
         // Quantize every stored raw vector and record the codes, then release
         // the storage guards. Nothing below this block holds one, which is what
-        // lets the graph work take its own guards in the declared order rather
-        // than under a `vectors` guard taken first.
+        // lets the graph work take its own guards in the declared order.
         //
         // An empty raw store is not an error. Under QuantizedOnly the raw
         // vectors are released the moment training completes, so a trained
@@ -712,8 +706,8 @@ impl Collection {
                 // are kept rather than cleared, because under QuantizedOnly they
                 // are the only copy of every record added after training completed
                 // and there is nothing left to re-quantize them from. Clearing
-                // dropped those records from the index outright. Removal already
-                // deletes an id's codes, so nothing stale can survive here.
+                // would drop those records from the index outright. Removal
+                // already deletes an id's codes, so nothing stale can survive here.
                 let mut pq_codes = self.dense().pq_codes.write().unwrap();
                 let retained = pq_codes
                     .keys()
@@ -756,7 +750,7 @@ impl Collection {
         // Position order, which is internal id order and arrival order,
         // rather than the order a hash map hands its entries out. The level
         // generator is seeded and the codebook is trained under a seed, so
-        // insertion order was the one remaining draw deciding how this graph
+        // insertion order is the one remaining draw deciding how this graph
         // is wired. `compact` and the persistence rebuild take the same order
         // for the same reason.
         let mut batch_data = batch_data;
@@ -808,8 +802,7 @@ impl Collection {
         }
 
         // The raw vectors survive the transition, where the storage mode keeps
-        // them. This is the hardest thing the change to a node addressed store
-        // has to do. The graph being replaced is a raw graph, so its store is
+        // them. The graph being replaced is a raw graph, so its store is
         // the only copy of every raw vector the index holds; the replacement is
         // a quantized graph, whose own store holds one byte per subvector. So
         // the raws are carried into a second store beside the codes, addressed
@@ -818,7 +811,7 @@ impl Collection {
         //
         // Under QuantizedOnly nothing is carried, and that is the whole of how
         // the mode sheds its training records: the raws go when the graph that
-        // held them goes. It used to be an explicit clear of a separate map.
+        // held them goes.
         let keeps_raw = self
             .dense()
             .quantization_config
@@ -844,10 +837,8 @@ impl Collection {
                 // records present now, which is the training sample, and the
                 // rest of the corpus is still coming. Every record after this
                 // would push into a block sized for a fraction of the index and
-                // the block would double its way up, ending at close to twice
-                // what it holds: measured at 100,000 records of dimension 100,
-                // a store holding 400.0 bytes a record of vectors had been
-                // asked for 640.1. Reserving for the declared size makes it the
+                // the block would double its way up, ending at up to twice
+                // what it holds. Reserving for the declared size makes it the
                 // size the caller asked for, under the same byte budget the
                 // graph's own arenas are reserved under.
                 new_hnsw.reserve_raw_for(self.expected_size());
@@ -859,8 +850,7 @@ impl Collection {
 
         // The replacement is built in full before it is installed, so a search
         // running alongside this sees the old graph or the new one and never a
-        // partly filled one. It used to see the empty new graph for as long as
-        // the insertions took.
+        // partly filled one.
         //
         // The old graph is moved out and dropped after the guards are released.
         // See `replace_dense_graph`.
@@ -871,7 +861,6 @@ impl Collection {
             0
         };
 
-        // ✅ ENTERPRISE: Add duration timing with fixed compression ratio calculation
         let duration_ms = start_time.elapsed().as_millis();
         let compression_ratio = (pq.dim() as f64 * 4.0) / pq.subvectors() as f64;
         info!(target: LOG_TARGET, operation = "quantization_rebuild_complete",
@@ -887,11 +876,12 @@ impl Collection {
         Ok(true)
     }
 
-    /// Rebuild the graph over the codes after training is complete.
+    /// Rebuild the graph over the codes or the rows after training is complete.
     ///
     /// Re-encodes whatever raw vectors the index still holds through the
-    /// trained codebook and rebuilds the graph from the stored codes. It never
-    /// retrains the codebook. Returns false when there is no trained
+    /// trained codebook, or the fitted scales on a scalar quantized space,
+    /// and rebuilds the graph from the stored codes or rows. It never
+    /// retrains the quantizer. Returns false when there is no trained
     /// quantizer, or when a product quantized collection holds nothing to
     /// rebuild from. Takes the mutation guard,
     /// which the training path already holds when it reaches the body, and
@@ -906,7 +896,7 @@ impl Collection {
     }
 
     /// How far the training collection has come, as a percentage, and 100 on
-    /// an index whose codebook is fitted. Zero on an index declared without
+    /// an index whose quantizer is fitted. Zero on an index declared without
     /// quantization.
     pub fn training_progress(&self) -> f32 {
         if let Some(config) = &self.dense().quantization_config {

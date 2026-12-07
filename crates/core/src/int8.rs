@@ -23,7 +23,8 @@
 //! the least surprising value for it. A dimension whose largest magnitude
 //! is so small that dividing it by 127 rounds to zero in single precision
 //! takes a scale of one for the same reason, so every scale a fit produces
-//! is positive and a codec built from the scales again is the codec fitted.
+//! is positive, and a codec built again from the scales of a fit to a sample
+//! within `NORM_BOUND` is the codec fitted.
 //!
 //! # What is exact
 //!
@@ -171,7 +172,8 @@ impl Int8Codec {
         &self.scales
     }
 
-    /// Bytes the codec asks the allocator for, being the scale array.
+    /// Bytes the codec asks the allocator for, being the scale array and the
+    /// codec itself.
     pub fn memory_bytes(&self) -> usize {
         std::mem::size_of::<Self>() + self.scales.capacity() * std::mem::size_of::<f32>()
     }

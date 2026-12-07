@@ -4,7 +4,8 @@ The `identity` property, what every save records under `identity` in
 `manifest.json`, and what each part of it is for: telling a copy from the
 directory saved after it, keeping one id through a load and a save, naming
 one collection in a journaled directory's manifest and its journal's header,
-and naming at its next save a directory that predates the record.
+and naming at its next save a directory below 5.0.0 whose manifest records no
+identity.
 """
 
 import gc
@@ -252,14 +253,14 @@ def test_clear_keeps_the_identity(tmp_path):
 
 
 # ------------------------------------------------------------
-# A directory saved before the record existed
+# A directory whose manifest records no identity
 # ------------------------------------------------------------
 @pytest.mark.parametrize("version", ["1.1.0", "4.0.0"])
 def test_a_directory_recording_no_identity_is_named_at_its_next_save(tmp_path, version):
-    """1.1.0 in the old wire, as 0.11.0 wrote it, and 4.0.0 framed, as the
-    build before the record wrote it, which listed no features either. Each
-    opens at generation 0 under an id drawn for it, and its next save records
-    that id at generation 1."""
+    """1.1.0 in bincode's wire and 4.0.0 framed, each with a manifest that
+    records no identity and lists no features. Each opens at generation 0
+    under an id drawn for it, and its next save records that id at
+    generation 1."""
     index = build(10)
     path = tmp_path / "older.zdb"
     index.save(str(path))

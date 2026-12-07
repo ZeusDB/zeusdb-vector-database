@@ -17,8 +17,9 @@
 //! segment set aside whole keeps its name, and the part of a file the cut
 //! leaves takes the file's name with the cut byte added. `repair.json`
 //! records the damage, the checkpoint the journal follows, the cut where
-//! there is one, the counts and every file, and an empty `UNSEALED` marks a
-//! repair whose checkpoint has not landed.
+//! there is one, the last sequence kept, the counts, every file and the time
+//! of the repair, and an empty `UNSEALED` marks a repair whose checkpoint has
+//! not landed.
 //!
 //! # The order
 //!
@@ -124,7 +125,7 @@ impl Plan<'_> {
     }
 
     /// What the caller reads of the repair, with the folder the bytes went
-    /// into, or `None` where the medium refused the write.
+    /// into, or `None` where the load opens read only and writes nothing.
     pub(super) fn report(&self, quarantine: Option<PathBuf>) -> Repair {
         Repair {
             kept_through: self.kept_through,

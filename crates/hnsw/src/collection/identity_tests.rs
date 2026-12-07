@@ -3,7 +3,7 @@
 //!
 //! The collection, the generation and the snapshot every save records, what
 //! a copy of a directory looks like beside the directory saved again, what a
-//! directory saved before the record existed does, what a journaled
+//! directory whose manifest records no identity does, what a journaled
 //! directory's three ids are, and what is refused.
 
 #![allow(clippy::disallowed_types)]
@@ -121,7 +121,7 @@ fn header_id(dir: &Path) -> u128 {
     u128::from_le_bytes(bytes[24..40].try_into().unwrap())
 }
 
-/// A whole directory, copied byte for byte, which is what a backup is.
+/// A whole directory, copied byte for byte.
 fn copy_dir(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for entry in std::fs::read_dir(from).unwrap() {
@@ -383,14 +383,14 @@ fn clear_keeps_the_identity_whole() {
 }
 
 // ============================================================================
-// A DIRECTORY SAVED BEFORE THE RECORD EXISTED
+// A DIRECTORY THAT RECORDS NO IDENTITY
 // ============================================================================
 
-/// A directory with no identity opens as it always did: unjournaled, it
-/// takes the id drawn at assembly, which differs from load to load, at
-/// generation 0. Its next save records that id at generation 1 with no
-/// parent, and from then on it is one collection. A directory saved before
-/// the record existed lists no features either, so both are removed.
+/// A directory with no identity opens: unjournaled, it takes the id drawn
+/// at assembly, which differs from load to load, at generation 0. Its next
+/// save records that id at generation 1 with no parent, and from then on it
+/// is one collection. The features record goes with the identity, since at
+/// 4.x it lists the identity and is held to what the directory holds.
 #[test]
 fn a_directory_recording_no_identity_is_named_at_its_next_save() {
     let temp = TempDir::new();
@@ -399,8 +399,8 @@ fn a_directory_recording_no_identity_is_named_at_its_next_save() {
     let path = temp.at("older.zdb");
     save(&collection, &path);
     drop(collection);
-    // A 4.0.0 directory saved before the identity was recorded, since
-    // every 5.x manifest records one.
+    // A 4.0.0 directory whose manifest records no identity, since every 5.x
+    // manifest records one.
     crate::persistence::older::rewrite_before_five(&path, "4.0.0");
     rewrite_manifest(&path, |m| {
         m.as_object_mut().unwrap().remove("identity");
@@ -424,13 +424,13 @@ fn a_directory_recording_no_identity_is_named_at_its_next_save() {
     assert_eq!(load(&path).collection_id(), named.collection_id);
 }
 
-/// A journaled directory with no identity takes its journal record's id, as
-/// it always did, and its next checkpoint records that id. Saved before the
-/// record existed, it lists no features either.
+/// A journaled directory with no identity takes its journal record's id,
+/// and its next checkpoint records that id. Below 4.0.0 it lists no
+/// features either.
 #[test]
 fn a_journaled_directory_recording_no_identity_takes_its_journal_records_id() {
-    // A 3.0.0 directory 0.11.0 wrote, which records no identity. Its load
-    // upgrades it, and the upgrade's checkpoint is its first save.
+    // A 3.0.0 directory, which records no identity. Its load upgrades it,
+    // and the upgrade's checkpoint is its first save.
     let temp = TempDir::new();
     let name = super::journal_support::FIXTURES[0];
     let path = super::journal_support::copy_fixture(name, &temp.0);

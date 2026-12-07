@@ -1,11 +1,11 @@
 # The index, being what stands between the engine's floor in
 # zeusdb-vector-core and the binding. The collection and its spaces, every
-# operation the binding calls, the rerank rule, the lock rank registry and the
-# persistence of a directory all live here. The dense space is this crate's
-# own graph over the floor and the sparse space is zeusdb-vector-sparse,
-# taken by path. Nothing in it names Python. The bans in deny.toml and the
-# lint job in ci.yml hold it to that, and `cargo test -p zeusdb-vector-hnsw`
-# compiles no Python crate.
+# operation the binding calls on a collection, the rerank rule, the lock rank
+# registry and the persistence of a directory all live here. The dense space
+# is this crate's dense index over the floor's graph, and the sparse space is
+# zeusdb-vector-sparse, taken by path. Nothing in it names Python. The bans in
+# deny.toml and the lint job in ci.yml hold it to that, and
+# `cargo test -p zeusdb-vector-hnsw` compiles no Python crate.
 [package]
 name = "zeusdb-vector-hnsw"
 # What the crate is, and where the wheel's documentation is, an address the
@@ -19,8 +19,8 @@ documentation.workspace = true
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-# Nothing in this workspace is published to crates.io. The wheel is the only
-# artefact.
+# Nothing in this workspace is published to crates.io. The crates ship
+# compiled in the wheels and as source in the sdist.
 publish = false
 
 [features]
@@ -31,8 +31,7 @@ publish = false
 # turns it on for the extension the interpreter checks run against.
 pause-points = ["zeusdb-vector-core/pause-points"]
 
-# Every version is the workspace's, declared once in the root Cargo.toml with
-# the reason for each pin.
+# Every version is the workspace's, declared once in the root Cargo.toml.
 [dependencies]
 zeusdb-vector-core = { workspace = true }
 zeusdb-vector-sparse = { workspace = true }
@@ -44,11 +43,12 @@ serde_json = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
-# The engine again, with its test data turned on, for the tests in
-# src/rerank.rs and src/collection/training.rs that measure against it, and
-# with the graph's ceilings a test lowers. cargo applies a dev-dependency's
-# features to this crate's test targets and to nothing else, so the wheel is
-# built without them.
+# The engine again, with its test support turned on, for what this crate's
+# tests reach in it, such as the test data they measure against, the test
+# build's bounded allocator, the fuzz mutators and the graph's and the id
+# store's ceilings a test lowers. cargo applies a dev-dependency's features
+# to this crate's test targets and to nothing else, so the wheel is built
+# without them.
 zeusdb-vector-core = { workspace = true, features = ["test-support"] }
 # The sparse index again, with its test support turned on, for the tests in
 # src/collection that hold the close-up built off to the side to the one

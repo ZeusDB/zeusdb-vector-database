@@ -2,8 +2,8 @@
 //!
 //! What a checkpoint writes, what pairs the two, what is refused and what a
 //! recovery gives back. The crashes are next door in `crash_tests`; nothing
-//! here kills a process, and everything here is a rule a caller can reach by
-//! copying, renaming or editing a directory or its journal.
+//! here kills a process, and many rules here are reached by copying,
+//! renaming or editing a directory or its journal.
 //!
 //! Every call's records are closed by a commit record, which takes a
 //! sequence like any other, so a call of ten records reaches eleven
@@ -68,7 +68,7 @@ fn ids(collection: &Collection) -> Vec<(String, usize)> {
     out
 }
 
-/// A journaled collection at `path`, with the empty checkpoint written.
+/// A journaled collection at `dir`, with the empty checkpoint written.
 fn journaled(dir: &Path) -> Collection {
     let collection = Collection::build(declaration(), None);
     collection
@@ -132,8 +132,7 @@ fn opening_a_journal_writes_the_empty_checkpoint_it_replays_onto() {
     assert!(path.is_dir(), "the checkpoint's directory exists");
     assert!(path.join("manifest.json").is_file());
     assert!(path.join("config.json").is_file());
-    // An empty index dumps no graph, which is what a save of one has always
-    // done.
+    // An empty index dumps no graph.
     assert!(!path.join(DUMP_FILENAME).exists());
     let journal = journal_path(&path).unwrap();
     assert!(journal.is_dir(), "the journal is a directory beside it");
@@ -250,7 +249,8 @@ fn a_recovered_collection_is_the_collection_the_script_built() {
     let collection = journaled(&path);
     add(&collection, 0..30);
     collection.save(path.to_str().unwrap()).unwrap();
-    // Past the checkpoint: every kind the script can reach without a space.
+    // Past the checkpoint: inserts, a removal, a metadata replacement, a
+    // compaction and the index metadata.
     add(&collection, 30..45);
     collection
         .remove_points(&["r3".to_string(), "r4".to_string()])
@@ -608,8 +608,8 @@ fn a_corrupt_middle_refuses_the_open() {
     }
 }
 
-/// An insert naming an internal id two ahead of the counter, appended by
-/// hand.
+/// An insert naming an internal id two above the one the collection would
+/// issue, appended by hand.
 fn insert_out_of_turn(internal_id: u64) -> Operation {
     Operation::Insert {
         id: "intruder".to_string(),
@@ -873,8 +873,8 @@ fn every_major_up_to_the_fifth_is_read_and_a_sixth_is_not() {
 
 /// A 5.x manifest lists its features, records its identity, and records the
 /// journal sequence its state holds in the identity and again in its journal
-/// record, and one missing any of them, or whose two sequences disagree, is
-/// refused.
+/// record, and one missing any of them, whose two sequences disagree, or that
+/// lists the identity among its features, is refused.
 #[test]
 fn a_5x_manifest_missing_what_every_save_records_is_refused() {
     let temp = TempDir::new("journal-tests");
@@ -972,9 +972,9 @@ fn a_journaled_directory_with_a_space_lists_both_features() {
 // WHAT A RECOVERY SAYS
 // ============================================================================
 
-/// A checkpoint whose dump could not be read replays onto a graph built from
-/// the records, which is not the graph the crashed process held, and the
-/// recovery reports it.
+/// A checkpoint whose dump's topology could not be read replays onto a graph
+/// built from the records, which is not the graph the crashed process held,
+/// and the recovery reports it.
 #[test]
 fn a_checkpoint_whose_dump_was_refused_reports_the_rebuild() {
     let temp = TempDir::new("journal-tests");

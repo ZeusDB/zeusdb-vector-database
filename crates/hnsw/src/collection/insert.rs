@@ -1,13 +1,13 @@
 //! Insertion, replacement, removal, compaction, rebuild and clear.
 //!
-//! `add` is the whole of what the Python entry point does once parsing is
-//! over, and the binding calls it with the interpreter lock released. The
-//! three `add_*` paths below `insert_parsed_records` are chosen by whether the
-//! index is quantized and whether it is still collecting for training. Removal
-//! is logical, and `compact` reclaims the graph nodes that removal and
-//! replacement leave behind. A removal batch that leaves more holes than the
-//! allowance and the records held closes the positions up once it has let its
-//! guards go, and the graph keeps its nodes.
+//! `add_generated_records` is the whole of what the Python entry point does
+//! once parsing is over, and the binding calls it with the interpreter lock
+//! released. The three `add_*` paths below `insert_parsed_records` are chosen
+//! by whether the index declares quantization and whether its graph scores
+//! against codes. Removal is logical, and `compact` reclaims the graph nodes
+//! that removal and replacement leave behind. A removal batch that leaves
+//! more holes than the allowance and the records held closes the positions
+//! up once it has let its guards go, and the graph keeps its nodes.
 //!
 //! Every mutating operation the binding calls takes `writers` here, first and
 //! before any guard, and the helpers under it never do. A helper that closes
@@ -65,43 +65,42 @@ use zeusdb_vector_core::MetadataCopy;
 /// The target every record this file emits carries. See the parent module.
 const LOG_TARGET: &str = "zeusdb_vector_database::hnsw_index::insert";
 
-/// The target the records of `add` and `clear` carry. Both were entry point
-/// bodies in the parent module before they moved here, so their records keep
-/// the parent's target and a filter directive that matched them still does.
+/// The target the records of `add` and `clear` carry, being the parent
+/// module's rather than this file's.
 const ENTRY_TARGET: &str = super::LOG_TARGET;
 /// Multiple of `expected_size` at which an index warns that it has outgrown its
-/// declaration. Fires once per index.
+/// declaration. Fires once until `clear` or a rebuild naming `expected_size`
+/// arms it again.
 const EXPECTED_SIZE_OVERGROWTH_FACTOR: usize = 2;
 /// An error raised inside `add`'s insertion phase, carried out to be recorded
 ///
 /// The insertion phase runs with the interpreter lock released. The error a
 /// record's insertion raises is carried out as an `Error`, whose `Display`
 /// touches nothing of the interpreter, so it can be formatted anywhere. `add`
-/// formats it once the lock is back, which is where the per record messages
-/// are assembled.
+/// formats it once the mutation guard is let go, which is where the per
+/// record messages are assembled.
 pub(super) enum InsertError {
     /// A message Rust already holds, counted against `total_errors`
     Counted(String),
 
-    /// A training failure. Recorded but not counted, which is what the training
-    /// path has always done, because a training failure is not a rejected record
+    /// A training failure. Recorded but not counted, because a training failure
+    /// is not a rejected record
     Training(String),
 
     /// An error from one of the three insert paths, with the id it belongs to.
     /// Counted against `total_errors` once formatted, as
-    /// `Vector <id>: <class>: <message>`, which is what the `PyErr` it used to
-    /// carry displayed as
+    /// `Vector <id>: <class>: <message>`
     Vector { id: String, err: Error },
 }
 /// The write guards a removal holds, taken in the order `Collection` declares.
 ///
-/// A struct rather than five locals so that a batch can take them once and lend
+/// A struct rather than six locals so that a batch can take them once and lend
 /// them to the per record helper. They drop in field order, which is the
 /// acquisition order, and releasing may happen in any order.
 struct RemovalGuards<'a> {
     ids: WriteGuard<'a, IdStore>,
     /// The dense index, so a removal drops the record from its live set.
-    /// Taken as a write guard between the reverse map and the codes, which
+    /// Taken as a write guard between the id store and the codes, which
     /// is its place in the order, and held for the removal alone.
     index: WriteGuard<'a, DenseIndex>,
     pq_codes: WriteGuard<'a, SizedMap<String, Vec<u8>>>,
@@ -317,10 +316,9 @@ impl ClosedUp {
     }
 }
 
-/// Every structure's part of one close-up, as the close-up off to the side
-/// first built them: the positions held read from the id store's entries,
-/// and every block of metadata cloned. Kept for the tests that hold
-/// [`ClosedUp`] to the same result.
+/// Every structure's part of one close-up, built with the positions held
+/// read from the id store's entries and every block of metadata cloned, for
+/// the tests that hold [`ClosedUp`] to the same result.
 #[cfg(test)]
 pub(super) struct ClosedUpCopied {
     index: Option<DenseParts>,
@@ -432,7 +430,7 @@ impl Drop for ClosedUp {
 /// with no guard of the collection held. A second writer therefore takes
 /// the guard while the first one's old structures are freed, and a caller
 /// sees the memory given back once its call returns. A helper borrows the
-/// holder from its entry point, as it borrowed the guard. The list is made
+/// holder from its entry point. The list is made
 /// by the first close-up, so a call that closes nothing up drops the guard
 /// and finds no list.
 pub(super) struct MutationGuard<'a> {
@@ -568,30 +566,29 @@ impl Collection {
     ///                       and write the metadata and the columns there
     /// ```
     ///
-    /// This is the only caller that takes the index lock twice for one
-    /// operation, and it is the only one that needs to. The three rebuild paths
-    /// each fill a local graph nobody else can reach and swap it in under one
-    /// write guard, so they insert with no lock held at all.
+    /// This is the only caller that plans under the index's read guard and
+    /// installs under its write guard. The three rebuild paths each fill a
+    /// local graph nobody else can reach and install it through the
+    /// close-up, so none of them inserts under the index's write guard.
     ///
     /// # Why the id store is written here
     ///
     /// The dense index keeps its own live set and the collection keeps one
-    /// in the id store, and the two are the same set. Writing the store in
-    /// their own block above and the live bit here left the invariant false
-    /// for the whole of phase one, which is where an insertion spends its
-    /// time, so a reader taking no mutation guard saw the collection holding a
-    /// record the index did not. `get_stats` is such a reader, and on a build
-    /// with debug assertions its check of the two sets fired. The two writes
-    /// are one write, so they happen under one acquisition, which is what
-    /// `remove_under_guards` already does with the same pair.
+    /// in the id store, and the two are the same set. Writing the store in a
+    /// block of its own ahead of phase one would leave the two apart for the
+    /// whole of phase one, which is where an insertion spends its time, so a
+    /// reader taking no mutation guard would see the collection holding a
+    /// record the index does not. `get_stats` is such a reader, and on a build
+    /// with debug assertions it checks the two sets. The two writes are one
+    /// write, so they happen under one acquisition, as `remove_under_guards`
+    /// does with the same pair.
     ///
     /// It costs nothing on the search path. A search takes the id store and
     /// the index read guards in that order and holds both for its whole
-    /// traversal, so a writer waiting for the index write guard was
-    /// already waiting for exactly those searches. What is new is that the
-    /// store is held across phase two, being the fixed `m * 2 * m` memory
-    /// operations the index guard was already held across, and not across
-    /// phase one.
+    /// traversal, so a writer waiting for the index write guard waits for
+    /// exactly those searches either way. The store is held across phase two,
+    /// being the fixed `m * 2 * m` memory operations the index guard is held
+    /// across, and not across phase one.
     ///
     /// # Why the split
     ///
@@ -599,10 +596,8 @@ impl Collection {
     /// `ef_construction` per layer, which is the same work a search does several
     /// times over, and it writes nothing. Phase two is a fixed number of memory
     /// operations, roughly `m * 2 * m`. Holding the write guard across both
-    /// would block every concurrent search for the whole of an insertion, which
-    /// at 50,000 records of dimension 1,536 is on the order of a millisecond
-    /// against a search mean near one. Holding it across phase two alone is what
-    /// keeps the concurrent search figure this project measures.
+    /// would block every concurrent search for the whole of an insertion, so it
+    /// is held across phase two alone.
     ///
     /// # Why it is sound
     ///
@@ -636,7 +631,7 @@ impl Collection {
     /// in the caller's hand before the insertion begins, which is what lets a
     /// record of the insertion carry it and a replay of that record install
     /// at it. Nothing between the draw and the plan reaches the stream, so
-    /// the graph is the one a draw inside phase one built.
+    /// the graph is the one a draw inside phase one would build.
     ///
     /// Returns the codes the graph installed where it holds codes, so the
     /// caller can key them by external id for the paths that reach a record
@@ -801,7 +796,7 @@ impl Collection {
                     (true, true) => has_both += 1,
                     (true, false) => has_raw += 1,
                     (false, true) => has_pq += 1,
-                    (false, false) => {} // Shouldn't happen, but handle gracefully
+                    (false, false) => {} // A scalar quantized record, held as a row alone
                 }
             }
         }
@@ -872,7 +867,7 @@ impl Collection {
     /// them.
     ///
     /// A batch removal holds one set of these for the whole batch rather than
-    /// taking and releasing five guards per id, so the guards have to be a value
+    /// taking and releasing every guard per id, so the guards have to be a value
     /// a helper can borrow. The order is the declared one, which matters because
     /// a search holds the id store for its whole traversal and takes the
     /// index afterwards.
@@ -897,9 +892,9 @@ impl Collection {
         }
     }
 
-    /// Close up the positions, under every write guard a removal takes: the
-    /// one routine that moves every per-record structure so the records held
-    /// sit at the positions below their count, in their order.
+    /// Close up the positions in place, under every write guard a removal
+    /// takes, moving every per-record structure so the records held sit at
+    /// the positions below their count, in their order.
     ///
     /// `old_of_new` lists the positions the id store holds, in increasing
     /// order, and `new_of_old` maps each to its rank and each hole to the
@@ -920,8 +915,8 @@ impl Collection {
     ///
     /// The close-up a collection runs is [`Collection::close_up`], which
     /// builds the same structures off to the side and swaps them in. This
-    /// is the pass made in place under every write guard, kept for the tests
-    /// that hold the two to the same result.
+    /// is the pass made in place under every write guard, for the tests that
+    /// hold the two to the same result.
     #[cfg(test)]
     fn close_up_under_guards(
         guards: &mut RemovalGuards<'_>,
@@ -1002,14 +997,14 @@ impl Collection {
         (aside, in_place)
     }
 
-    /// The close-up and the routine that copied every part, from the state
+    /// The close-up and the routine that copies every part, from the state
     /// the collection holds, for the test that holds them to one result,
     /// under every write guard for the whole of it.
     ///
     /// The close-up runs first: its parts are built from the structures as
     /// the guards hold them and swapped in, every structure's layout is
     /// read, and the parts put every structure back as it was. The routine
-    /// that copied every part then runs from that state, built and swapped
+    /// that copies every part then runs from that state, built and swapped
     /// in the same way, with the replacement graph the parts held, where one
     /// was given, and the layouts are read again. Returns the two layouts,
     /// the close-up's then the copying routine's, with the bytes of id text
@@ -1135,9 +1130,6 @@ impl Collection {
     /// What the structures held, the graph a replacement replaced among it,
     /// is handed to `writers`, which drops it once the mutation guard is let
     /// go, so the next writer does not wait for it; see [`MutationGuard`].
-    /// Dropping a graph forks to rayon, and a fork under a write guard
-    /// deadlocks against a batch search holding the pool; see
-    /// [`Collection::replace_dense_graph`].
     fn close_up(
         &self,
         writers: &MutationGuard<'_>,
@@ -1268,8 +1260,8 @@ impl Collection {
     /// Remove one record with the guards already held.
     ///
     /// `storage_mode` is passed in rather than read, because reading it reaches
-    /// the graph lock and the declared order puts the graph above every map the
-    /// caller is holding.
+    /// the graph lock, which the caller already holds as a write guard among
+    /// the removal's guards.
     fn remove_under_guards(
         &self,
         guards: &mut RemovalGuards<'_>,
@@ -1290,9 +1282,9 @@ impl Collection {
         // Track what we're removing for logging.
         //
         // Whether the record had a raw vector is read off the storage mode
-        // rather than off a map, because the raw vectors now live in the graph
-        // and the graph lock cannot be taken here: every guard this function
-        // holds sits above it in the order the crate takes them. The mode
+        // rather than off a map, because the raw vectors live in the graph
+        // and the graph lock cannot be taken again here: this function holds
+        // it already, as a write guard among the removal's guards. The mode
         // answers the question exactly. Every mode except a trained
         // `quantized_only` one keeps a raw vector for every record, and that
         // one keeps none.
@@ -1307,12 +1299,11 @@ impl Collection {
         // Remove from all data structures. The raw vector is not removed here:
         // removal strands the record's graph node rather than deleting it, and
         // the vector goes with the node when `compact` rebuilds the graph
-        // without it. That is what removal already did to the node itself.
-        guards.vector_metadata.remove(slot); // Remove metadata
-                                             //
-                                             // The columns are addressed by position, so the slot is cleared
-                                             // rather than reclaimed, and a removed record leaves a hole in
-                                             // every column exactly as it leaves a stranded node.
+        // without it.
+        guards.vector_metadata.remove(slot);
+        // The columns are addressed by position, so the slot is cleared
+        // rather than reclaimed, and a removed record leaves a hole in
+        // every column exactly as it leaves a stranded node.
         guards.columns.erase(slot);
         guards.pq_codes.remove(id); // Remove PQ codes (if present)
 
@@ -1394,9 +1385,7 @@ impl Collection {
         true
     }
 
-    /// Internal remove_point method that can be called without Python bindings
-    /// This is the core method that properly removes all traces of a document
-    /// Enhanced internal remove_point method with comprehensive PQ support
+    /// Remove the record `id` names, and report whether the index held it.
     ///
     /// A batch of one record, so the close-up on removal runs after it where
     /// it is due, once its guards are let go.
@@ -1405,8 +1394,8 @@ impl Collection {
         writers: &MutationGuard<'_>,
         id: String,
     ) -> Result<bool, String> {
-        // Read before the guards are taken, because it reaches the graph lock and
-        // the declared order puts the graph above every map held below.
+        // Read before the guards are taken, because it reaches the graph lock,
+        // which the guards below take as a write guard.
         let storage_mode = self.storage_mode();
         let expected_size = self.expected_size();
         let (removed, held_and_holes) = {
@@ -1431,7 +1420,7 @@ impl Collection {
     /// statement about the index at that instant and a useless one about the
     /// request, since what the caller asked for is that the record be gone.
     ///
-    /// The five guards are taken once for the batch rather than once per id,
+    /// The guards are taken once for the batch rather than once per id,
     /// which is the whole reason this exists beside `remove_point_internal`.
     /// What that changes for a reader is that the batch is atomic against every
     /// search: none of them sees the index part way through it.
@@ -1494,7 +1483,7 @@ impl Collection {
     ) -> Result<usize, Error> {
         // The id store before `vector_metadata` before `columns`, which is
         // the declared order, because the metadata store and the bitmap hold
-        // internal ids and a removal names external ones. The columns guard
+        // positions and a removal names external ids. The columns guard
         // is dropped before the metadata one is taken, since the selection
         // owns its bitmap and borrows only the filter.
         let store = self.ids.read().unwrap();
@@ -1620,7 +1609,7 @@ impl Collection {
         // any record is dead rather than whether any posting is. A close-up
         // drops the dead records' postings and keeps their spans, so the
         // test is also whether the arena holds a span no live record owns.
-        // The figure `compact` reports is the graph's, as it always was.
+        // The figure `compact` reports is the graph's.
         if let Some(space) = self.sparse() {
             let stranded = {
                 let index = space.index.read().unwrap();
@@ -1777,7 +1766,7 @@ impl Collection {
         // The text of every removed record, which stayed in the id store's
         // arena until now, goes with the stranded nodes: one pass over the
         // entries and one copy of the live text, which the close-up makes
-        // off to the side. Nothing else reclaims it short of `clear`.
+        // off to the side.
         let reclaimed_text = self.replace_dense_graph(writers, new_hnsw);
         if reclaimed_text > 0 {
             debug!(target: LOG_TARGET, operation = "rebuild_graph",
@@ -2086,45 +2075,17 @@ impl Collection {
     /// a journaled and an unjournaled collection build the same graph. Every
     /// other batch hands each record over as admission passes it.
     ///
-    /// The complete set of functions reachable from here, verified by reading
-    /// each one rather than by inference:
-    ///
-    /// - `remove_points_internal`, and through it `get_storage_mode`,
-    ///   `has_quantization`, `can_use_quantization` and the close-up on
-    ///   removal
-    /// - `admit`, and through it `count_record_terms`, the text layer's
-    ///   dictionary, `Operation::encode_insert`, `issue_id`,
-    ///   `draw_level` and the sink's `append`
-    /// - `append_segment`, and through it the sink's `append` and
-    ///   `withdraw`
-    /// - `install`, and the three paths below it, `add_raw_vector`,
-    ///   `add_with_id_collection` and `add_quantized_vector`
-    /// - `is_quantized`, `segment_limit`, `ids_left`
-    /// - `maybe_trigger_training`, `fit_training`, `record_training`,
-    ///   `install_training`, `rebuild_with_quantization_locked` and
-    ///   `rebuild_with_int8_locked`
-    /// - `PQ::is_trained`, `quantize`, `quantize_batch`, `fit` and `install`,
-    ///   plus the k-means below `fit`, and `Int8Codec::fit`
-    /// - `VectorGraph::draw_level`, `plan_at_level`, `install`, `insert`,
-    ///   `insert_batch_pq`, `new_pq` and `nb_points`, and the graph structure
-    ///   in `graph::mutable` below them
-    ///
-    /// None of them takes a `Python` token, and none of them calls into the
-    /// interpreter. `pq.rs`, `distance.rs` and the vendored crate name PyO3
-    /// nowhere at all. The two places that did reach Python were both removed
-    /// rather than worked around. `rebuild_with_quantization_locked` returned a
-    /// `PyResult` whose error the training path formatted into a message, and it
-    /// now returns `Result<bool, String>`. The per-record errors are carried out
-    /// as `InsertError` values instead of being formatted here.
+    /// Nothing reachable from here takes a `Python` token or calls into the
+    /// interpreter, since this crate does not depend on PyO3. The per-record
+    /// errors are carried out as `InsertError` values.
     ///
     /// Training completing mid-insert is the longest thing this can run, since it
-    /// fires k-means and then rebuilds the whole graph from quantized codes, and
-    /// it is entirely Rust.
+    /// fits the quantizer, a codebook by k-means or the scales, and then rebuilds
+    /// the whole graph over what it fitted, and it is entirely Rust.
     ///
-    /// Logging is safe. The `tracing` subscriber this crate installs writes to
-    /// stdout, to stderr, or to a rotating file through `tracing-appender`. No
-    /// layer bridges to Python's `logging`, and the Python layer only ever sets
-    /// environment variables that the Rust initialiser reads at import.
+    /// Logging is safe. The `tracing` subscriber the binding installs writes to
+    /// stdout, to stderr, or to a file through `tracing-appender`, and no layer
+    /// bridges to Python's `logging`.
     ///
     /// A panic in here is safe too. `Python::detach` restores the
     /// interpreter lock from a `Drop` guard, so an unwind reacquires it before it
@@ -2225,7 +2186,7 @@ impl Collection {
         let mut pending = parsed_data.into_iter().peekable();
         // Five of the points a crash test aborts an `add` at, each named
         // where the step it follows finishes, and a sixth where a replacing
-        // segment's removal record is appended. The last is inside the sink,
+        // segment's removal record is appended. One more is inside the sink,
         // which is what writes half a record. All of them are compiled away
         // when `debug_assertions` are off; see `zeusdb_vector_core::kill_at`.
         let mut handed_over = 0usize;
@@ -2377,7 +2338,7 @@ impl Collection {
                 match self.install(admitted) {
                     Ok(()) => {
                         // The id is recorded here rather than counted, because the
-                        // caller now needs to know which records landed and not only
+                        // caller needs to know which records landed and not only
                         // how many. `total_inserted` is this list's length.
                         inserted_ids.push(id_for_error.clone());
                         {
@@ -2679,9 +2640,9 @@ impl Collection {
     /// position with its metadata and columns written there, and the sparse
     /// half into its space at the same position, all under the internal id
     /// admission issued, and then the counter behind generated ids raised to
-    /// the record's id where it is `vec_N`. Routed by the storage state as
-    /// `add` has always routed, being raw storage, raw storage while
-    /// collecting for training, or quantized storage.
+    /// the record's id where it is `vec_N`. Routed by the storage state,
+    /// being raw storage, raw storage with id collection for training, or
+    /// quantized storage.
     pub(super) fn install(&self, admitted: Admitted) -> Result<(), Error> {
         let Admitted {
             id,
@@ -2708,7 +2669,7 @@ impl Collection {
             // Path B: Raw storage + ID collection for training
             self.add_with_id_collection(&id, vector, metadata, internal_id, level)?
         } else {
-            // Path C: Quantized storage (PQ trained and active)
+            // Path C: Quantized storage (quantizer trained and active)
             self.add_quantized_vector(&id, vector, metadata, internal_id, level)?
         };
 
@@ -2748,7 +2709,7 @@ impl Collection {
         // collection's live set, the index's and the columns' together. This
         // is the only copy of the vector the index keeps: the store the graph
         // is addressed against holds it, and there is no second map to write.
-        let (at, _) = self.insert_one(id, &vector, metadata, internal_id, level)?; // Already normalized
+        let (at, _) = self.insert_one(id, &vector, metadata, internal_id, level)?; // Already processed
 
         trace!(target: LOG_TARGET, operation = "add_raw_vector_complete",
             vector_id = %id,
@@ -2784,23 +2745,6 @@ impl Collection {
         // present is the whole of them. Drawing from a wider pool would mean
         // deferring the trigger and holding more records raw, which is a change
         // of shape rather than a change of sampling.
-        //
-        // What the membership would buy was measured, by feeding the current
-        // design its worst case instead of changing it. Three corpora at 25,000
-        // records and dim 768, each built twice, once inserted in generation
-        // order and once sorted so the training set is one segment.
-        //
-        //   corpus                              in order   sorted
-        //   50 Gaussian clusters                  0.996      0.993
-        //   8 sources, disjoint 48-dim subspaces  0.887      0.930
-        //   8 sources, disjoint variance blocks   0.268      0.347
-        //
-        // Sorted trains on 2 clusters of 50 in the first row and 1 source of 8
-        // in the other two, and it is no worse in any of them. The reason is
-        // that a codebook is fitted per contiguous coordinate slice, so a
-        // segment only looks different to it if its per-coordinate marginals
-        // differ, and those are far more stable across content than the joint
-        // distribution is.
         //
         // What is drawn randomly is the order the sample is held in, which is
         // what every subset of it is taken by. `training_sample` shuffles it
@@ -2886,11 +2830,11 @@ impl Collection {
     /// The whole of `add` once parsing is over.
     ///
     /// The records arrive parsed and processed for the space, with the
-    /// per-record parse failures already worded, and the binding calls this
-    /// with the interpreter lock released. The mutation guard is taken here,
-    /// around the insertion alone, so a caller waiting for another writer
-    /// waits without the lock. Holding it while waiting would stall every
-    /// Python thread in the process for the length of the writer ahead.
+    /// per-record parse failures already worded. The mutation guard is taken
+    /// here, around the insertion alone, so a caller that releases the
+    /// interpreter lock around this call waits for another writer without it.
+    /// Holding it while waiting would stall every Python thread in the
+    /// process for the length of the writer ahead.
     ///
     /// `insert_parsed_records` carries the proof that nothing inside touches
     /// Python. The errors come back in the order they happened. Two of the
@@ -2909,13 +2853,13 @@ impl Collection {
 
     /// `add` for records that may fill the sparse space as well.
     ///
-    /// What the binding's `add` becomes once parsing is over, taking the
-    /// record shape a Rust caller builds. A record whose sparse half is terms
-    /// has them counted into term ids inside the mutation guard this takes,
-    /// as the record is inserted, so nothing can empty the dictionary between
-    /// a record's ids being issued and its postings being written. The terms
-    /// themselves come from `tokenize`, which runs under no guard. Every id
-    /// is the caller's own; see [`Collection::add_generated_records`].
+    /// It takes the record shape a Rust caller builds. A record whose sparse
+    /// half is terms has them counted into term ids inside the mutation guard
+    /// this takes, as the record is inserted, so nothing can empty the
+    /// dictionary between a record's ids being issued and its postings being
+    /// written. The terms themselves come from `tokenize`, which runs under
+    /// no guard. Every id is the caller's own; see
+    /// [`Collection::add_generated_records`], which the binding's `add` calls.
     pub fn add_records(
         &self,
         parsed_data: Vec<ParsedRecord>,
@@ -3108,7 +3052,7 @@ impl Collection {
     ///
     /// **A filter matching every record is refused.** Everywhere else in this
     /// language an empty filter matches every record, and `search(filter={})`
-    /// returns the whole index for exactly that reason. This is the one
+    /// searches the whole index for exactly that reason. This is the one
     /// operation where following that rule destroys every record, so it is
     /// asked of the compiled tree, which also refuses `{"$and": []}` and
     /// `{"$not": {"$or": []}}`. A caller who does mean it names the records.
@@ -3283,12 +3227,11 @@ impl Collection {
     }
 
     /// The fresh structures a clear installs, and whether the graph it
-    /// replaces scores against codes. Built before any guard is taken, so
-    /// every allocation happens outside the write guards, as `compact`
+    /// replaces scores against codes. Built before any write guard is taken,
+    /// so every allocation happens outside the write guards, as `compact`
     /// arranges it for its graph. The stores reserve for the declared size,
     /// under their caps. The code map holds the buckets the old one's table
-    /// holds, and the training list the capacity the old one holds, which is
-    /// what emptying them in place kept.
+    /// holds, and the training list the capacity the old one holds.
     fn replacement_for_clear(&self) -> Result<ClearReplacement, Error> {
         let (quantized, index) = self.fresh_index_for_clear()?;
         let names = self.columns.read().unwrap().declared().to_vec();
@@ -3353,11 +3296,11 @@ impl Collection {
             // every record added after a clear would lose its raw vector.
             //
             // The declaration reaches it through the same byte budget the
-            // graph's own arenas go through. It used to reach it directly, and
-            // `expected_size` is validated at 100 million, so an index declared
-            // at that size and dimension 1,536 asked one `Vec::with_capacity`
-            // for 614 GB. That aborts the process instead of unwinding, so no
-            // exception could be raised for it.
+            // graph's own arenas go through rather than directly, since
+            // `expected_size` is validated at 100 million, so an index
+            // declared at that size and dimension 1,536 would ask one
+            // `Vec::with_capacity` for 614 GB, which aborts the process
+            // instead of unwinding, so no exception could be raised for it.
             if self.dense().keeps_raw() {
                 let records =
                     VectorGraph::reserved_raw_records(self.dense().dim, self.expected_size());
@@ -3379,8 +3322,8 @@ impl Collection {
 
         // The replacement index, wrapping the fresh graph, with an empty live
         // set since the maps are about to be empty too. Built and timed
-        // before any guard is taken, so the guarded block is a move and not
-        // a construction.
+        // before any write guard is taken, so the guarded block is a move and
+        // not a construction.
         Ok((quantized, self.dense().fresh_index(fresh)))
     }
 
@@ -3404,17 +3347,16 @@ impl Collection {
         // sparse space's index and its dictionary among them.
         //
         // The dense index is one of them, between the id store and the codes
-        // it ranks above and below. Emptying the store here and replacing the
-        // index afterwards left the collection's live set empty while the
-        // index's still held every record, which is the same disagreement the
-        // insertion path carried and which a `get_stats` running beside a
-        // `clear` observed. The sparse space was replaced after the others
-        // under its own guard, so a reader between the two saw the cleared
-        // record set beside the old postings. Every structure is one state,
-        // so they empty under one acquisition. A record's terms are counted
-        // into ids under `writers`, and a query's under the dictionary's read
-        // guard held through its search, so nothing holds an id the old
-        // dictionary issued once the trade is done.
+        // it ranks above and below. Emptying the store and replacing the index
+        // under two acquisitions would leave the collection's live set empty
+        // while the index's still held every record, a disagreement a
+        // `get_stats` running beside a `clear` would observe, and replacing
+        // the sparse space under its own guard would let a reader see the
+        // cleared record set beside the old postings. Every structure is one
+        // state, so they empty under one acquisition. A record's terms are
+        // counted into ids under `writers`, and a query's under the
+        // dictionary's read guard held through its search, so nothing holds
+        // an id the old dictionary issued once the trade is done.
         let (removed, cleared) = {
             let mut ids = self.ids.write().unwrap();
             let mut index = self.dense().index.write().unwrap();
@@ -3486,7 +3428,7 @@ impl Collection {
 }
 
 /// The fresh structures a clear trades in, built by
-/// `Collection::replacement_for_clear` before any guard is taken, and
+/// `Collection::replacement_for_clear` before any write guard is taken, and
 /// whether the graph they replace scores against codes.
 struct ClearReplacement {
     quantized: bool,
@@ -3502,9 +3444,6 @@ struct ClearReplacement {
 }
 
 /// What a clear traded out, held to be dropped once `writers` is let go.
-/// Dropping the graph forks to rayon, and a fork under a write guard
-/// deadlocks against a batch search holding the pool; see
-/// `DenseSpace::replace_graph`.
 pub(super) struct Cleared {
     _parts: Option<ClearedParts>,
 }

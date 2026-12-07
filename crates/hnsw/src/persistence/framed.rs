@@ -1,5 +1,6 @@
-//! The four binary artefacts as a directory at format 4.0.0 holds them, each
-//! inside the frame `zeusdb_vector_core::frame` describes.
+//! The four binary artefacts as a directory at format 4.0.0 or above holds
+//! them, each inside the frame `zeusdb_vector_core::frame` describes. No 5.x
+//! manifest names `pq_codes.bin`.
 //!
 //! | Artefact | Kind | `entries` | Payload |
 //! | --- | --- | --- | --- |

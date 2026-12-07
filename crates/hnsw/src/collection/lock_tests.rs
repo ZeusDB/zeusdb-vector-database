@@ -2,7 +2,9 @@
 //!
 //! `<name>.zdblock` beside the directory, taken without waiting. A journaled
 //! collection holds it exclusive for its life, a save for the save, and a
-//! load holds it shared while it reads. These tests hold it to that in one
+//! load holds it shared while it reads, except a load that replays a journal
+//! it may write, which holds it exclusive once it has read the manifest.
+//! These tests hold it to that in one
 //! process, where a second handle on the file is a second holder, and across
 //! processes, through a child this test binary runs, which holds the lock or
 //! asks for it.
@@ -344,9 +346,9 @@ const CHILD_TEST: &str = "collection::lock_tests::the_lock_child";
 
 /// The child, run in a process of its own. Under `hold` it journals the
 /// directory, adds a record, says it is ready and waits until it is told to
-/// go or is killed. Under `load` it loads the directory and writes what the
-/// load said. Under `save` it saves a collection of one record into the
-/// directory, writes its process id and ends.
+/// go, is killed or two minutes pass. Under `load` it loads the directory and
+/// writes what the load said. Under `save` it saves a collection of one
+/// record into the directory, writes its process id and ends.
 #[test]
 #[ignore = "the parent runs this in a process of its own"]
 fn the_lock_child() {

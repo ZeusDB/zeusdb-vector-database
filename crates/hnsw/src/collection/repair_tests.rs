@@ -5,9 +5,10 @@
 //! see `journal_support::damaged_journal`, and held to the repair's rules:
 //! every call before the damaged one kept, that call and every byte after
 //! it copied whole into one quarantine folder, the journal cut there, a
-//! checkpoint taken and the folder's marker removed. A kill at each of the
-//! repair's points, followed by a plain load and a second repair, is the
-//! crash matrix's to hold.
+//! checkpoint taken and the folder's marker removed. A stale segment is
+//! instead copied whole into the folder and removed, and nothing is cut. A
+//! kill at each of the repair's points, followed by a plain load and a
+//! second repair, is the crash matrix's to hold.
 
 use std::io;
 use std::path::Path;

@@ -1,28 +1,28 @@
-//! The level generator, reproducing the vendored stream draw for draw.
+//! The level generator, whose stream is fixed draw for draw.
 //!
 //! A new point's top level is drawn from an exponential law, and the graph the
 //! insertions build is a function of that sequence. Two generators that agree
 //! on the distribution but not on the sequence build two different graphs from
 //! the same data, and every reproducibility guarantee in the suite is a
-//! statement about the sequence. So this is not a reimplementation of the idea.
-//! It is the vendored `LayerGenerator::generate` written out again, calling the
-//! same distributions on the same generator in the same order.
+//! statement about the sequence. So the sequence is fixed and not only the
+//! distribution: every draw calls the same distributions on the same generator
+//! in the same order, and `graph::structure` holds the stream to a recorded
+//! one.
 //!
 //! # The draw
 //!
 //! One sample from `Uniform<f64>` over `[0, 1)`, which consumes exactly one
-//! `u64` from the stream. The level is `floor(-ln(u) * scale)`. Above the cap
-//! it is redrawn from `Uniform<usize>` over `[0, maxlevel)`, which consumes
-//! from the same generator and so shifts everything after it. That redraw is
-//! why a generator cannot be written as a pure function of a draw counter.
+//! `u64` from the stream. The level is `floor(-ln(u) * scale)`. At or above
+//! the cap, `maxlevel`, it is redrawn from `Uniform<usize>` over
+//! `[0, maxlevel)`, which consumes from the same generator and so shifts
+//! everything after it. That redraw is why a generator cannot be written as a
+//! pure function of a draw counter.
 //!
 //! # The scale is installed absolutely
 //!
-//! The vendored crate has two constructors, one taking a modification factor
-//! that it multiplies into the default `1 / ln(m)` and one taking the value
-//! itself. Patch 6 exists because the reload used the first with a value, so a
-//! saved scale came back squared. This takes the value, because a dump records
-//! what the generator held rather than how it was derived.
+//! The generator takes the scale value itself and no modification factor to
+//! multiply into the default `1 / ln(m)`, because a dump records what the
+//! generator held rather than how it was derived.
 //!
 //! # What `rand` promises
 //!
@@ -31,9 +31,8 @@
 //! replace the algorithm and results may be platform dependent, and it points a
 //! caller who needs a stable stream at `rand_chacha` directly. The stream this
 //! generator produces is the graph, so it draws from [`SeededRng`], which names
-//! ChaCha12 rather than accepting whatever `StdRng` is on the day. That is the
-//! same algorithm `StdRng` was when the recorded stream was taken, so the pin
-//! moved nothing. See `crate::rng` for what it does and does not cover.
+//! ChaCha12 rather than accepting whatever `StdRng` is on the day. See
+//! `crate::rng` for what it does and does not cover.
 
 use crate::rng::SeededRng;
 use rand::distr::Uniform;
@@ -41,19 +40,18 @@ use rand::prelude::*;
 
 /// Seed used for level assignment unless another one is set.
 ///
-/// The same value the vendored patch installs, byte for byte, because a
-/// replacement generator that reseeded differently would build a different
-/// graph from the same data on the first insertion.
+/// The value is fixed, because a generator seeded differently draws a
+/// different level sequence and so builds a different graph from the same
+/// data.
 pub(super) const DEFAULT_LEVEL_SEED: u64 = 0x5A45_5553_4442_5F30;
 
 /// Draws a point's top level from an exponential law of parameter `scale`,
 /// constrained to `[0, maxlevel)`.
 ///
-/// The vendored counterpart wraps its generator in an `Arc<Mutex<_>>` and draws
-/// through `&self`, because its insert runs under a read guard and several
-/// threads reach the generator at once. This draws through `&mut self`, because
-/// the structure it feeds is mutated under the index write lock and the mutator
-/// is serialised. The stream is the same either way; only the lock leaves.
+/// This draws through `&mut self` and takes no lock of its own. `Backend`
+/// holds it behind a `Mutex`, because the draw runs under the index's graph
+/// read guard, and the index's `writers` mutex admits one mutator at a time,
+/// so the stream advances in insertion order.
 pub(super) struct LevelGenerator {
     rng: SeededRng,
     unif: Uniform<f64>,
@@ -85,8 +83,8 @@ impl LevelGenerator {
         }
     }
 
-    /// The scale a fresh graph at `max_nb_connection` draws with, which is the
-    /// vendored `1 / ln(max_nb_connection)`.
+    /// The scale a fresh graph at `max_nb_connection` draws with, which is
+    /// `1 / ln(max_nb_connection)`.
     pub(super) fn default_scale(max_nb_connection: usize) -> f64 {
         1. / (max_nb_connection as f64).ln()
     }

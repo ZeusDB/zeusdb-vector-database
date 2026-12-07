@@ -46,31 +46,30 @@
 //! A 5.x manifest lists its features and records its identity with the
 //! journal sequence its state holds, and one missing either is refused.
 //!
-//! This build reads every major an earlier release wrote. A directory holding
-//! a dense space alone was written at `1.1.0`, one holding a sparse space at
-//! `2.0.0` and one a journaled collection saved at `3.0.0`. Each of those was
-//! a major because a release reading the earlier ones alone would have found
-//! every file it knew and opened the collection without its sparse space, or
-//! without every acknowledged mutation since the checkpoint, and without a
-//! word. A dense space declared with scalar quantization moved each to its
-//! next minor, `1.2.0`, `2.1.0` or `3.1.0`, since a reader that knows the
-//! product quantized fields alone refuses such a directory on the first one
-//! its `quantization.json` lacks. `4.0.0` framed the four binary artefacts,
-//! `mappings.bin`, `vectors.bin`, `pq_codes.bin` and `pq_centroids.bin`,
-//! inside the frame `zeusdb_vector_core::frame` describes, where every
-//! earlier release wrote them in bincode's wire, and listed features for the
-//! first time. `framed` holds the four payloads. No directory below 4.0.0
-//! lists features, and what one holds is read from its version and its
-//! files, as it was.
+//! This build reads every major from 1.x to 5.x. A 1.x directory holds a
+//! dense space alone, a 2.x one may hold a sparse space beside it, and a
+//! 3.x one may name a journal. Each of the last two is a major because a
+//! release reading the earlier ones alone would find every file it knew and
+//! open the collection without its sparse space, or without every
+//! acknowledged mutation since the checkpoint, and without a word. Below
+//! 4.0.0 a dense space declared with scalar quantization takes no major of
+//! its own, since a reader that knows the product quantized fields alone
+//! refuses such a directory on the first one its `quantization.json` lacks.
+//! From 4.0.0 the four binary artefacts, `mappings.bin`, `vectors.bin`,
+//! `pq_codes.bin` and `pq_centroids.bin`, sit inside the frame
+//! `zeusdb_vector_core::frame` describes, and below it in that frame or in
+//! bincode's wire. `framed` holds the four payloads. No directory below
+//! 4.0.0 lists features, and what one holds is read from its version and
+//! its files.
 //!
 //! A journaled directory below 5.0.0 has its journal in one file,
 //! `<name>.zdbwal`, at journal format version 1. A load replays it and then
 //! upgrades the directory: a checkpoint at 5.0.0 with a journal of segments,
-//! after which the file goes. Releases before 0.14.0 do not open the
-//! directory afterwards.
+//! after which the file goes. A release reading 1.x to 4.x alone does not
+//! open the directory afterwards.
 //!
 //! The four binary artefacts of a directory are read in one layout, decided
-//! from `mappings.bin`, which every directory holds. At 4.x it is the frame.
+//! from `mappings.bin`, which every directory holds. From 4.x it is the frame.
 //! Below 4.x it is the frame where `mappings.bin` is a whole frame of its
 //! kind, since a frame names what it holds and verifies its own bytes, and
 //! bincode's wire otherwise, which `legacy` reads by hand.
@@ -96,18 +95,20 @@
 //! collection and moves one generation on, and a copy left behind by a
 //! later save is the snapshot the later directory names as its parent. A
 //! journaled directory's identity and journal record name one collection,
-//! which is the one its journal's header names. A directory saved before
-//! the record existed opens as it did, under the id its journal record
-//! names or the one drawn at assembly, and its next save records it. See
-//! `crate::Identity`.
+//! which is the one its journal's header names. A directory whose manifest
+//! records no identity, which only one below 5.x can be, opens under the id
+//! its journal record names or the one drawn at assembly, and its next save
+//! records it. See `crate::Identity`.
 //!
 //! `config.json` declares the sparse space under `spaces`, by value: the
-//! space's name, its unlink policy, its lazy threshold, its weighting with
-//! the weighting's parameters, and its tokenizer where it takes text. The
-//! declaration is validated on load under the rules `Declaration` applies.
-//! A tokenizer the engine cannot write down is recorded as `external`, and
-//! a directory recording one opens only through `Collection::load_with`
-//! with an implementation handed to it.
+//! space's name, its kind, its unlink policy, its lazy threshold, its
+//! weighting with the weighting's parameters, and its tokenizer where it
+//! takes text. The declaration is validated on load under the rules
+//! `validate_spaces` states, which read a name and a `k1` a caller's own
+//! declaration would refuse. A tokenizer the engine cannot write down is
+//! recorded as `external`, and a directory recording one opens only through
+//! a load handed an implementation, such as `Collection::load_with` or
+//! `Collection::recover_with` given one.
 //!
 //! ## How a save lands
 //!
@@ -142,13 +143,13 @@
 //! on the collection reach `save_index`, `save_manifest` and `load_index`
 //! here, and `load_index` builds a collection and restores it
 //! through the setters `persist.rs` declares. That is a module cycle inside
-//! one crate, which cargo tolerates, and it is the shape the two had in the
-//! binding.
+//! one crate, which cargo tolerates.
 //!
-//! It replaces the two files the vendored graph crate wrote,
-//! `hnsw_index.hnsw.graph` and `hnsw_index.hnsw.data`. A directory saved by
-//! 0.6.0 or earlier still holds those two, and opening it rebuilds the graph
-//! once and writes the new file on the next save. Nothing reads the old format.
+//! A directory below 5.x may hold `hnsw_index.hnsw.graph` and
+//! `hnsw_index.hnsw.data`, the pair `LEGACY_DUMP_FILENAMES` names, in place
+//! of the graph file. Nothing reads those two: opening such a directory
+//! rebuilds the graph, and its next save writes the graph file where the
+//! collection holds a record.
 
 use crate::collection::BoundSources;
 use crate::collection::{
@@ -188,9 +189,8 @@ mod legacy;
 pub(crate) mod older;
 mod repair;
 
-/// The target every record this file emits carries. It is the module path
-/// this file had in the binding, so a filter directive naming it still
-/// matches. See the crate root.
+/// The target every record this file emits carries, which a filter directive
+/// naming `zeusdb_vector_database::persistence` matches. See the crate root.
 const LOG_TARGET: &str = "zeusdb_vector_database::persistence";
 
 // ============================================================================
@@ -237,7 +237,8 @@ const STORAGE_MODES: [&str; 5] = [
     "raw_trained_not_rebuilt",
 ];
 
-/// The two artefacts of a trained scalar quantized index.
+/// The two artefacts of a trained scalar quantized index, the rows below
+/// format 5.0.0 alone.
 pub(crate) const INT8_SCALES_FILENAME: &str = "int8_scales.zdbint8";
 const INT8_ROWS_FILENAME: &str = "int8_rows.zdbint8";
 const INT8_SCALES_CONTENTS: &str =
@@ -248,8 +249,8 @@ const INT8_ROWS_CONTENTS: &str = "the scalar row of every record";
 ///
 /// A minor bump is additive by construction, so any 1.x, any 2.x, any 3.x,
 /// any 4.x and any 5.x is read. A different major means the layout changed
-/// in a way this build cannot reason about, and guessing at it would be the
-/// silent truncation this format has already suffered once.
+/// in a way this build cannot reason about, and guessing at it could
+/// truncate the index in silence.
 const SUPPORTED_FORMAT_MAJORS: [u32; 5] = [1, 2, 3, 4, 5];
 
 /// The majors this build reads, as a refusal spells them.
@@ -268,21 +269,13 @@ const ID_CEILING_FORMAT_MAJOR: u32 = 4;
 // THE FOUR BINARY ARTEFACTS
 // ============================================================================
 
-// `dim` was bounded here first, at 65,536, on the reasoning that bounding it
-// in `validate_index_parameters` would change `create()`'s documented
-// contract. `create(dim=2**40)` aborted the process for the same reason a
-// config naming it did, so the bound moved to `validate_index_parameters` as
-// `MAX_DIM` and the README row changed with it. `load_config` calls that
-// function, so the loader still refuses every width it refused, at the same
-// number, with config.json named in the message.
-
 /// How a directory holds its four binary artefacts, decided once from
 /// `mappings.bin`; see the module documentation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Layout {
     /// Each in its frame, as this build writes them.
     Framed,
-    /// In bincode's wire, as releases before 4.0.0 wrote them.
+    /// In bincode's wire, as a directory below format 4.0.0 can hold them.
     Bincode,
 }
 
@@ -401,13 +394,13 @@ fn write_artefact(
 /// Hold an artefact to the length and digest the manifest recorded for it
 ///
 /// `files_included` says a file should be there and `check_files_present` says
-/// it is. Neither says it holds what was written. A file that is present, the
-/// right length and wrong in its contents used to load in silence: an edit to
-/// one byte of `metadata.json` came back as that record's metadata, and a
-/// flipped byte inside `vectors.bin` came back as that record's vector.
+/// it is. Neither says it holds what was written. Without this a file that is
+/// present, the right length and wrong in its contents would load in silence:
+/// an edit to one byte of `metadata.json` would come back as that record's
+/// metadata.
 ///
-/// A directory written before this field existed carries no digests, so nothing
-/// is checked and it loads exactly as it did.
+/// A name the manifest records no digest for is not checked, and one whose
+/// digest carries no checksum is held to its length alone.
 fn verify_artefact(name: &str, bytes: &[u8], manifest: &IndexManifest) -> Result<(), Error> {
     let Some(recorded) = manifest.file_digests.get(name) else {
         return Ok(());
@@ -517,10 +510,9 @@ fn is_version_part(part: &str) -> bool {
 /// Below 5.x the graph is the only one. Every record carries what the graph
 /// is built from in the separate row stores, so a directory that lost its
 /// dump is rebuilt rather than refused. The list holds the name this build
-/// writes and the pair 0.6.0 and earlier wrote, because a directory saved by
-/// one of those names both of them under `files_included` and neither is
-/// needed to reopen it, and a directory saved before the manifest was
-/// written last can name a dump that was never written.
+/// writes and the pair `LEGACY_DUMP_FILENAMES` names, because a directory
+/// holding that pair can name either under `files_included` and neither is
+/// needed to reopen it.
 ///
 /// At 5.x nothing is: the dump holds the only copy of each record's row, so
 /// a directory that lost it lost its records.
@@ -529,12 +521,12 @@ fn is_derived_artefact(name: &str, major: u32) -> bool {
         && (name == GRAPH_DUMP_FILENAME || LEGACY_DUMP_FILENAMES.contains(&name))
 }
 
-/// What an artefact holds, for the message its absence produces
+/// What an artefact holds, for the messages that name it
 ///
-/// An unrecognised name is still load bearing. `files_included` has named only
-/// what the save wrote since the field appeared in 0.3.0, so a name this build
-/// does not know is a component a later release wrote, and absorbing its loss
-/// is the failure this check exists to stop.
+/// An unrecognised name is still load bearing. `files_included` names only
+/// what the save wrote, so a name this build does not know is a component a
+/// later release wrote, and absorbing its loss is the failure this check
+/// exists to stop.
 fn artefact_contents(name: &str) -> &'static str {
     match name {
         "config.json" => "the HNSW parameters, the saved record count and the index level metadata",
@@ -568,10 +560,9 @@ const DICTIONARY_CONTENTS: &str =
 /// `files_included` is written from what the save actually wrote. Every entry
 /// is pushed under the same condition the writer of that file tests, inside one
 /// save holding the mutation lock, so the list is an inventory rather than a
-/// statement about the storage mode. That has been true of every release that
-/// wrote the field, which is 0.3.0 onwards, and it is what makes a named file
-/// that is absent a directory that lost something rather than a directory this
-/// build is reading wrongly.
+/// statement about the storage mode, and a named file that is absent is a
+/// directory that lost something rather than a directory this build is
+/// reading wrongly.
 ///
 /// This runs before any artefact is read, so a directory missing two files
 /// names the first rather than failing on whichever one a partial load happens
@@ -581,11 +572,6 @@ const DICTIONARY_CONTENTS: &str =
 /// into place whole, so an interrupted save cannot produce this state at all. A
 /// directory that reaches it lost the file after a save that finished, or was
 /// copied without it.
-///
-/// Without it a `quantized_with_raw` directory whose `vectors.bin` never landed
-/// opened as a complete index built entirely from PQ reconstructions, and one
-/// that lost `quantization.json` opened as an unquantized index. Both were
-/// silent.
 fn check_files_present(dir: &dyn Dir, manifest: &IndexManifest, major: u32) -> Result<(), Error> {
     let missing: Vec<&str> = manifest
         .files_included
@@ -610,14 +596,9 @@ fn check_files_present(dir: &dyn Dir, manifest: &IndexManifest, major: u32) -> R
 
 /// Whether the manifest's inventory names an artefact
 ///
-/// The optional artefacts are read only when `files_included` names them. A
-/// save used to replace files one at a time and remove none, so a raw index
-/// saved over a quantized one reopened as a quantized index holding the
-/// previous save's codebook and codes, and the record count agreed so nothing
-/// caught it. A save now builds its directory from nothing, so no artefact of
-/// an earlier save survives one and this check no longer has anything to
-/// exclude. It stays because a directory written by an earlier release can
-/// still hold those files.
+/// The optional artefacts are read only when `files_included` names them, so
+/// an optional artefact the directory holds and its manifest does not name
+/// is never read.
 ///
 /// The graph dump is not gated this way. It is read wherever the collection
 /// holds a record, and its own checks hold it to `config.json` and the
@@ -637,24 +618,21 @@ pub(crate) struct IndexManifest {
 
     /// The features the directory holds, each with the mark a build that
     /// does not know it reads: `compatible` where such a build may open the
-    /// directory without it, `incompatible` where it may not. See
-    /// `features`.
+    /// directory without it, `read_only` where it may read the directory and
+    /// change nothing, `incompatible` where it may not. See `features`.
     ///
-    /// Written by every save, in name order. Absent from a directory saved
-    /// before the record existed, which opens as it did and lists its
-    /// features at its next save. serde ignores a field it does not know, so
-    /// a build that predates the record opens a directory carrying it, and a
-    /// save there drops it.
+    /// Written by every save, in name order. A manifest below 5.x may carry
+    /// none, and its directory opens without the record and lists its
+    /// features at its next save. A 5.x manifest carrying none is refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) features: Option<BTreeMap<String, String>>,
 
     /// What the directory is: its collection, its generation, its snapshot
     /// and the snapshot it was saved from. See `IdentityManifest`.
     ///
-    /// Written by every save. Absent from a directory saved before the
-    /// record existed, which opens as it did and gains it at its next save.
-    /// serde ignores a field it does not know, so a build that predates the
-    /// record opens a directory carrying it, and a save there drops it.
+    /// Written by every save. A manifest below 5.x may carry none, and its
+    /// directory opens without the record and gains it at its next save. A
+    /// 5.x manifest carrying none is refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) identity: Option<IdentityManifest>,
 
@@ -674,10 +652,9 @@ pub(crate) struct IndexManifest {
     /// A map beside the list rather than a change to the list, because
     /// `files_included` is a `Vec<String>` in every release that has read this
     /// file and turning it into a list of objects would stop those releases
-    /// parsing a directory this one wrote. serde ignores a field it does not
-    /// know, so an older build reads a directory written here and this build
-    /// reads one written there, where the map defaults to empty and nothing is
-    /// verified.
+    /// parsing a directory this one wrote. A manifest that carries no map
+    /// reads as an empty one: below 5.x nothing is then verified, and a 5.x
+    /// manifest naming any file is refused; see `check_manifest_fields`.
     ///
     /// See `ArtefactDigest` for what is recorded and why the graph dump carries
     /// a length alone.
@@ -695,9 +672,8 @@ pub(crate) struct IndexManifest {
     /// Absent from the file where none was held. Present, it names the
     /// journal a load replays, and `features` lists `journal`. A release
     /// reading 1.x and 2.x alone would ignore it and open the checkpoint
-    /// without the journal's mutations and without a word, which the 3.x
-    /// major stopped and the 4.x major still stops; see the module
-    /// documentation.
+    /// without the journal's mutations and without a word, which every major
+    /// from 3.x on stops; see the module documentation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) journal: Option<JournalManifest>,
 }
@@ -705,7 +681,7 @@ pub(crate) struct IndexManifest {
 /// How `manifest.json` names the journal beside the directory.
 ///
 /// The three values are what pair a directory with a journal that is not in
-/// it, under the names and types every release from 0.11.0 parses before its
+/// it, under the names and types every release that journals parses before its
 /// version check. `collection_id` is drawn when a collection is built and is
 /// in every segment's header too, so a journal from another index is refused
 /// by content. `sequence` is what the journal had reached when this
@@ -793,9 +769,9 @@ impl IdentityManifest {
 ///
 /// A framed artefact is recorded by its length alone, so `checksum` is
 /// `None` for one, and the frame's own payload checksum is what the reader
-/// verifies. A directory written before the manifest carried digests
-/// records nothing, and an index restoring from one is refused before it
-/// reads, since no such directory holds a space.
+/// verifies. A manifest that records nothing for an artefact names nothing
+/// here, and an index restoring that artefact refuses it before it reads; no
+/// directory whose manifest carries no digests holds a space.
 impl Inventory for IndexManifest {
     fn recorded(&self, name: &str) -> Option<ArtefactRecord> {
         let digest = self.file_digests.get(name)?;
@@ -823,16 +799,16 @@ pub(crate) struct IndexConfig {
     /// How many generated ids the index had issued, being the `N` of `vec_N`
     ///
     /// Separate from `id_counter`, which `clear` resets and this does not. See
-    /// `Collection::generated_ids`. Defaulted, so a directory written before the
-    /// field existed loads with a zero and takes its floor from the records it
-    /// holds instead.
+    /// `Collection::generated_ids`. Defaulted, so a `config.json` without the
+    /// field loads with a zero and takes its floor from the records it holds
+    /// instead.
     #[serde(default)]
     pub(crate) generated_ids: usize,
 
     /// Index level metadata set through `add_metadata`
     ///
-    /// Defaulted rather than required, so a directory written before this field
-    /// existed loads with an empty map instead of failing to parse. Written in
+    /// Defaulted rather than required, so a `config.json` without the field
+    /// loads with an empty map instead of failing to parse. Written in
     /// key order, so two saves of the same metadata write the same bytes.
     #[serde(default)]
     pub(crate) metadata: BTreeMap<String, String>,
@@ -841,14 +817,12 @@ pub(crate) struct IndexConfig {
     ///
     /// **The columns themselves are not saved.** They are derived from
     /// `metadata.json`, which is written whole and read whole, so rebuilding
-    /// them at load costs one pass over the records and keeps the directory
-    /// format to the files it already had. What has to survive a round trip is
-    /// the declaration, because nothing else records which fields a user chose.
+    /// them at load costs one pass over the records and adds no file to the
+    /// directory. What has to survive a round trip is the declaration, because
+    /// nothing else records which fields a user chose.
     ///
-    /// Defaulted, so a directory written before this field existed loads with
-    /// no declaration and behaves exactly as it did. `serde` ignores fields it
-    /// does not know, so a directory written with one also opens in a build
-    /// that predates it, at the cost of the columns rather than of the load.
+    /// Defaulted, so a `config.json` without the field loads with no
+    /// declaration.
     #[serde(default)]
     pub(crate) indexed_fields: Vec<String>,
 
@@ -856,10 +830,10 @@ pub(crate) struct IndexConfig {
     /// was.
     ///
     /// Absent from the file where none was declared, so a dense-only
-    /// directory's `config.json` is byte for byte what it was before the
-    /// field existed. A release reading 1.x alone would ignore it and open
-    /// the collection without its sparse space, which the 2.x major stopped
-    /// and the 4.x major still stops; see the module documentation. Present,
+    /// directory's `config.json` carries no `spaces` key. A release reading
+    /// 1.x alone would ignore it and open the collection without its sparse
+    /// space, which every major from 2.x on stops; see the module
+    /// documentation. Present,
     /// `features` lists `sparse`, and `text` where the space declares a
     /// tokenizer.
     /// A list rather than one record, so a further space is a further entry
@@ -889,9 +863,12 @@ pub(crate) struct SpaceRecord {
 /// The one kind of space `config.json` declares under `spaces`.
 const SPARSE_KIND: &str = "sparse";
 
-/// Hold the spaces `config.json` declares to the rules `Declaration`
-/// applies to a caller's own, so a hand edited file cannot build a space
-/// the collection would refuse to declare.
+/// Hold the spaces `config.json` declares to the rules a load reads a space
+/// under: one at most, of kind `sparse`, under a name that is not empty and
+/// is not the dense space's, whose index declaration `SparseConfig::validate`
+/// passes. A name `SpaceName::declared` would refuse, and a `k1` past the
+/// bound `SparseConfig::validate_declared` holds, are read rather than
+/// refused.
 fn validate_spaces(spaces: &[SpaceRecord], file: &str) -> Result<(), Error> {
     let invalid = |detail: String| Error::SpaceRecordInvalid {
         file: file.to_string(),
@@ -975,9 +952,9 @@ pub(crate) struct QuantizationPersistence {
     pub(crate) training_threshold_reached: bool,
     /// What training measured about the rerank fetch on this index's own data.
     ///
-    /// Absent from every directory written before the calibration existed, so
-    /// it defaults to `None` and those indexes fall back to the corpus terms
-    /// they were built against. See `RerankCalibration`.
+    /// Defaults to `None` where the file carries no such field, and an index
+    /// holding `None` takes the fetch `default_rerank_fetch` gives an index
+    /// with no calibration. See `RerankCalibration`.
     #[serde(default)]
     pub(crate) rerank_calibration: Option<RerankCalibration>,
 }
@@ -986,11 +963,9 @@ pub(crate) struct QuantizationPersistence {
 /// training state, and none of the product quantized fields.
 ///
 /// A reader that knows the product quantized layout alone refuses this file
-/// on its first missing field, which is what let the format version move by
-/// a minor rather than a major before directories listed their features; see
-/// the module documentation. A directory that lists them names `int8`, so a
-/// build that does not know scalar quantization refuses it by that name
-/// before this file is read.
+/// on its first missing field; see the module documentation. A directory that
+/// lists its features names `int8`, so a build that does not know scalar
+/// quantization refuses it by that name before this file is read.
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct Int8Persistence {
     pub(crate) r#type: String,
@@ -1016,7 +991,7 @@ enum QuantizationFile {
     Int8(Int8Persistence),
 }
 
-/// PQ codebook laid out as [subvector][centroid][dimension within subvector]
+/// PQ codebook laid out as `[subvector][centroid][dimension within subvector]`
 type Centroids = Vec<Vec<Vec<f32>>>;
 
 /// Everything the loader reads back for a quantized index
@@ -1035,10 +1010,9 @@ struct QuantizationArtefacts {
 /// Every row of a trained scalar directory in one block, with the internal
 /// id of each beside it, ascending
 ///
-/// `int8_rows.zdbint8` holds one row a record. The loader used to hold one
-/// heap block a row on top of the file, every one of them freed at the end of
-/// the load, which is what an allocator that keeps freed small blocks left
-/// the process holding. One block holds them now, and a row is a slice of it.
+/// `int8_rows.zdbint8` holds one row a record. One block holds every row and
+/// a row is a slice of it, so the load takes no heap block a row, which an
+/// allocator that keeps freed small blocks would go on holding after the load.
 #[derive(Default)]
 pub(crate) struct Int8Rows {
     ids: Vec<u32>,
@@ -1159,17 +1133,11 @@ fn load_config(dir: &dyn Dir, manifest: &IndexManifest, major: u32) -> Result<In
             error: e.to_string(),
         })?;
 
-    // The five values `build` validates, validated here too.
+    // The five values `Declaration::validate` holds a caller's declaration to,
+    // validated here too.
     //
-    // Parsing proves the file is JSON of the right shape and nothing more. Until
-    // this ran, `dim`, `m`, `ef_construction`, `expected_size` and `space` went
-    // straight from the file into `new_empty`, which validates none of them, and
-    // then into `Backend::sized`, which clamps `dim` up to 1, `m` into 2 to 256
-    // and `expected_size` up to 1 without saying so. A config naming `m: 0` came
-    // back as an index at `m: 2`, and one naming an unknown `space` came back
-    // scoring cosine whatever it had been saved with. A zero `dim` was refused,
-    // but by a later check comparing a record against the declared width, so the
-    // message named the record rather than the config.
+    // Parsing proves the file is JSON of the right shape and nothing more, and
+    // `new_empty` validates none of the five.
     //
     // The file is named in the message because a caller reading `dim must be
     // positive` off a `load()` has no argument of their own to look at.
@@ -1183,19 +1151,18 @@ fn load_config(dir: &dyn Dir, manifest: &IndexManifest, major: u32) -> Result<In
     )?;
     // `id_counter` too, which those five do not cover. It is the last internal
     // id the index issued, and every internal id the load reads is held to it,
-    // the mappings' ids in `load_ids` and the graph dump's origin ids in
-    // `graph::dump::open_dump`, so bounding it here bounds both. No structure
+    // the mappings' ids in `load_ids` and the graph dump's origin ids through
+    // `Expected::max_origin_id`, so bounding it here bounds both. No structure
     // is sized by it, since every per-record structure sits at the positions
     // the records hold.
     //
-    // A release before 0.12.0, which wrote a format below 4.0.0, issued an id
-    // before its id store refused it, so one whose store was full issued
-    // `u32::MAX` and larger ids, refused each at install and moved the counter
-    // on with each. Below that format a counter past the last id a collection
-    // issues is one such a release left, and it is held to that id. The ids
-    // the mappings name are refused past it as they are read, as every
-    // directory's are, and the collection refuses every add, as one at its
-    // last id does.
+    // A release writing a format below 4.0.0 issued an id before its id store
+    // refused it, so one whose store was full issued `u32::MAX` and larger
+    // ids, refused each at install and moved the counter on with each. Below
+    // that format a counter past the last id a collection issues is one such a
+    // release left, and it is held to that id. The ids the mappings name are
+    // refused past it as they are read, as every directory's are, and the
+    // collection refuses every add, as one at its last id does.
     //
     // From that format a release refuses an id before issuing it, so a
     // counter past `u32::MAX` was written by no release, and it is refused.
@@ -1215,7 +1182,7 @@ fn load_config(dir: &dyn Dir, manifest: &IndexManifest, major: u32) -> Result<In
     // or naming a reserved filter key, would build a store the index could not
     // use, and the failure would surface as a filter that quietly walked.
     validate_indexed_fields(&config.indexed_fields, &format!("{}: ", config_path))?;
-    // The spaces too, under the rules a declaration is held to.
+    // The spaces too, under the rules `validate_spaces` states.
     validate_spaces(&config.spaces, &config_path)?;
 
     debug!(target: LOG_TARGET, "config.json loaded");
@@ -1225,11 +1192,10 @@ fn load_config(dir: &dyn Dir, manifest: &IndexManifest, major: u32) -> Result<In
 /// Read the sparse space's artefacts back and install them, where the
 /// collection declares one.
 ///
-/// Runs after the id mappings are restored and before the graph is, for two
-/// reasons. The mappings give the position each record the space holds is
-/// filed at, and the graph's rebuild fallback replays every record through
-/// `add`, which reads each record's sparse half out of the space and carries
-/// it through; see `Collection::rebuild_from_records`.
+/// Runs after the id mappings are restored and before the graph is. The
+/// mappings give the position each record the space holds is filed at, and
+/// the graph's rebuild fallback leaves the space as this restores it; see
+/// `Collection::rebuild_from_records`.
 ///
 /// The space's slot table is bounded by `issued`, the last internal id
 /// `config.json` says the collection issued, as the graph dump's origin ids
@@ -1418,8 +1384,8 @@ fn load_ids(
 /// id, the highest is the last, and the store is reserved once at exactly
 /// what it will hold. The record at entry `k` takes position `k`. An id held
 /// under two internal ids is refused, and so is an internal id past the last
-/// one a collection issues, in the words the store gave it while an entry
-/// was an internal id.
+/// one a collection issues, in the words `IdStore::insert` gives a position
+/// past it.
 fn framed_ids(bytes: &[u8], config: &IndexConfig) -> Result<MappedIds, Error> {
     let invalid = |error: String| Error::ArtefactParseFailed {
         name: "mappings.bin",
@@ -1461,8 +1427,7 @@ fn framed_ids(bytes: &[u8], config: &IndexConfig) -> Result<MappedIds, Error> {
 }
 
 /// Refuse an internal id past the last one a collection issues, which no
-/// save writes, in the words the id store refused it in while an entry was
-/// an internal id.
+/// save writes, in the words `IdStore::insert` gives a position past it.
 pub(crate) fn refuse_past_last_id(internal_id: usize) -> Result<(), Error> {
     if internal_id > MAX_INTERNAL_ID {
         return Err(Error::Engine(format!(
@@ -1473,8 +1438,8 @@ pub(crate) fn refuse_past_last_id(internal_id: usize) -> Result<(), Error> {
     Ok(())
 }
 
-/// The id store bincode's two maps describe, as releases before 4.0.0 wrote
-/// them
+/// The id store bincode's two maps describe, as a directory below format
+/// 4.0.0 can hold them
 ///
 /// The forward map is what the store is built from, and the reverse map is
 /// held to being its exact inverse, since the two were written from one
@@ -1506,8 +1471,8 @@ fn bincode_ids(bytes: &[u8], config: &IndexConfig) -> Result<MappedIds, Error> {
     for &(internal_id, _) in &pairs {
         refuse_past_last_id(internal_id)?;
     }
-    // Two records under one internal id were one record to the store that
-    // was keyed by it, so the file names fewer records than it lists.
+    // Two records under one internal id are one record to anything keyed by
+    // it, so the file names fewer records than it lists.
     let distinct = pairs.len()
         - pairs
             .windows(2)
@@ -1684,7 +1649,7 @@ impl<'de> serde::de::Visitor<'de> for &mut MetadataReader<'_> {
     type Value = ();
 
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // The words the parse each layout was read with gave.
+        // What a refusal of the file's shape says it expected, by layout.
         f.write_str(if self.compact {
             "an object of records"
         } else {
@@ -1747,7 +1712,7 @@ impl<'de> serde::de::Visitor<'de> for RecordFieldsSeed<'_, 'de> {
     type Value = ();
 
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // The words the parse of a record's fields as a map gave.
+        // What a refusal of a record's fields says it expected.
         f.write_str("a map")
     }
 
@@ -1763,7 +1728,8 @@ impl<'de> serde::de::Visitor<'de> for RecordFieldsSeed<'_, 'de> {
 }
 
 /// A key of a JSON object, borrowed from the text wherever it holds no
-/// escape, which is every id and field name a save writes.
+/// escape, which is every id and field name a save writes but one holding a
+/// quotation mark, a backslash or a character below U+0020.
 struct JsonKey<'de>(Cow<'de, str>);
 
 impl<'de> Deserialize<'de> for JsonKey<'de> {
@@ -1800,8 +1766,8 @@ impl<'de> Deserialize<'de> for JsonKey<'de> {
 /// Load raw vectors from vectors.bin, keyed by external id
 ///
 /// Read only when the manifest names it. A trained `quantized_only` index
-/// writes none, and a directory saved over one that did keeps the file the
-/// earlier save left. See `manifest_names`.
+/// writes none, and a vectors.bin its manifest does not name is not read.
+/// See `manifest_names`.
 ///
 /// A framed file names each record by internal id, and its vector is filed
 /// under the id `ids` holds for it, once the file is held to `ids`; see
@@ -1855,11 +1821,11 @@ fn load_vectors(
 
 /// Refuse a stored vector holding a NaN or an infinity
 ///
-/// `add` has always refused a non-finite value, so one can only reach
-/// vectors.bin through a release that did not validate every input path or
-/// through a directory edited after it was written. The check belongs to the
-/// loader rather than to the graph rebuild, because the graph is now restored
-/// from its dump and the rebuild that used to catch this does not run. A record
+/// `add` refuses a non-finite value, so vectors.bin holds one only where the
+/// file was edited or written by a path that did not refuse it. The check
+/// belongs to the loader rather than to the graph rebuild, because the graph
+/// is restored from its dump and the rebuild does not run where the dump
+/// reads. A record
 /// holding a NaN scores as NaN against every query and orders arbitrarily, so
 /// the index would answer wrongly rather than visibly fail.
 fn check_vectors_are_finite(vectors: &HashMap<String, Vec<f32>>) -> Result<(), Error> {
@@ -1889,10 +1855,10 @@ fn check_vectors_are_finite(vectors: &HashMap<String, Vec<f32>>) -> Result<(), E
 /// once the graph is back and a product quantized rebuild replays them. The
 /// rebuild fallback of a raw index reads the file again, through `hold`.
 ///
-/// Held whole, the file cost one heap block a record for the whole of the
-/// load, beside the dump's own copy of every vector, and every one of those
-/// blocks was freed at the end. An allocator that keeps freed small blocks
-/// left the process holding them after the load returned.
+/// Held whole, the file would cost one heap block a record for the whole of
+/// the load, beside the dump's own copy of every vector, and an allocator
+/// that keeps freed small blocks would go on holding them after the load
+/// returns.
 enum RawVectors {
     Held(HashMap<String, Vec<f32>>),
     Counted(usize),
@@ -2251,10 +2217,11 @@ fn load_pq_centroids(
 
 /// Load the quantized codes from pq_codes.bin, keyed by external id
 ///
-/// Absent means no record has been quantized yet. In `quantized_only` these
-/// codes are the only copy of every record added after training completed.
-/// A framed file names each record by internal id, which `ids` must hold, and
-/// each code is `subvectors` bytes.
+/// Below 5.x, absent means no record has been quantized yet, and in
+/// `quantized_only` these codes are the only copy of every record added after
+/// training completed. No 5.x manifest names the file, since the graph dump
+/// holds every code. A framed file names each record by internal id, which
+/// `ids` must hold, and each code is `subvectors` bytes.
 fn load_pq_codes(
     dir: &dyn Dir,
     manifest: &IndexManifest,
@@ -2319,7 +2286,7 @@ fn load_pq_codes(
 /// `bits` fixes the centroid count at `2^bits` and `subvectors` fixes both the
 /// outer dimension of the codebook and the divisor `sub_dim` comes from, so the
 /// pair sizes every allocation `PQ::new` makes. The Python layer validates both
-/// at `create()` and nothing revalidated them on the way back in.
+/// at `create()`, and this validates them again on the way back in.
 ///
 /// The bounds are the ones `create()` already applies, so this refuses exactly
 /// the configurations `create()` refuses and no more. `bits` is 1 to 8 because
@@ -2399,10 +2366,10 @@ fn load_quantization(
     let quant_data = read_artefact_string(dir, "quantization.json", manifest)?;
 
     // Which of the two layouts the file takes, read off its `type` field
-    // before either struct is parsed, so the product quantized struct still
-    // parses a product quantized file and reports its errors word for word.
-    // A file that is not an object, or names no type, is left to that
-    // struct's parse, which refuses it as it always did.
+    // before either struct is parsed, so a product quantized file is parsed by
+    // the product quantized struct and reports that parse's errors word for
+    // word. A file that is not an object, or names no type, is left to that
+    // struct's parse, which refuses it.
     let is_int8 = serde_json::from_str::<Value>(&quant_data)
         .ok()
         .and_then(|value| {
@@ -2417,10 +2384,11 @@ fn load_quantization(
             .map(Some);
     }
 
-    // A directory whose config.json names the inner product space and whose
-    // manifest names quantization.json describes an index `create()` refuses.
-    // No save this build makes can produce one, so it was hand assembled, and
-    // building it would give an index ranking by the wrong quantity.
+    // A directory whose config.json names the inner product or the l1 space
+    // and whose manifest names a product quantized quantization.json
+    // describes an index `create()` refuses. No save this build makes can
+    // produce one, and building it would give an index ranking by the wrong
+    // quantity.
     validate_space_supports_quantization(space, &format!("{}: ", dir.locate("")))?;
 
     let quant_config: QuantizationPersistence =
@@ -2433,12 +2401,11 @@ fn load_quantization(
     // applies to them.
     //
     // `PQ::new` allocates `subvectors * 2^bits * (dim / subvectors)` floats
-    // from these two values and nothing checked either. `bits: 40` asked for
-    // 2^40 centroids and **aborted the process**, `subvectors: 2^40` aborted on
-    // the outer vector, and `subvectors: 0` divided by zero. `create()` refuses
-    // all three, so a directory carrying one was hand edited or written by a
-    // release that did not validate its own input, and either way the file does
-    // not describe an index this build can rebuild.
+    // from these two values, so `bits: 40` would ask for 2^40 centroids,
+    // `subvectors: 2^40` would size the outer vector at that, and
+    // `subvectors: 0` would divide by zero. `create()` refuses all three, so a
+    // directory carrying one does not describe an index this build can
+    // rebuild.
     validate_quantization_fields(&quant_path, &quant_config, dim)?;
 
     debug!(target: LOG_TARGET, "quantization.json loaded");
@@ -2471,18 +2438,19 @@ fn load_quantization(
     }))
 }
 
-/// quantization.json under `type: int8`, with the scales and the rows a
-/// trained directory carries beside it.
+/// quantization.json under `type: int8`, with the scales and, below 5.x, the
+/// rows a trained directory carries beside it.
 ///
 /// The fields are held to the rules `create()` applies to a scalar
 /// declaration, and each artefact to the bounds its frame states: the
 /// scales artefact carries `dim` entries and exactly `dim * 4` payload
 /// bytes, every scale finite and positive, and the rows artefact carries
 /// `entries` records of a `u32` internal id and a row of the codec's width,
-/// ids strictly increasing and none above the saved id counter, in exactly
-/// `entries * (4 + width)` bytes, and under cosine every row's inverse norm
-/// finite. Every bound is checked before anything is allocated from a
-/// field.
+/// ids strictly increasing, in exactly `entries * (4 + width)` bytes, and
+/// under cosine every row's inverse norm finite. Every bound is checked
+/// before anything is allocated from a field. The rows are held to the
+/// mappings, and through them to the saved id counter, by
+/// `check_int8_rows_against_mappings`.
 fn load_int8_quantization(
     dir: &dyn Dir,
     manifest: &IndexManifest,
@@ -2610,8 +2578,8 @@ fn load_int8_scales(
 }
 
 /// The rows artefact, held to its bounds, as (internal id, row) ascending.
-/// Empty where the manifest names none, which is what a trained index
-/// holding no record writes.
+/// Empty where the manifest names none, as no 5.x manifest does, and as one
+/// below 5.x does where the trained index holds no record.
 ///
 /// A row is `dim` codes, and where `norm` is set, as on a cosine index, the
 /// four bytes of the record's inverse norm after them, which is refused
@@ -2704,13 +2672,11 @@ fn load_int8_rows(
 /// `dir` is the staging directory `Storage::stage` opened, never the target, so
 /// nothing here can leave a half written file where a reader will find it.
 ///
-/// The manifest is no longer written here. It is written last of all, after the
-/// graph dump, because it now records a length and a digest per artefact and
-/// cannot do that for a file that does not exist yet. That ordering used to be
-/// impossible: a save that failed at the dump would have left a directory with
-/// no manifest at all. Staging makes it safe, because a save that fails at any
-/// point leaves the previous directory untouched and the staging directory
-/// removed.
+/// The manifest is written last of all, after the graph dump, because it
+/// records a length and a digest per artefact and cannot do that for a file
+/// that does not exist yet. Staging makes that ordering safe, because a save
+/// that fails at any point leaves the previous directory untouched and the
+/// staging directory removed.
 pub(crate) fn save_index(index: &Collection, dir: &dyn Dir) -> Result<SaveLedger, Error> {
     let mut ledger = SaveLedger::default();
 
@@ -2863,14 +2829,13 @@ fn reconstruct_index_simple(
         check_int8_rows_against_mappings(&index, &int8_rows, &positions)?;
     }
 
-    // Step 3: Restore the graph the save wrote. Every save dumps the graph, so
-    // the ordinary path is a read. At 5.x the dump holds the only copy of each
-    // record's row: a dump refused on its header, its identity or its rows
-    // refuses the load, and one whose topology fails gives its rows back to
-    // rebuild from. Below 5.x a dump that is absent, damaged, or written by a
-    // release this build cannot interpret falls back to the rebuild from the
-    // separate stores, which is the path that also upgrades a graph carrying
-    // a defect the vendored patches have since fixed. See
+    // Step 3: Restore the graph the save wrote. Every save of a collection
+    // holding a record dumps the graph, so the ordinary path is a read. At 5.x
+    // the dump holds the only copy of each record's row: a dump refused on its
+    // header, its identity or its rows refuses the load, and one whose
+    // topology fails gives its rows back to rebuild from. Below 5.x a dump
+    // that is absent, damaged, or written by a release this build cannot
+    // interpret falls back to the rebuild from the separate stores. See
     // `restore_graph_from_dump`.
     //
     // Each arm also says where the records came from, which the count check
@@ -2925,8 +2890,9 @@ fn reconstruct_index_simple(
         }
         DumpOutcome::Rebuild(reason) => {
             debug!(target: LOG_TARGET, "Rebuilding the HNSW graph, because {}", reason);
-            // Both rebuilds below replay the raw vectors, so a directory
-            // whose vectors were counted and not kept reads them now.
+            // The rebuilds below from codes and from vectors replay the raw
+            // vectors, so a directory whose vectors were counted and not kept
+            // reads them now.
             {
                 let ids = index.ids();
                 let mapped = Mapped {
@@ -2998,16 +2964,14 @@ fn reconstruct_index_simple(
     // columns are built over the id store, which holds the records the
     // mappings name and no other.
 
-    // A trained quantized_only index holds no raw vectors, but a directory
-    // written before that was true carries its training records in
-    // vectors.bin. They are dropped here rather than restored, so an old
-    // directory sheds them on load exactly as a live index sheds them at
-    // training. Only a vector whose record also has stored codes is dropped;
-    // a raw vector without codes is the record's sole copy, which only a
-    // directory that lost pq_codes.bin while keeping vectors.bin can contain,
-    // and the count check below is what judges that case. The restored record
-    // count is unaffected because every dropped vector's record keeps its
-    // codes.
+    // A trained quantized_only index holds no raw vectors, and the training
+    // records a vectors.bin carries beside one are dropped here rather than
+    // restored, as a live index sheds them at training. Only a vector whose
+    // record also has stored codes is dropped; a raw vector without codes is
+    // the record's sole copy, which only a directory that lost pq_codes.bin
+    // while keeping vectors.bin can contain, and the count check below is
+    // what judges that case. The restored record count is unaffected because
+    // every dropped vector's record keeps its codes.
     let quantized_only_trained = index.can_use_quantization()
         && index
             .quantization_config()
@@ -3030,21 +2994,19 @@ fn reconstruct_index_simple(
 
     // The raw vectors of a `quantized_with_raw` index go back into the store
     // beside the codes, addressed by the node numbering the restored graph
-    // carries. A raw index needs none of this: its raw vectors came back with
-    // the graph dump, which is the only place they were written.
+    // carries. A raw index needs none of this: its raw vectors are the rows
+    // its graph came back with.
     //
     // **Opening the store is not conditional on there being anything to put in
-    // it.** This used to also require `!vectors.is_empty()`, so a trained
-    // `quantized_with_raw` index holding no records at save time came back
-    // without a store at all. It still reported `quantized_with_raw` and
-    // `quantized_active`, and every record added after the load lost its raw
-    // vector permanently: `get_records` fell through to the PQ reconstruction
-    // and the rescoring the mode exists for had nothing true to rescore
-    // against. Two ordinary sequences reach it, `clear()` before a save and
-    // removing every record before a save.
+    // it.** A trained `quantized_with_raw` index holding no records at save
+    // time comes back with an empty store, since without one every record
+    // added after the load would lose its raw vector and the rescoring the
+    // mode exists for would have nothing true to rescore against. Two ordinary
+    // sequences reach it, `clear()` before a save and removing every record
+    // before a save.
     //
-    // `clear()` already gets this right and opens the store on the replacement
-    // graph for exactly this reason. This is the same rule on the load path.
+    // `clear()` opens the store on the replacement graph for the same reason,
+    // and this is the same rule on the load path.
     //
     // `restore_raw_store` handles the empty case itself: it sizes the store
     // from the graph's node count and pushes one vector per node, so at zero
@@ -3057,7 +3019,7 @@ fn reconstruct_index_simple(
         debug!(target: LOG_TARGET, "{} raw vectors restored beside the codes", placed);
     }
 
-    // Step 5: Put back the training collection the rebuild stripped
+    // Step 5: Put back the training collection quantization.json recorded
     if let Some(state) = training_state {
         state.apply(&mut index);
     }
@@ -3157,22 +3119,17 @@ fn restore_data_fields(
     quantization: Option<QuantizationArtefacts>,
 ) -> Result<(), Error> {
     // Before the store moves, because this reads its ids. The floor is what
-    // stops an old directory reissuing a generated id it already holds.
+    // stops a directory whose config.json carries no `generated_ids` from
+    // reissuing a generated id it already holds.
     let generated_floor = Collection::highest_generated_id(ids.iter().map(|(_, id)| id));
     index.set_id_store(ids);
-
-    // The add() method will properly:
-    // - Insert vectors into index.vectors
-    // - Insert metadata into index.vector_metadata
-    // - Update counters correctly
-    // - Build the HNSW graph
 
     // Restore counters
     index.set_counters(config.id_counter, config.vector_count);
     index.set_generated_ids(config.generated_ids, generated_floor);
 
-    // Restore index level metadata. Empty for a directory written before
-    // config.json carried the field, which is what those directories held.
+    // Restore index level metadata. Empty for a config.json that carries no
+    // such field.
     if !config.metadata.is_empty() {
         index.add_metadata(config.metadata.clone().into_iter().collect())?;
         debug!(target: LOG_TARGET, "Index level metadata restored ({} entries)",
@@ -3197,10 +3154,9 @@ fn restore_data_fields(
 /// Install a codebook read from disk into a freshly built PQ instance
 ///
 /// The shape check catches a codebook that belongs to a different index. The
-/// all-zero check catches the one written by v0.3.0 through v0.4.1, which never
-/// read pq_centroids.bin on load and so re-saved the zero codebook that
-/// `PQ::new` starts with. Both fail the load rather than let the index come
-/// back reporting itself trained while decoding every code to zeros.
+/// all-zero check catches a codebook of zeros, which is the one `PQ::new`
+/// starts with. Both fail the load rather than let the index come back
+/// reporting itself trained while decoding every code to zeros.
 fn install_centroids(pq: &PQ, centroids: Centroids) -> Result<(), Error> {
     let expected = (pq.subvectors(), pq.num_centroids(), pq.sub_dim());
     let actual = (
@@ -3278,18 +3234,15 @@ fn restore_quantization_state_simple(
     index.set_quantization_config(Some(quant_config));
 
     // Restore what training measured about the rerank fetch. `None` here means
-    // the directory was written before the calibration existed, and the search
-    // falls back to the corpus terms. See `RerankCalibration`.
+    // the directory records no calibration, and the search takes the fetch
+    // `default_rerank_fetch` gives an index with none. See `RerankCalibration`.
     index.set_rerank_calibration(quant_data.rerank_calibration);
 
-    // Carried rather than restamped, so a load and a save do not move it. On a
-    // directory written before the index held the value this is the save time
-    // the old code wrote, which cannot be recovered but does at least stop
-    // drifting from here on.
+    // Carried rather than restamped, so a load and a save do not move it.
     index.set_training_completed_at(quant_data.training_completed_at);
 
-    // The training ids and the threshold flag are applied after the graph
-    // rebuild, which would otherwise strip them. See TrainingState.
+    // The training ids and the threshold flag are applied once the graph is
+    // back. See TrainingState.
 
     // Every quantized index needs a PQ instance, trained or not. Without one
     // maybe_trigger_training can never fire, so an index saved while still
@@ -3368,7 +3321,7 @@ fn restore_int8_state(
 /// Every live record's row is re-inserted in increasing internal id, filed
 /// at the position the mappings give its origin id, which is the order every
 /// other rebuild takes, and a stranded node's row is dropped. A raw graph
-/// rebuilds from the vectors through the path a raw rebuild always took, a
+/// rebuilds from the vectors through the path every raw rebuild takes, a
 /// product quantized one from the codes and a scalar one from the rows,
 /// under the quantizer or the codec the loader installed. The raw vectors a
 /// `quantized_with_raw` graph keeps go beside the codes afterwards, as on
@@ -3510,8 +3463,7 @@ fn rebuild_graph_from_data(
 
     // The records are owned Rust and go straight into a fresh graph, in
     // ascending internal id, which `rebuild_from_records` orders them into
-    // from the restored mappings. This used to build a PyDict holding three
-    // PyLists and call add(), which parsed them back into exactly this.
+    // from the restored mappings.
     let inserted = index.rebuild_from_records(records, positions)?;
 
     debug!(target: LOG_TARGET, "Graph rebuild completed: {} records inserted", inserted);
@@ -3524,11 +3476,13 @@ fn rebuild_graph_from_data(
 // LOAD INTERFACE
 // ============================================================================
 
-/// Load a Collection from a directory structure (Approach B: Simple Reconstruction)
+/// Load a Collection from a directory structure
 ///
-/// Reached through `Collection::load`, which the binding registers as
-/// `_load_index`. `VectorDatabase.load(path)` is the documented route and is
-/// a one line pass through to that.
+/// Reached through `Collection::load`, `Collection::load_with`,
+/// `Collection::recover`, `Collection::recover_with` and
+/// `Collection::load_checkpoint_only`. The binding's `_load_index` calls
+/// `Collection::recover_with`, and `VectorDatabase.load(path)` is the
+/// documented route and is a one line pass through to `_load_index`.
 pub(crate) fn load_index(
     path: &str,
     tokenizer: Option<Arc<dyn Tokenizer>>,
@@ -3691,8 +3645,8 @@ fn load_locked(
     } = read_checkpoint(dir, tokenizer.clone(), &loaded_at)?;
 
     // Phase 3: The journal beside the directory, where the manifest names
-    // one. Nothing below runs for a directory saved without one, so such a
-    // directory loads exactly as it did.
+    // one. A directory whose manifest names none returns below without
+    // reading a journal.
     let format_version = manifest.format_version.clone();
     // What the load says it did, from the checkpoint, before any journal.
     let checkpoint_recovery = || {
@@ -4044,8 +3998,8 @@ fn read_checkpoint(
     // Below 4.0.0 vectors.bin was held to the mappings and to its width as it
     // was read. Where the directory keeps every record's raw vector, it holds
     // one for every record the mappings hold as well, as a framed vectors.bin
-    // is held to at 4.0.0. A trained `quantized_only` index keeps no raw
-    // vector but the training records' some releases left there, so its file
+    // is held to at every major. A trained `quantized_only` index keeps no raw
+    // vector but the training records' its vectors.bin can carry, so its file
     // is not held to the mappings that way.
     if matches!(layout, Layout::Bincode)
         && manifest_names(&manifest, "vectors.bin")
@@ -4100,9 +4054,8 @@ fn read_checkpoint(
     )?;
 
     // `new_empty` stamps the load time, because it has nothing better to start
-    // from. Until this ran, a save of a loaded index wrote that load time to
-    // manifest.json as the creation, so a directory that had been through one
-    // load and save claimed to have been created then.
+    // from. The creation time `restored_created_at` gives replaces it here, so
+    // a save of the loaded index writes that time.
     let (created_at, replaced) = restored_created_at(&manifest, loaded_at);
     restored_index.set_created_at(created_at);
 
@@ -4373,8 +4326,8 @@ struct Opened<'a> {
 
 impl Opened<'_> {
     /// The first value the replayed collection holds past what the bound on
-    /// a vector's norm allows, with a replayed record's file named as
-    /// `journal`. See [`Collection::first_past_bound`].
+    /// a vector's norm or on a sparse value allows, with a replayed record's
+    /// file named as `journal`. See [`Collection::first_past_bound`].
     fn past_bound(&self, index: &Collection, journal: &str) -> Option<PastBound> {
         index.first_past_bound(&BoundSources {
             raw: self.raw_file,
@@ -4397,9 +4350,10 @@ impl Opened<'_> {
     /// Refuse a journal whose damage is a whole record of a kind this build
     /// does not know, in a directory holding features this build does not
     /// know and its manifest marks `read_only`, since the record is the
-    /// feature's and not damage. `file`, `at` and `sequence` name the
-    /// record, and `bytes` is the file it is in. Nothing is refused where
-    /// the directory holds no such feature.
+    /// feature's and not damage. `at` and `sequence` name the record, `bytes`
+    /// is the file it is in, and `framing` says the file is a segment rather
+    /// than a journal of format version 1. Nothing is refused where the
+    /// directory holds no such feature.
     fn refuse_feature_record(
         &self,
         bytes: &[u8],
@@ -5257,9 +5211,9 @@ fn replay_live(
 }
 
 /// Apply the records of a journal of format version 1 above `checkpoint`
-/// in order, as the release that wrote them applied them. Returns the place
-/// of the first record that would not decode or apply, with how, and stops
-/// there.
+/// in order, as `Collection::apply_legacy` applies a record of that
+/// version. Returns the place of the first record that would not decode or
+/// apply, with how, and stops there.
 fn replay_legacy_records(
     index: &Collection,
     records: &[JournalRecord<'_>],
@@ -5389,7 +5343,6 @@ fn save_config(index: &Collection, dir: &dyn Dir, ledger: &mut SaveLedger) -> Re
 
     let config = IndexConfig {
         dim: index.dim(),
-        //space: index.get_space().to_string(),
         space: index.metric().to_string(),
         m: index.m(),
         ef_construction: index.ef_construction(),
@@ -5496,7 +5449,7 @@ fn save_metadata(index: &Collection, dir: &dyn Dir, ledger: &mut SaveLedger) -> 
 
 /// `metadata.json` as it is written: one object per record holding a field,
 /// under its external id, holding the record's fields, which `load_metadata`
-/// reads back into a map of maps.
+/// reads back into the store the collection takes.
 struct MetadataFile<'a> {
     records: Vec<(&'a str, RecordFields<'a>)>,
 }
@@ -5540,8 +5493,8 @@ fn save_quantization_config(
         // When the codebook was fitted, taken from the index rather than from
         // the clock, since the clock's time here would be the save's and would
         // move every time a trained index was saved again. `None` on an index
-        // that never trained, and also on one loaded from a directory written
-        // before the index carried the value; see the field on `Collection`.
+        // that never trained, and also on one loaded from a directory whose
+        // quantization.json records none; see the field on `DenseSpace`.
         let training_completed_at = index.training_completed_at();
 
         // CAPTURE TRAINING STATE:
@@ -5571,7 +5524,6 @@ fn save_quantization_config(
 
         write_artefact(dir, "quantization.json", quant_json.as_bytes(), ledger)?;
 
-        //debug!(target: LOG_TARGET, "quantization.json saved");
         debug!(target: LOG_TARGET, "quantization.json saved with {} training IDs",
             quant_persistence.training_ids.len()
         );
@@ -5765,10 +5717,7 @@ pub(crate) fn save_manifest(
 
     // Phase 2: Add the HNSW graph file
     //
-    // One file where there used to be two. The vendored format split the
-    // topology from the points so the points could be memory mapped, which this
-    // build never asked for, and the split meant the two halves could disagree
-    // with each other. ZeusDB's format carries both, so the pair is now one
+    // One file carries both the topology and the points, so the pair is one
     // length check rather than a cross file comparison.
     let vector_count = index.vector_count();
     if vector_count > 0 {
@@ -5843,9 +5792,9 @@ pub(crate) fn save_manifest(
             error: e.to_string(),
         })?;
 
-    // Through the same writer every other artefact took, so it is fsynced
-    // before the staging directory is moved into place. Its own digest is
-    // discarded, since nothing can verify the file that carries the digests.
+    // Through `write_artefact`, as every JSON artefact is written, so it is
+    // fsynced before the staging directory is moved into place. Its own digest
+    // is discarded, since nothing can verify the file that carries the digests.
     let mut discard = SaveLedger::default();
     write_artefact(dir, "manifest.json", manifest_json.as_bytes(), &mut discard)?;
 

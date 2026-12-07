@@ -7,18 +7,15 @@
 //! values. Field names are interned once for the whole store, so a record
 //! holds a four byte symbol for each name rather than its own copy of it.
 //!
-//! This replaced a `HashMap<String, HashMap<String, Value>>` keyed by external
-//! id. That map held a third copy of every id and a 72 byte bucket per record
-//! whether the record carried anything or not, and a record with two small
-//! fields paid a four bucket inner table of 56 byte buckets, 244 bytes, for
-//! sixteen bytes of payload. Every reader of a record's metadata already held
-//! the record's position or reached the forward map first, so nothing needed
-//! the external key.
+//! Every reader of a record's metadata holds the record's position or reaches
+//! the forward map first, so the store is keyed by position and holds no copy
+//! of the external id.
 //!
 //! **What comes back is the same mapping.** [`RecordFields::to_map`] rebuilds
-//! the `HashMap<String, Value>` a caller handed in, and [`FieldLookup`] lets a
-//! filter read a field without rebuilding anything. `metadata.json` is written
-//! from and read into the same shape it always was.
+//! the mapping a caller handed in, as a `BTreeMap<String, Value>`, and
+//! [`FieldLookup`] lets a filter read a field without rebuilding anything.
+//! `metadata.json` holds the mapping of each record that carries a field,
+//! under its external id.
 //!
 //! A record takes the next position when it is inserted, so the entry vector
 //! grows with the records inserted since the last close-up and a removed
@@ -41,7 +38,7 @@ use std::collections::{BTreeMap, HashMap};
 /// The most entries the store reserves at creation, whatever the declaration.
 ///
 /// Sixteen bytes an entry, so 16 MiB. A declaration past this grows by
-/// doubling, and a declaration under it costs exactly what it declares.
+/// doubling, and a declaration under it costs one entry more than it declares.
 const RESERVE_CAP: usize = 1 << 20;
 
 /// One field of one record: the symbol of its name and its value.
@@ -86,9 +83,8 @@ pub struct MetadataParts {
 }
 
 /// What [`MetadataStore::closed_up_copied`] builds: the store's kept
-/// entries at their new positions, every block cloned. Kept for the tests
-/// that hold the close-up that moves the blocks to the one that copied
-/// them.
+/// entries at their new positions, every block cloned, for the tests that
+/// hold the close-up that moves the blocks to the one that copies them.
 #[cfg(any(test, feature = "test-support"))]
 pub struct MetadataCopy {
     records: Vec<Option<Box<[Field]>>>,
@@ -141,9 +137,7 @@ fn move_blocks(old: &mut [Option<Box<[Field]>>], new: &mut [Option<Box<[Field]>>
 impl MetadataStore {
     /// An empty store reserved for `expected_size` records, under the cap.
     ///
-    /// One slot more than the declaration, which is the reservation the
-    /// store took while a slot was an internal id issued from one, kept so
-    /// that a declaration costs what it always cost.
+    /// One slot more than the declaration.
     pub fn new(expected_size: usize) -> Self {
         MetadataStore {
             names: Vec::new(),
@@ -306,7 +300,7 @@ impl MetadataStore {
         );
     }
 
-    /// The entries [`MetadataStore::close_up`] leaves, made ready from this
+    /// The entries `MetadataStore::close_up` leaves, made ready from this
     /// store and leaving it as it is, so a reader goes on reading the store
     /// while they are made; [`MetadataStore::swap_parts`] fills them.
     ///
@@ -377,9 +371,8 @@ impl MetadataStore {
             .collect()
     }
 
-    /// The entries a close-up leaves, built as the close-up off to the side
-    /// first built them, every block cloned before any swap. Kept for the
-    /// tests that hold the close-up that moves the blocks to the same
+    /// The entries a close-up leaves, every block cloned before any swap, for
+    /// the tests that hold the close-up that moves the blocks to the same
     /// result.
     #[cfg(any(test, feature = "test-support"))]
     pub fn closed_up_copied(&self, old_of_new: &[u32], expected_size: usize) -> MetadataCopy {

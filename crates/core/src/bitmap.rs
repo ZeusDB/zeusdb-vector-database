@@ -44,9 +44,10 @@ impl Bitmap {
     /// Put a position in the set, growing the words to reach it.
     ///
     /// The three methods below are what a set maintained beside a map needs,
-    /// being the live record set the collection keeps under its reverse map.
-    /// The columns never call them: every bitmap a column builds is sized to
-    /// the store at once by [`Bitmap::zeros`] and filled by [`Bitmap::set`].
+    /// being the live record set the collection keeps under its reverse map
+    /// and the sparse space's dead and live sets. The columns never call
+    /// them: every bitmap a column builds is sized to the store at once by
+    /// `Bitmap::zeros` and filled by `Bitmap::set`.
     pub fn insert(&mut self, slot: usize) {
         let index = slot >> 6;
         if index >= self.words.len() {

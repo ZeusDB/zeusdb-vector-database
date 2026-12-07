@@ -25,25 +25,23 @@ pub struct UnitCosts {
     pub reject_ns: f64,
     /// What a bitmap test costs on top of that when its outcome cannot be
     /// predicted from the last one's, which is the case in the middle of
-    /// the selectivity range. A test admitting half the postings at random
-    /// costs several times a test admitting all or none, and a scan priced
-    /// without this term came out four times too cheap at half admitted.
+    /// the selectivity range.
     pub mispredict_ns: f64,
     /// One of the record's own nonzeros advanced past when a record is
     /// scored from the arena.
     pub merge_ns: f64,
     /// One nonzero of the query when a record is scored from the arena,
     /// being what a query element adds to the merge on top of the record's
-    /// own. It is above the record-side unit because the merge's branch on
-    /// which side advances is predictable while the query is short against
-    /// the record and less so as the query widens, and the merge timed at
-    /// one width priced a query of another wrong by that difference.
+    /// own. It is priced apart from the record-side unit because the merge's
+    /// branch on which side advances is predictable while the query is short
+    /// against the record and less so as the query widens, so a merge timed
+    /// at one width prices a query of another wrong.
     pub query_ns: f64,
     /// What scoring one admitted record costs before any element is
     /// merged, being the walk of the admit set, the slot lookup and the
     /// call. Timed directly under an empty query rather than derived by
     /// subtraction, since a subtraction of two figures near each other
-    /// left this at zero or at a noise figure from one calibration to the
+    /// leaves it at zero or at a noise figure from one calibration to the
     /// next.
     pub record_ns: f64,
     /// Whether the figures were timed on this index or are the floor.
@@ -53,10 +51,8 @@ pub struct UnitCosts {
 impl UnitCosts {
     /// The compiled-in floor, for an index too small to time.
     ///
-    /// The figures are what each unit measured at 50,000 records on two
-    /// synthetic regimes on one developer machine, rounded up, so an untimed
-    /// index errs towards the scan being dear and the enumerate path being
-    /// chosen. A timed index replaces them.
+    /// The figures are set so an untimed index errs towards the scan being
+    /// dear and the enumerate path being chosen. A timed index replaces them.
     pub const FLOOR: UnitCosts = UnitCosts {
         posting_ns: 3.5,
         reject_ns: 1.0,
@@ -75,10 +71,9 @@ impl UnitCosts {
 /// by.
 pub(crate) const CALIBRATION_MIN_POSTINGS: usize = 20_000;
 
-/// Live records at which an index built by insertion first times itself,
-/// and at every doubling after. Five hundred records at the regimes this
-/// was measured on hold the postings above, and a timing run at that size
-/// is a fraction of a millisecond.
+/// Live records at which an index built by insertion first calibrates, and
+/// at every doubling after. It keeps the floor while it holds fewer postings
+/// than [`CALIBRATION_MIN_POSTINGS`].
 pub(crate) const CALIBRATION_MIN_RECORDS: usize = 512;
 
 /// Records whose dimensions become the timing queries.
@@ -89,9 +84,8 @@ const SAMPLE_RECORDS: usize = 8;
 /// A query is a handful of terms where a record is dozens, and the cost of
 /// a posting visit depends on the shape of the scan that visits it: a scan
 /// over forty lists amortises its fixed costs and runs longer sequential
-/// stretches than one over eight, and measured per posting it came out at
-/// under half the figure a real query pays. Eight is the query length the
-/// regimes this was measured on centre around.
+/// stretches than one over eight, so a posting timed under a wide query
+/// costs less than one a real query pays.
 const QUERY_DIMS: usize = 8;
 
 /// Dimensions the wider timing query carries, which with the narrow one
@@ -109,10 +103,10 @@ impl PostingsIndex {
     /// Time the unit costs on this index and keep them.
     ///
     /// Called at open, by `compact`, each time the live count doubles past
-    /// [`CALIBRATION_MIN_RECORDS`], and by a caller that has just filled an
+    /// `CALIBRATION_MIN_RECORDS`, and by a caller that has just filled an
     /// index in bulk and wants its searches priced on what it now holds.
-    /// Runs about twenty milliseconds at 50,000 records and nothing at all
-    /// below [`CALIBRATION_MIN_POSTINGS`], where the floor is kept.
+    /// Times nothing below `CALIBRATION_MIN_POSTINGS`, where the floor is
+    /// kept.
     pub fn calibrate(&mut self) {
         if self.postings_total < CALIBRATION_MIN_POSTINGS || self.live < 2 {
             self.units = UnitCosts::FLOOR;
@@ -159,8 +153,9 @@ impl PostingsIndex {
         let nothing = Bitmap::with_slots(self.records.len());
         let all = zeusdb_vector_core::Candidates::All;
         // A set admitting half the slots at random, so the bit test's
-        // outcome cannot be predicted from the last one's, and a set of a
-        // few hundred slots at random for the enumerate-driven path.
+        // outcome cannot be predicted from the last one's, and a set of up to
+        // `ENUMERATE_SAMPLE` slots at an even stride across the table for the
+        // enumerate-driven path.
         let (half, few) = {
             let mut half = Bitmap::with_slots(self.records.len());
             let mut few = Bitmap::default();
@@ -265,8 +260,8 @@ impl PostingsIndex {
                 ((narrow_ns - record_ns - query_ns * narrow_width) / mean_nnz.max(1.0)).max(0.0);
             (merge_ns, query_ns)
         } else {
-            // Every record is narrower than the wide width, so the two
-            // widths coincide and the merge is one unit for both sides.
+            // Every sampled record is no wider than the narrow width, so the
+            // two widths coincide and the merge is one unit for both sides.
             let per_element =
                 ((narrow_ns - record_ns) / (mean_nnz + narrow_width).max(1.0)).max(0.0);
             (per_element, per_element)

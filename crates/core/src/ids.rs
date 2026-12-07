@@ -8,22 +8,17 @@
 //! only where the byte agrees. Beside them is the live set as bits, which is
 //! what a filtered search checks its selection against.
 //!
-//! This replaced two hash maps, one from the id to the internal id and one
-//! back, each holding its own copy of the text in its own heap block and a
-//! 32 byte bucket in a power of two table. The forward table here holds a
-//! five byte bucket, the reverse map is the entry vector, and the text is one
-//! arena with no block per id. Every reader of the two maps already held the
-//! internal id or the name, so nothing needed both maps.
+//! The forward table holds a five byte bucket, the reverse map is the entry
+//! vector, and the text is one arena with no block per id.
 //!
 //! **Bucket counts are hashbrown's.** The table grows when an insertion would
 //! take it past seven eighths full, to the next power of two, which is the
-//! rule the standard map follows, so a table over a given record count holds
-//! the bucket count the map held and the saving is the bucket's width. A miss
-//! probes until it meets an empty bucket, and at seven eighths full that is a
-//! few dozen sequential tag bytes.
+//! rule the standard map follows, so a table over four records or more holds
+//! the bucket count the standard map holds and the saving is the bucket's
+//! width. A miss probes until it meets an empty bucket, and at seven eighths
+//! full that is a few dozen sequential tag bytes.
 //!
-//! The hasher is the standard library's, seeded afresh for every store, so a
-//! caller's ids hash as they did under the two maps.
+//! The hasher is the standard library's, seeded afresh for every store.
 //!
 //! A record takes the next position when it is inserted, and positions follow
 //! internal id order, so the entry vector grows with the records inserted
@@ -43,7 +38,8 @@ use crate::error::Error;
 use std::hash::{BuildHasher, RandomState};
 
 /// Bits of an entry that hold the text's offset. Sixty-four gibibytes of id
-/// text, which no index a `u32` node index can hold reaches.
+/// text, and the store refuses an id that would take its arena past
+/// [`MAX_TEXT`].
 const OFFSET_BITS: u32 = 36;
 /// Bits of an entry that hold the text's length. An id of 256 mebibytes.
 const LEN_BITS: u32 = 28;
@@ -64,8 +60,9 @@ const EMPTY: u32 = u32::MAX;
 /// or the rebuild fallback would issue it. A record's position is below its
 /// internal id, so the store is never handed a slot it refuses.
 pub const MAX_INTERNAL_ID: usize = EMPTY as usize - 1;
-/// The most entries and the most buckets the store reserves at creation,
-/// whatever the declaration. Eight bytes an entry and five a bucket.
+/// The most entries the store reserves at creation, and the most records its
+/// table is sized for then, whatever the declaration. Eight bytes an entry and
+/// five a bucket.
 const RESERVE_CAP: usize = 1 << 20;
 
 /// Entries the store reserves for `expected_size` records: one more than the
@@ -118,8 +115,9 @@ pub fn refuse_unnamable(id: &str, arena: usize) -> Result<(), Error> {
     Ok(())
 }
 
-/// Buckets a table holds for `records` entries at seven eighths full, which
-/// is the count the standard map holds for the same entries.
+/// Buckets a table holds for `records` entries at seven eighths full, at
+/// least eight where it holds any, which is the count the standard map holds
+/// for the same entries from four entries on.
 fn buckets_for(records: usize) -> usize {
     if records == 0 {
         return 0;
@@ -187,7 +185,7 @@ pub struct IdParts {
 impl IdParts {
     /// Bytes of the arena that belong to removed records. Once swapped in,
     /// these are the store's old parts, and the figure is the id text the
-    /// close-up let go of, which [`IdStore::close_up`] returns.
+    /// close-up let go of, which `IdStore::close_up` returns.
     pub fn removed_text(&self) -> usize {
         self.dead_text
     }
@@ -196,9 +194,7 @@ impl IdParts {
 impl IdStore {
     /// An empty store reserved for `expected_size` records, under the cap.
     ///
-    /// One entry more than the declaration, which is the reservation the
-    /// store took while an entry was an internal id issued from one, kept so
-    /// that a declaration costs what it always cost.
+    /// One entry more than the declaration.
     pub fn new(expected_size: usize) -> Self {
         let entries = reserved_entries(expected_size);
         let buckets = buckets_for(expected_size.min(RESERVE_CAP));
@@ -243,7 +239,7 @@ impl IdStore {
         &self.text[offset..offset + len]
     }
 
-    /// The bucket holding the internal id of `id`, if the store holds it.
+    /// The bucket holding the position of `id`, if the store holds it.
     fn find(&self, id: &str) -> Option<usize> {
         if self.buckets.is_empty() {
             return None;
@@ -536,7 +532,7 @@ impl IdStore {
         self.compact_text()
     }
 
-    /// The parts [`IdStore::close_up`] leaves, built from this store and
+    /// The parts `IdStore::close_up` leaves, built from this store and
     /// leaving it as it is, so a reader goes on reading the store while they
     /// are made.
     ///
@@ -1008,7 +1004,7 @@ mod tests {
 
     /// A removed record's text stays until the arena is compacted, and the
     /// compaction moves every live id's text without changing its name or
-    /// its internal id.
+    /// its position.
     #[test]
     fn compaction_reclaims_the_text_of_removed_records() {
         let mut store = IdStore::new(100);

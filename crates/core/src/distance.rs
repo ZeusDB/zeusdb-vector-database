@@ -1,15 +1,9 @@
 //! ZeusDB's own distance kernels for `f32` vectors.
 //!
-//! These replaced the implementations the vendored graph crate supplied.
-//! The crate ZeusDB was using computes cosine in `f64` with three accumulators
-//! and no vectorisation at any feature setting, which is roughly three times the
-//! arithmetic the data needs once it is normalised.
-//!
 //! # What each metric returns
 //!
 //! The graph orders by the returned value and `search` reports it to the caller
-//! as a score, so the quantity matters as much as the speed. Each function here
-//! returns the same quantity the implementation it replaced returned.
+//! as a score, so the quantity matters as much as the speed.
 //!
 //! | Metric | Returns | Range on normalised input |
 //! | --- | --- | --- |
@@ -18,9 +12,9 @@
 //! | [`L1Dist`] | The sum of absolute differences | `[0, 2 * sqrt(d)]` |
 //! | [`DotDist`] | `1 - dot`, unclamped | `[0, 2]` |
 //!
-//! Two deliberate departures from those are recorded at [`CosineDist`] and
-//! at [`DotDist`]. Everything else agrees to within the tolerance the tests
-//! assert.
+//! What a zero vector and a dot product above one give is recorded at
+//! `cosine_normalized` and at [`DotDist`]. Each kernel agrees with an `f64`
+//! reference to within the tolerance the tests assert.
 //!
 //! # How they are compiled
 //!
@@ -31,34 +25,19 @@
 //! reduction associative enough to widen, while keeping the result determined
 //! by the source rather than by the compiler.
 //!
-//! The accumulator was an ordinary `[f32; 8]` before this, on the reasoning
-//! that the auto-vectoriser would widen a loop shaped that way. It did widen it,
-//! and it stopped at half the register. The emitted inner loop loaded with
-//! `movsd`, being two `f32`, and issued four `mulps` and four `addps` per eight
-//! element block on 128-bit registers whose upper halves were zeroes. Four
-//! source shapes were compiled looking for one LLVM would take further, being
-//! the `[f32; 8]` array, two `[f32; 4]` halves, a whole-block copy into local
-//! arrays, and two separate four element sub-block loads. All four produced
-//! byte-identical assembly. Rebuilding the same shape at `+avx2` also produced
-//! two lanes, which is why the `#[target_feature(enable = "avx")]` attempt
-//! recorded below measured at parity. The width was not reachable from the
-//! source.
+//! An `[f32; 8]` accumulator in the same loop does not reach the full
+//! register, so the vector type is named. The loop over `f32x8` compiles to
+//! `movups` at sixteen bytes with two `mulps` and two `addps` per block,
+//! which is the whole 128-bit register.
 //!
-//! Naming the vector type reaches it. The same loop over `f32x8` compiles to
-//! `movups` at sixteen bytes with two `mulps` and two `addps` per block, which
-//! is the whole 128-bit register, and it halves the instruction count of the
-//! inner loop.
-//!
-//! **The values do not move.** Lane `i` accumulates `a[8k + i]` against
-//! `b[8k + i]` over ascending `k`, which is exactly what `acc[i]` accumulated
-//! before, and [`reduce`] is unchanged and still fed those same eight lanes
-//! through `to_array`. The tail is untouched and still scalar. Packed SSE
-//! arithmetic rounds identically to its scalar counterpart, and nothing is
-//! contracted into a fused multiply-add, which the assembly confirms by still
-//! issuing separate `mulps` and `addps` at `+avx2` where an FMA is available.
-//! So the results are bit-identical rather than merely close, and
-//! `kernels_match_the_previous_shape_bit_for_bit` asserts that against a copy of
-//! the previous shape kept in the tests.
+//! **The values are the array accumulator's.** Lane `i` accumulates
+//! `a[8k + i]` against `b[8k + i]` over ascending `k`, which is what `acc[i]`
+//! of an `[f32; 8]` accumulator holds, [`reduce`] is fed those same eight
+//! lanes through `to_array`, and the tail is scalar. Packed SSE arithmetic
+//! rounds identically to its scalar counterpart, and nothing is contracted
+//! into a fused multiply-add. So the results are bit-identical rather than
+//! merely close, and `kernels_match_the_previous_shape_bit_for_bit` asserts
+//! that against the `[f32; 8]` shape in the tests.
 //!
 //! # The second path, chosen at run time
 //!
@@ -72,14 +51,11 @@
 //! check. [`dot_avx`], [`l1_avx`] and [`l2_squared_avx`] are the block loop
 //! written in 256-bit intrinsics under `#[target_feature(enable = "avx")]`, and
 //! the three public kernels call them where the processor has the feature and
-//! the baseline where it does not. A machine without AVX takes exactly the code
-//! it took before this existed.
+//! the baseline where it does not.
 //!
-//! An earlier attempt wrapped the kernels in the same attribute and measured at
-//! parity, at 1.04, 0.97 and 1.07 times the baseline at dimensions 128, 768 and
-//! 1536. It compiled a second copy and never chose between them, and the copy
-//! was the same `f32x8` source, so both copies were the same two SSE registers.
-//! The intrinsics are what make the second copy different.
+//! The intrinsics are what make the second path different. `f32x8` inside a
+//! function carrying the attribute is a pair of SSE registers as well, since
+//! `wide` picks its representation when the crate is compiled.
 //!
 //! **Both paths return the identical `f32`.** Lane `i` of the 256-bit
 //! accumulator holds `a[8k + i]` against `b[8k + i]` over ascending `k`, which
@@ -90,16 +66,14 @@
 //! clear, and those round the same at any register width. Only `avx` is
 //! enabled, never `fma`, so the multiply and the add cannot be contracted into
 //! one rounding even in principle. `the_two_paths_are_bit_identical` asserts it
-//! over the same grid the previous kernel change used, and three further tests
-//! carry the ordering, the graph and the search page.
+//! over the grid `kernels_match_the_previous_shape_bit_for_bit` uses, and three
+//! further tests carry the ordering, the graph and the search page.
 //!
-//! A saved index therefore scores identically on every machine, which is the
-//! property the single compilation used to hold by construction and this one
-//! holds by measurement.
+//! A saved index therefore scores identically on every machine.
 
-// The graph crate's trait, taken from the seam that owns that crate rather than
-// from the crate itself. ZeusDB implements it, so the name has to be visible
-// here; see the note at the top of `graph.rs`.
+// The graph's distance trait and its kernel path trait, both declared in the
+// graph module. ZeusDB implements them here, so the names have to be visible
+// here; see the note at the top of `graph/mod.rs`.
 use crate::graph::{Distance, Path};
 use crate::int8::{decode, Int8Codec};
 use crate::pq::PQ;
@@ -124,51 +98,46 @@ use core::arch::x86_64::{
 thread_local! {
     /// The ADC lookup table for the query the calling thread is running.
     ///
-    /// The table belongs to a query, not to an index. It used to live on
-    /// `DistPQ`, one per index, which meant two searches overlapping would each
-    /// overwrite the other's table and score candidates against a query they
-    /// were never given. An exclusive lock on the graph was the only thing
-    /// preventing that, so the table had to move before the lock could be
-    /// relaxed.
+    /// The table belongs to a query, not to an index. One table per index on
+    /// `DistPQ` would let two overlapping searches each overwrite the other's
+    /// table and score candidates against a query they were never given.
     ///
     /// `Distance::eval` takes `&self` and has no parameter to carry per query
     /// state, so the table cannot be threaded through as an argument. Thread
     /// local storage is the way to give it to `eval` without giving it to the
-    /// index, and it needs no change to the vendored crate.
+    /// index.
     ///
     /// The invariant this rests on is that one query's traversal runs entirely
-    /// on the thread that installed its table. `Hnsw::search` is sequential
-    /// within a single query, so that holds. `batch_search_parallel` splits
-    /// across queries rather than within one, and each query installs its own
-    /// table on the worker that runs it. Adopting `Hnsw::parallel_search`, which
-    /// would fan one query's distance evaluations out across the pool, would
-    /// break this and must not be done without replacing the mechanism.
+    /// on the thread that installed its table. `VectorGraph::search` is
+    /// sequential within a single query, so that holds. `batch_search_parallel`
+    /// splits across queries rather than within one, and each query installs
+    /// its own table on the worker that runs it. A search that fanned one
+    /// query's distance evaluations out across the pool would break this and
+    /// must not be written without replacing the mechanism.
     static QUERY_LUT: RefCell<Option<QueryTable>> = const { RefCell::new(None) };
 }
 
 /// The metric a quantized graph orders and scores by
 ///
-/// A quantized graph used to have one scorer whatever space the index declared,
-/// which is why `l1` and `dot` were refused, and the measurements recorded on
-/// `validate_space_supports_quantization` keep both refused. `l2` and `cosine`
-/// both survive that refusal but they do not want the same number, so the
-/// scorer takes which one it is serving rather than inferring it.
+/// `validate_space_supports_quantization` refuses `l1` and `dot` under product
+/// quantization. `l2` and `cosine` both pass that refusal but they do not want
+/// the same number, so the scorer takes which one it is serving rather than
+/// inferring it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PqMetric {
     /// Squared L2 from the query to the reconstruction.
     ///
-    /// What the ADC table sums directly. `Collection::sqrt_adc_page` roots the
-    /// page on the way out, because the ordering is the same before and after
-    /// and the root is worth one call per returned candidate rather than one
-    /// per distance evaluation.
+    /// What the ADC table sums directly. `DenseIndex` roots the page on the way
+    /// out, because the ordering is the same before and after and the root is
+    /// worth one call per returned candidate rather than one per distance
+    /// evaluation.
     SquaredL2,
     /// Cosine distance from the query to the reconstruction.
     ///
     /// Not a monotone map of the squared L2, because the conversion divides by
     /// the reconstruction's own length and that varies from record to record.
     /// So this changes the ordering as well as the number, which is the point
-    /// of it. Measured reconstruction norms run 0.85 to 0.96 at the shipped
-    /// dbpedia default against a stored norm of 1.0.
+    /// of it.
     Cosine,
 }
 
@@ -225,19 +194,12 @@ impl Drop for QueryLut {
 }
 /// Custom distance function for Product Quantization using ADC
 ///
-/// One of the six implementors of `graph::Distance`, and the one over `u8`
+/// One of the six distances a graph is built over, and the one over `u8`
 /// codes.
 ///
-/// It was declared in `hnsw_index` for the first six releases because the dump
-/// format those releases wrote carried `std::any::type_name::<D>()` in its
-/// header and the load path compared it by exact equality. `type_name` reports
-/// where a type is **declared**, so moving it changed what every save wrote and
-/// stopped every saved quantized index from loading.
-///
-/// ZeusDB's own format carries a `graph::dump::GraphKind` discriminant instead,
-/// so the pin is gone. It was costing a dependency cycle: `graph` reached into
-/// the index module for this one name, through a re-export in this file that hid
-/// the fact, while the index is built on `graph`.
+/// The dump header carries a `graph::dump::GraphKind` discriminant rather than
+/// this type's name, so the module the type is declared in does not change
+/// what a save writes.
 #[derive(Clone)]
 pub struct DistPQ {
     /// Reference to the PQ instance for accessing centroids
@@ -315,9 +277,8 @@ impl Distance<u8> for DistPQ {
     /// No query table means graph construction, where there is no query and
     /// both `a` and `b` are stored codes. The distance is then symmetric,
     /// centroid against centroid, read from the table the codebook carries.
-    /// Returning infinity here, which is what this did until the symmetric
-    /// table existed, made every candidate tie in the neighbour selection
-    /// heuristic and left the graph with one edge per node.
+    /// Returning infinity here would make every candidate tie in the neighbour
+    /// selection heuristic.
     ///
     /// **Both branches answer on the metric the graph declared.** Under
     /// [`PqMetric::SquaredL2`] that is a sum of squared L2 distances in both
@@ -336,9 +297,7 @@ impl Distance<u8> for DistPQ {
     /// dummy query is a valid code slice and cannot be told apart from real
     /// codes by inspection. It is sound because the table is thread local, so an
     /// insertion can never observe a query table it did not install itself, no
-    /// matter what any other thread is doing at the time. That used to depend on
-    /// the graph mutex serialising searches against insertions, which is the
-    /// dependency this removes.
+    /// matter what any other thread is doing at the time.
     fn eval(&self, a: &[u8], b: &[u8]) -> f32 {
         QUERY_LUT.with(|slot| {
             let slot = slot.borrow();
@@ -393,9 +352,7 @@ impl Distance<u8> for DistPQ {
                         return 1.0;
                     }
                     // dot(q, c) = (|q|^2 + |c|^2 - adc) / 2, exactly, because
-                    // adc is |q - c|^2. Task-measured against the directly
-                    // computed inner product over 25,000 reconstructions, the
-                    // largest relative error was 2.1e-15 in float64.
+                    // adc is |q - c|^2.
                     let dot = (q_norm_sq + norm_sq - adc) * 0.5;
                     let d = 1.0 - dot * inv_q_norm / norm_sq.sqrt();
                     // Not `d.max(0.0)`, which would swallow a NaN, and matching
@@ -416,7 +373,7 @@ impl Distance<u8> for DistPQ {
 /// score a product quantized graph over that codebook gives a code for the
 /// query.
 ///
-/// The table is the one [`DistPQ::install_query_lut`] installs for a
+/// The table is the one `DistPQ::install_query_lut` installs for a
 /// traversal and [`CodeKernel::score`] is [`DistPQ::eval`] over it, so a
 /// code scores the bits a traversal gives the node that holds it. The table
 /// leaves the thread when this value is dropped, and the value stays on the
@@ -522,8 +479,8 @@ macro_rules! lane_loop {
         }
 
         // `to_array` reads the lanes back in index order, so `reduce` sees the
-        // same eight values in the same positions it saw when the accumulator
-        // was an array.
+        // same eight values in the same positions an `[f32; 8]` accumulator
+        // holds.
         reduce(acc.to_array()) + tail
     }};
 }
@@ -1037,19 +994,16 @@ pub(crate) fn l2(a: &[f32], b: &[f32]) -> f32 {
 /// ZeusDB holds the precondition by normalising in `process_vector_for_space`,
 /// which every insertion and every query on a cosine index passes through.
 ///
-/// # Two departures from the implementation this replaced
+/// # A zero vector and a non-finite component
 ///
-/// A zero vector was distance zero from everything under `DistCosine`, because
-/// the branch guarding the division returned zero when either norm was zero.
-/// That made an all-zero record the top hit for every query on the index. Here
-/// it is distance one, which is where a vector of no direction belongs on a
-/// scale whose middle is orthogonal.
+/// A zero vector is distance one from everything, which is where a vector of
+/// no direction belongs on a scale whose middle is orthogonal.
 ///
-/// A non-finite component propagates rather than being reported as a perfect
-/// match. `f32::max` returns the other operand when one is NaN, so the obvious
-/// clamp would turn NaN into zero. The comparison below keeps it. `DistCosine`
-/// asserted on the same input and aborted the process instead. Neither case is
-/// reachable from `add` or `search`, both of which reject non-finite input.
+/// A NaN propagates rather than being reported as a perfect match. `f32::max`
+/// returns the other operand when one is NaN, so the obvious clamp would turn
+/// NaN into zero. The comparison below keeps it. A dot product of positive
+/// infinity is clamped to zero. `add` and `search` reject non-finite input, so
+/// neither a NaN nor an infinity reaches here from them.
 #[inline]
 pub(crate) fn cosine_normalized(a: &[f32], b: &[f32]) -> f32 {
     let d = 1.0 - dot(a, b);
@@ -1181,18 +1135,17 @@ pub fn past_bound_words(norm: f64) -> String {
 /// # The precondition
 ///
 /// **Both arguments are assumed to be L2 normalised, and neither is checked
-/// here.** `eval` is `1 - dot` and nothing else, which is what removing the two
-/// norm computations the implementation this replaced did per call leaves. That is worth 6.14x on cosine and it runs once per
-/// distance evaluation, of which a single search at dimension 1,536 makes
-/// several thousand. Checking here would put the removed work back.
+/// here.** `eval` is `1 - dot` and nothing else, so it computes no norm. It
+/// runs once per distance evaluation, many times in a single search, and a
+/// check here would add the computation of both norms to every one.
 ///
 /// # Who satisfies it
 ///
 /// Every path into a cosine graph normalises first, and
 /// `graph::assert_unit_for_cosine` asserts it at the seam in debug builds. The
 /// set of paths is closed. In outline,
-/// insertion normalises in `Space::process_vector_for_space`, querying
-/// normalises in `Space::validate_query` or in
+/// insertion normalises in `DenseSpace::process_vector_for_space`, querying
+/// normalises in `DenseSpace::validate_query` or in
 /// `process_vector_for_space` on the two batch paths, and the three rebuild
 /// paths re-insert vectors that were normalised when they were first stored.
 ///
@@ -1202,20 +1155,18 @@ pub fn past_bound_words(norm: f64) -> String {
 /// is not a cosine distance and is not scale invariant, so the nearest point
 /// becomes the one with the largest projection, which length dominates rather
 /// than direction. It returns a number, the traversal completes, and the page
-/// is wrong. Measured on a fixture of unnormalised uniform vectors at dimension
-/// 32, **2,927 of 3,000 points could not find themselves by self query.**
+/// is wrong.
 ///
-/// # The one deliberate exception
+/// # Reconstructions
 ///
 /// `rerank::rescore_candidate` falls back to a PQ reconstruction when a record
 /// has no raw vector, and a reconstruction is the concatenation of the nearest
 /// centroid per subvector, so it is not unit length even when the vector it
-/// approximates was. Measured norms run from 0.88 at the shipped default to
-/// 0.41 at two subvectors and four bits. That is intended: the rescored score
-/// has to be the number a raw index holding that reconstruction would report,
-/// which `rerank_scores_come_from_the_raw_distances` pins. It is also why the
-/// assertion is at the seam and not here, since no tolerance separates a
-/// legitimate reconstruction from an unnormalised vector.
+/// approximates was. On a cosine index `rerank::prepare_reconstruction`
+/// normalises it before it is scored, as `add` normalises a vector, since the
+/// rescored score has to be the number a raw index holding that vector would
+/// report. `rerank_scores_come_from_the_raw_distances` pins that a rescore
+/// scores with the raw distance.
 #[derive(Default, Copy, Clone, Debug)]
 pub struct CosineDist;
 
@@ -1271,9 +1222,8 @@ impl Distance<f32> for L1Dist {
 /// Nothing orders on the sign; the graph, the exact scan and the result page
 /// all compare the values against each other.
 ///
-/// The implementation this replaced asserted that the dot product is at most
-/// one and aborted the process otherwise, which a self comparison of a
-/// normalised vector can trip by rounding. There is no assertion here.
+/// Nothing here asserts that the dot product is at most one, which a self
+/// comparison of a normalised vector can exceed by rounding.
 #[derive(Default, Copy, Clone, Debug)]
 pub struct DotDist;
 
@@ -1354,7 +1304,7 @@ impl Int8Metric {
 
 /// The distance over scalar quantized codes.
 ///
-/// The sixth implementor of `graph::Distance`, over `i8` where the four raw
+/// The sixth distance a graph is built over, over `i8` where the four raw
 /// kernels are over `f32` and `DistPQ` is over `u8`.
 ///
 /// # What it computes
@@ -1375,11 +1325,9 @@ impl Int8Metric {
 ///
 /// A cosine index encodes unit vectors, and the decoded vector is unit
 /// length only to within the rounding the codes introduce. Scoring `1 - dot`
-/// over it without correcting for that was measured at 100,000 records to
-/// cost 0.004 of recall at 10 on 100 dimensional word vectors and 0.033 on
-/// 1,536 dimensional embeddings against the same codes renormalised, because
-/// a record whose decoded length came out above one outranked its
-/// neighbours by that excess. So a cosine row is the codes followed by four
+/// over it without correcting for that lets a record whose decoded length
+/// came out above one outrank its neighbours by that excess. So a cosine row
+/// is the codes followed by four
 /// bytes holding the reciprocal of the decoded vector's length, computed
 /// once when the record is encoded, and the kernel scores
 /// `1 - dot(query, decoded) * inv_norm`, which is the cosine distance to the
@@ -1448,7 +1396,7 @@ impl Int8Dist {
     /// The norm is taken over the decoded values rather than the given
     /// ones, so it corrects exactly the length the codes decode to. A vector
     /// whose codes decode to zero gets a reciprocal of zero, which puts it
-    /// at distance one from everything, where [`cosine_normalized`] puts a
+    /// at distance one from everything, where `cosine_normalized` puts a
     /// zero vector too. Refuses a vector of the wrong width.
     pub fn encode(&self, vector: &[f32]) -> Result<Vec<i8>, String> {
         let dim = self.codec.dim();
@@ -1802,21 +1750,20 @@ mod tests {
     /// The tolerance every agreement assertion in this module uses.
     ///
     /// Two parts per million. A `f32` carries about seven decimal digits and a
-    /// 1536 term reduction over eight lanes adds roughly a further log2(1536/8)
-    /// rounding steps, so a few parts per million is the floor for any `f32`
+    /// 1536 term reduction over eight lanes adds a rounding step for every term
+    /// a lane accumulates, so a few parts per million is the floor for any `f32`
     /// kernel. It is set once and reported rather than tuned per metric, and the
     /// tests print the worst observed deviation so a regression against it is
     /// visible rather than absorbed.
     const TOLERANCE: f64 = 2e-6;
 
-    /// The kernel shape that shipped before the accumulator was widened, kept
-    /// verbatim.
+    /// The kernels with an `[f32; 8]` accumulator in place of the `f32x8`.
     ///
     /// It is the same arithmetic in the same order over the same eight lanes,
     /// written with an `[f32; 8]` accumulator instead of an `f32x8`. It exists
-    /// so the claim that the vector type changed nothing but the instruction
-    /// count can be asserted rather than argued, and so the throughput harness
-    /// can time the two against each other in one process.
+    /// so the claim that the vector type changes nothing but the instruction
+    /// count can be asserted rather than argued, and it is the scalar path
+    /// `every_kernel_path_returns_the_scalar_bits` holds every kernel path to.
     mod previous {
         use super::super::{reduce, LANES};
 
@@ -1959,7 +1906,7 @@ mod tests {
     /// The range stops at 1e15 and 1e-15 rather than at the `f32` extremes,
     /// because L2 squares its terms. Past those the squares leave the normal
     /// range and the arithmetic loses precision for a reason that has nothing to
-    /// do with the lane structure, in `DistL2` exactly as here.
+    /// do with the lane structure.
     #[test]
     fn l1_and_l2_hold_their_accuracy_across_magnitudes() {
         let mut r = rng(616);
@@ -1989,12 +1936,11 @@ mod tests {
         assert!(worst_l2 < TOLERANCE, "l2 deviated by {worst_l2:.3e}");
     }
 
-    /// The edge cases the brief names, one assertion each.
+    /// The edge cases, one assertion each.
     #[test]
     fn edge_cases() {
-        // Zero vectors. L1 and L2 are zero, dot is zero, and cosine is one
-        // rather than the zero the implementation this replaced returned. That
-        // is the departure the documentation on `cosine_normalized` records.
+        // Zero vectors. L1 and L2 are zero, dot is zero, and cosine is one,
+        // which the documentation on `cosine_normalized` records.
         for dim in DIMS {
             let z = vec![0.0f32; dim];
             assert_eq!(l1(&z, &z), 0.0);
@@ -2036,8 +1982,7 @@ mod tests {
         // reference rather than against a hand computed constant, so the
         // assertion is about the kernel and not about where `f32` overflows.
         // The large pair is chosen to keep the squares inside `f32` range, since
-        // `DistL2` overflows there too and this is a kernel replacement rather
-        // than a range extension.
+        // the kernel squares in `f32` and overflows past it.
         for (lo, hi) in [(1.0e15f32, 2.0e15f32), (1.0e-15, 2.0e-15)] {
             let a = vec![lo; 768];
             let b = vec![hi; 768];
@@ -2061,8 +2006,8 @@ mod tests {
     /// What a non-finite component does if one reaches a kernel.
     ///
     /// `add` and `search` both reject non-finite input, so this documents an
-    /// unreachable path rather than a supported one. It propagates, which is
-    /// what keeps a NaN from being reported as distance zero.
+    /// unreachable path rather than a supported one. A NaN propagates, which is
+    /// what keeps it from being reported as distance zero.
     #[test]
     fn non_finite_input_propagates() {
         let mut a = vec![0.1f32; 768];
@@ -2083,7 +2028,7 @@ mod tests {
         assert!(cosine_normalized(&t, &u).is_nan());
 
         // Infinity gives infinity for the magnitude metrics, and the cosine
-        // clamp keeps a negative infinity from becoming zero.
+        // clamp turns the negative infinity `1 - dot` gives into zero.
         a[0] = f32::INFINITY;
         assert_eq!(l1(&a, &b), f32::INFINITY);
         assert_eq!(l2(&a, &b), f32::INFINITY);
@@ -2092,11 +2037,11 @@ mod tests {
 
     /// The vector accumulator against the array accumulator, bit for bit.
     ///
-    /// This is the assertion the widened accumulator rests on. Widening the
-    /// accumulator from four lanes of a register to eight was a change of
-    /// instruction selection and not of arithmetic, so every kernel must return
-    /// the identical `f32`, not a close one. Compared as bit patterns rather
-    /// than by value, so a signed zero or a NaN payload would show.
+    /// This is the assertion the vector accumulator rests on. The two
+    /// accumulators differ in instruction selection and not in arithmetic, so
+    /// every kernel must return the identical `f32`, not a close one. Compared
+    /// as bit patterns rather than by value, so a signed zero or a NaN payload
+    /// would show.
     ///
     /// Magnitudes are swept as well as dimensions, because a packed rounding
     /// that differed from a scalar one would show at the ends of the range
@@ -2173,21 +2118,15 @@ mod tests {
     /// independently drawn candidates they always do. This pass builds the hard
     /// case deliberately, with `c` a one component perturbation of `b`, so the
     /// two candidates sit a few parts per million apart. There, asking whether
-    /// the two agree is the wrong question. Two implementations of different
-    /// precision will disagree on pairs that neither can resolve, and the
-    /// disagreement says nothing about which of them is right.
+    /// the two agree is the wrong question, since agreement says nothing about
+    /// whether either orders the pair right.
     ///
-    /// The question that decides adoption is whether either implementation
-    /// orders a pair **wrongly**, meaning against the `f64` reference over the
-    /// same inputs. A wrong order is excusable only inside the error bars. Two
+    /// The question this pass asks is whether either implementation orders a
+    /// pair **wrongly**, meaning against the `f64` reference over the same
+    /// inputs. A wrong order is excusable only inside the error bars. Two
     /// values each carrying an absolute error of at most `TOLERANCE` can swap
     /// only when the true gap between them is under twice that, so what is
     /// asserted is that no misordering happens outside it.
-    ///
-    /// This replaced a straight agreement assertion, which failed at 2 of 8,000.
-    /// Both cases were inside the error bars and in neither was either
-    /// implementation wrong, which the counters below now show rather than
-    /// assume.
     #[test]
     fn near_ties_are_never_ordered_wrongly() {
         let mut r = rng(505);
@@ -2268,17 +2207,9 @@ mod tests {
     /// metric is built on, being `f32` arithmetic and the reduction to one minus
     /// the dot product, and it cannot be removed while keeping both.
     ///
-    /// The two implementations fail differently rather than one being better.
-    /// Sweeping a perturbation down through the floor, the new one returns a
-    /// non-zero value every time and the smallest is one step, while the old one
-    /// reaches 4e-9 and then returns exact zero for the five smallest
-    /// perturbations, because its `f64` ratio rounds to one. So the old one
-    /// reports nothing where the new one reports noise.
-    ///
-    /// Neither is better at the thing that matters. The near tie pass above
-    /// measures ordering directly, and there the old implementation misorders as
-    /// many pairs as the new one and does so at a larger true gap, because it
-    /// returns `f32` whatever precision went into producing it.
+    /// Sweeping a perturbation down through the floor, this asserts that the
+    /// smallest non-zero distance `cosine_normalized` returns is at most two
+    /// `f32` steps at one.
     ///
     /// Summing squared differences and halving would resolve further, since
     /// `||a - b||^2 = 2 - 2 * dot` on unit vectors and that form does not cancel.
@@ -2395,9 +2326,8 @@ mod tests {
     ///
     /// Bit identity already implies this, since a comparison cannot separate two
     /// identical values. It is measured rather than inferred because the graph
-    /// is what the change is actually risking, and a zero here is the statement
-    /// that matters. All three spaces, since L1 and L2 are the two whose
-    /// summation order moved and so the two with anything to lose.
+    /// is what the kernels decide, and a zero here is the statement that
+    /// matters. All three spaces.
     #[test]
     fn the_two_accumulator_shapes_build_the_same_graph() {
         const N: usize = 3000;
@@ -2430,10 +2360,9 @@ mod tests {
     /// Ordering equivalence against the previous shape, counted rather than
     /// assumed.
     ///
-    /// Put to the shape this one replaced. Near ties are built deliberately,
-    /// by perturbing one component
-    /// of the second candidate, because that is where a last bit difference
-    /// would decide an order if there were one to find.
+    /// Near ties are built deliberately, by perturbing one component of the
+    /// second candidate, because that is where a last bit difference would
+    /// decide an order if there were one to find.
     #[test]
     fn ordering_matches_the_previous_shape() {
         let mut r = rng(7070);
@@ -2591,10 +2520,10 @@ mod tests {
     /// close one. Compared as bit patterns, so a signed zero or a NaN payload
     /// would show.
     ///
-    /// The grid is the one the previous kernel change used, being several
-    /// dimensions including shapes that are not a multiple of the block width,
-    /// several magnitudes, zero vectors, a lone non-zero element and non-finite
-    /// input.
+    /// The grid is the one `kernels_match_the_previous_shape_bit_for_bit` uses,
+    /// being several dimensions including shapes that are not a multiple of the
+    /// block width, several magnitudes, zero vectors, a lone non-zero element
+    /// and non-finite input.
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn the_two_paths_are_bit_identical() {
@@ -2753,8 +2682,7 @@ mod tests {
     /// The end to end statement. The level assignment is seeded through
     /// `DEFAULT_LEVEL_SEED`, insertion is sequential, and the only thing that
     /// differs between the two builds is which of the two kernels computed
-    /// every distance. All three spaces, since L1 and L2 are the two whose
-    /// values move in the last bits and so the two with anything to lose.
+    /// every distance. All three spaces.
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn the_two_paths_build_the_same_graph() {
@@ -2852,8 +2780,9 @@ mod tests {
     ///
     /// The third column is the public kernel, which on a processor with AVX is
     /// the second path reached through the dispatch, so the difference between
-    /// the second and third columns carries the cost of the feature check as
-    /// well as the gain from the wider register.
+    /// the second and third columns carries the cost of the feature check, and
+    /// the difference between the first and third carries that cost as well as
+    /// the gain from the wider register.
     #[cfg(target_arch = "x86_64")]
     #[test]
     #[ignore = "timing harness, run with --ignored --nocapture on a release build"]
@@ -3041,7 +2970,8 @@ mod tests {
     /// The codebook is installed rather than trained, and each of the two
     /// points is a centroid, so every reconstruction is exact and the test
     /// isolates the metric from every quantization error. What it pins is that
-    /// `DistPQ::eval` answers on squared L2 whatever space the index declared,
+    /// `DistPQ::eval` under `PqMetric::SquaredL2`, the metric
+    /// `PqMetric::of_space` gives `l1`, answers on squared L2 and not on L1,
     /// which is why `validate_space_supports_quantization` refuses the pair.
     #[test]
     fn the_l1_counterexample_is_ordered_by_squared_l2() {
@@ -3228,8 +3158,8 @@ mod tests {
     /// The two metrics do not induce the same order
     ///
     /// Which is why the conversion cannot be applied to a finished page. A page
-    /// ordered by squared L2 and scored by cosine would show hit two at a higher
-    /// score than hit three.
+    /// ordered by squared L2 and scored by cosine would show a hit at a higher
+    /// score than the hit after it.
     #[test]
     fn the_two_pq_metrics_rank_a_pair_in_opposite_orders() {
         let pq = uneven_codebook();
@@ -3355,8 +3285,7 @@ mod tests {
     /// A reconstruction of no length is at distance one from everything
     ///
     /// Where `cosine_normalized` puts a zero vector too. The alternative is a
-    /// division by zero, and a NaN in the neighbour selection heuristic is what
-    /// left the graph with one edge per node when this branch returned infinity.
+    /// division by zero.
     #[test]
     fn a_zero_reconstruction_is_at_cosine_distance_one() {
         let pq = Arc::new(PQ::new(4, 2, 1, 2, None));
@@ -3492,7 +3421,7 @@ mod tests {
     }
 
     /// The widths the path tests run at. Every width from 0 to 136 holds
-    /// every tail of 0 to 7 values after every count of blocks from 0 to 17,
+    /// every tail of 0 to 7 values after every count of blocks from 0 to 16,
     /// which reaches every remainder of a loop that takes 1, 2 or 4 blocks a
     /// turn, and 768 and 1,536 are widths the measured sets hold.
     fn path_widths() -> Vec<usize> {
@@ -4079,8 +4008,7 @@ mod int8_tests {
     fn an_int8_graph_is_the_raw_graph_over_its_decoded_vectors() {
         // A thousand nodes a metric rather than the three thousand the two
         // dispatch graph tests build, because this builds eight graphs on
-        // four metrics and a debug build of the scalar kernel is slow enough
-        // that three thousand cost the gate two and a half minutes.
+        // four metrics and a debug build of the scalar kernel is slow.
         const N: usize = 1000;
         const DIM: usize = 64;
         const QUERIES: usize = 200;
@@ -4208,18 +4136,15 @@ mod int8_tests {
     /// Every kernel is symmetric to the bit, so the distance between two
     /// stored vectors is the same whichever of the two is the query.
     ///
-    /// This is the property the graph rests on since it stopped holding a
-    /// distance beside every target. A distance the traversal computed from
-    /// the new point to a neighbour is filed into the neighbour's list, and
-    /// what places it there is recomputed from the neighbour to the new
-    /// point. The raw and product quantized kernels are symmetric by
-    /// construction, since a product commutes and a squared or absolute
-    /// difference is even, and the scalar cosine kernel is symmetric because
-    /// it multiplies the two stored reciprocals together before it scales the
-    /// dot. It was not while it scaled by one reciprocal and then the other,
-    /// which differed on a tenth of pairs by up to sixteen units in the last
-    /// place at eight values. Measured over random pairs at every awkward
-    /// width rather than argued, on all six kernels.
+    /// This is the property the graph rests on, since it holds no distance
+    /// beside a target. A distance the traversal computed from the new point
+    /// to a neighbour is filed into the neighbour's list, and what places it
+    /// there is recomputed from the neighbour to the new point. The raw and
+    /// product quantized kernels are symmetric by construction, since a
+    /// product commutes and a squared or absolute difference is even, and the
+    /// scalar cosine kernel is symmetric because it multiplies the two stored
+    /// reciprocals together before it scales the dot. Measured over random
+    /// pairs at every awkward width rather than argued, on all six kernels.
     #[test]
     fn every_kernel_is_symmetric_to_the_bit() {
         let mut r = rng(158);

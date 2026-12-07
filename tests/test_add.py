@@ -43,7 +43,7 @@ def test_add_format_1_single_object():
     assert records[0]["id"] == "doc1"
     assert records[0]["metadata"]["text"] == "hello"
     
-    # ✅ FIXED: Account for cosine normalization
+    # Account for cosine normalization
     assert_vectors_close(records[0]["vector"], [0.1, 0.2], space="cosine")
 
 # ------------------------------------------------------------
@@ -75,13 +75,13 @@ def test_add_format_2_list_of_objects():
     # Check first record
     doc1 = next(r for r in records if r["id"] == "doc1")
     assert doc1["metadata"]["text"] == "hello"
-    # ✅ FIXED: Account for cosine normalization
+    # Account for cosine normalization
     assert_vectors_close(doc1["vector"], [0.1, 0.2], space="cosine")
     
     # Check second record
     doc2 = next(r for r in records if r["id"] == "doc2")
     assert doc2["metadata"]["text"] == "world"
-    # ✅ FIXED: Account for cosine normalization
+    # Account for cosine normalization
     assert_vectors_close(doc2["vector"], [0.3, 0.4], space="cosine")
 
 # ------------------------------------------------------------
@@ -142,12 +142,12 @@ def test_add_format_4_list_with_numpy():
     # Check that NumPy arrays were converted properly
     doc2 = next(r for r in records if r["id"] == "doc2")
     assert doc2["metadata"]["type"] == "blog"
-    # ✅ FIXED: Account for cosine normalization
+    # Account for cosine normalization
     assert_vectors_close(doc2["vector"], [0.1, 0.2, 0.3, 0.4], space="cosine")
     
     doc3 = next(r for r in records if r["id"] == "doc3")
     assert doc3["metadata"]["type"] == "news"
-    # ✅ FIXED: Account for cosine normalization
+    # Account for cosine normalization
     assert_vectors_close(doc3["vector"], [0.5, 0.6, 0.7, 0.8], space="cosine")
 
 # ------------------------------------------------------------
@@ -170,7 +170,7 @@ def test_add_format_5_separate_arrays_numpy():
     assert add_result.is_success()
     assert add_result.vector_shape == (2, 2)
     
-    # Verify repr format matches expected (adjust for actual format)
+    # Verify repr format matches expected
     repr_str = repr(add_result)
     assert "inserted=2" in repr_str
     assert "errors=0" in repr_str
@@ -183,12 +183,12 @@ def test_add_format_5_separate_arrays_numpy():
     # Verify NumPy data was processed correctly
     doc1 = next(r for r in records if r["id"] == "doc1")
     assert doc1["metadata"]["text"] == "hello"
-    # ✅ FIXED: Account for cosine normalization
+    # Account for cosine normalization
     assert_vectors_close(doc1["vector"], [0.1, 0.2], space="cosine")
     
     doc2 = next(r for r in records if r["id"] == "doc2")
     assert doc2["metadata"]["text"] == "world"
-    # ✅ FIXED: Account for cosine normalization  
+    # Account for cosine normalization
     assert_vectors_close(doc2["vector"], [0.3, 0.4], space="cosine")
 
 # ------------------------------------------------------------
@@ -233,7 +233,7 @@ def test_mixed_format_error_handling():
     vdb = VectorDatabase()
     index = vdb.create("hnsw", dim=2, expected_size=10)
     
-    # Test Format 2 with one valid and one invalid record
+    # Test Format 2 with two valid records and one invalid record
     add_result = index.add([
         {"id": "valid1", "values": [0.1, 0.2], "metadata": {"status": "good"}},
         {"id": "invalid", "values": [0.1], "metadata": {"status": "bad"}},  # Wrong dimension
@@ -283,7 +283,7 @@ def test_overwrite_functionality():
     # Verify overwrite
     updated_records = index.get_records("doc1", return_vector=True)
     assert updated_records[0]["metadata"]["version"] == "v2"
-    # ✅ FIXED: Account for cosine normalization
+    # Account for cosine normalization
     assert_vectors_close(updated_records[0]["vector"], [0.3, 0.4], space="cosine")
 
 # ------------------------------------------------------------
@@ -295,12 +295,9 @@ def test_add_overwrite_false_existing_id_reports_an_error():
 
     index.add({"id": "doc1", "values": [0.1, 0.2], "metadata": {"version": "v1"}})
 
-    # Current behaviour, asserted rather than expected. add_single_vector does
-    # raise a ValueError naming the id, but add() catches every per record
-    # error and folds it into AddResult, so nothing reaches the caller as an
-    # exception. The expectation this violates is that a single record add
-    # which inserts nothing raises rather than returning a result object the
-    # caller has to inspect.
+    # The duplicate check refuses the record with a ValueError naming the id,
+    # but add() catches every per record error and folds it into AddResult, so
+    # nothing reaches the caller as an exception.
     result = index.add(
         {"id": "doc1", "values": [0.9, 0.9], "metadata": {"version": "v2"}},
         overwrite=False,
@@ -456,8 +453,7 @@ def test_add_result_vector_shape_counts_errors():
     """vector_shape describes the input, not what was inserted.
 
     The Rust computes it as parsed records plus parse errors, so a batch that
-    partly failed still reports its own length. Every existing assertion on
-    vector_shape is against a clean batch, where the two are the same number.
+    partly failed still reports its own length.
     """
     vdb = VectorDatabase()
     index = vdb.create("hnsw", dim=4, expected_size=10)
@@ -497,10 +493,10 @@ def test_add_result_vector_shape_counts_errors():
 def test_add_rejects_non_finite_values():
     """A NaN in the graph degrades every later query, not only its own.
 
-    The search path validated finiteness and add did not, on either NumPy
-    branch, so a NaN vector inserted with zero errors. add reports per record
-    for every other error, so it reports per record for this one too, and the
-    surrounding good records are still inserted.
+    add holds a vector to finiteness on both NumPy branches, as on the list
+    and dict paths. add reports per record for every other error, so it
+    reports per record for this one too, and the surrounding good records are
+    still inserted.
     """
     vdb = VectorDatabase()
 
@@ -536,7 +532,7 @@ def test_add_rejects_non_finite_values():
         assert index.contains("good")
         assert not index.contains("poisoned")
 
-        # The list and dict paths already validated, and still do.
+        # The list and dict paths refuse a non-finite value too.
         index = vdb.create("hnsw", dim=4, expected_size=10)
         result = index.add([
             {"id": "ok", "values": [0.1, 0.2, 0.3, 0.4]},
@@ -552,7 +548,7 @@ def test_add_rejects_non_finite_values():
 
 
 # ------------------------------------------------------------
-# Test 99: a rejected NumPy row does not burn an internal id
+# Test 99: a rejected NumPy row does not burn a generated id
 # ------------------------------------------------------------
 def test_rejected_numpy_row_keeps_generated_ids_contiguous():
     """A row that is never stored should not advance the id counter."""
@@ -579,13 +575,12 @@ def test_rejected_numpy_row_keeps_generated_ids_contiguous():
 # Test 100: a batch whose parallel arrays disagree in length raises
 # ------------------------------------------------------------
 def test_add_batch_length_disagreement_raises():
-    """Three ids and two vectors used to insert two records and drop an id.
+    """A batch whose ids and vectors differ in length raises.
 
-    add({"ids": ["c", "d", "e"], "embeddings": <two rows>}) returned
-    AddResult(inserted=2, errors=0). Nothing said the third id was gone, and
-    nothing could say which record the caller meant, so it raises rather than
-    rejecting a record. The reverse shape was worse: two ids and three vectors
-    stored the third under a generated vec_N, which no caller can look up.
+    Three ids against two vectors, or two ids against three, raise ValueError
+    naming both lengths and the short field, and nothing is inserted. Nothing
+    can say which record the caller meant, so it raises rather than rejecting
+    a record.
     """
     vdb = VectorDatabase()
 
@@ -630,7 +625,7 @@ def test_add_batch_length_disagreement_raises():
 # Test 101: the metadata arrays are held to the same length rule
 # ------------------------------------------------------------
 def test_add_batch_metadata_length_disagreement_raises():
-    """A short metadatas list silently gave the trailing records no metadata.
+    """A metadatas list whose length differs from the vectors' raises.
 
     Both spellings are checked, and 'metadata' only where 'metadatas' is
     absent, which is exactly when the parsers read it.
@@ -675,11 +670,10 @@ def test_add_batch_metadata_length_disagreement_raises():
 # Test 102: a parallel array that is not a list raises
 # ------------------------------------------------------------
 def test_add_batch_non_list_ids_raises():
-    """A tuple or an ndarray of ids was discarded whole on the NumPy branch.
+    """A tuple or an ndarray of ids raises TypeError on both branches.
 
-    parse_numpy_with_context resolved ids with cast::<PyList>().ok(), so any
-    other sequence type became None and every record took a generated id. The
-    list branch raised on the same input, so one mistake had two behaviours.
+    Only a list keeps the pairing by position, so the list branch and the NumPy
+    branch refuse any other sequence type whole, before any record takes an id.
     """
     vdb = VectorDatabase()
 
@@ -713,13 +707,13 @@ def test_a_batch_whose_ids_are_none_raises_type_error():
 
 
 # ------------------------------------------------------------
-# Test 103: agreeing lengths and the other four input shapes are unchanged
+# Test 103: agreeing lengths and the other four input shapes are left alone
 # ------------------------------------------------------------
 def test_add_batch_length_rule_leaves_valid_input_alone():
     """The rule fires only on a disagreement, and only on the batch dict.
 
     The empty case, the ordinary case and the four shapes that carry no
-    parallel arrays at all are all as they were.
+    parallel arrays at all are left alone.
     """
     vdb = VectorDatabase()
 
@@ -1190,8 +1184,7 @@ def test_add_refuses_a_vector_past_the_bound_on_its_norm(space):
 ])
 def test_a_cosine_vector_whose_squares_leave_the_float32_range_is_stored_at_unit_length(values):
     """Under cosine add() takes a vector whose squares overflow or underflow a
-    float32 and stores it at unit length in the direction it had, where it
-    was stored as the zero vector or unchanged."""
+    float32 and stores it at unit length in the direction it had."""
     index = VectorDatabase().create("hnsw", dim=4, space="cosine", expected_size=10)
     assert index.add({"id": "big", "values": values}).is_success()
     [stored] = index.get_records("big", return_vector=True)
@@ -1252,8 +1245,9 @@ def test_a_one_dimensional_array_is_read_by_its_values_whatever_its_layout(dtype
 # A record whose array holds no real numbers is refused
 # ------------------------------------------------------------
 def add_in_shape(index, shape, vector, good):
-    """Add `vector` as the record of id `x` in the shape named, between two
-    records of `good` where the shape holds more than one record."""
+    """Add `vector` in the shape named, as the record of id `x` where the shape
+    carries ids, between two records of `good` where the shape holds more than
+    one record."""
     if shape == "single object":
         return index.add({"id": "x", "values": vector})
     if shape == "list of records":

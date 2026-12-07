@@ -174,12 +174,6 @@ impl Weighting {
 
 /// Dead share of a list, in percent of its length, above which a lazy unlink
 /// rewrites the list.
-///
-/// Measured at 50,000 records on two synthetic regimes, with half the corpus
-/// removed in a shuffled order. At 25 percent the scan after half removed
-/// held to 1.2 times a compacted index's, and a removal cost 4 to 14
-/// microseconds. At 10 percent the removal cost and the scan at every removal
-/// level are what decided the figure here; see the crate's measurement record.
 pub const DEFAULT_LAZY_THRESHOLD_PERCENT: u32 = 10;
 
 /// What `remove` does to the record's postings.
@@ -554,9 +548,10 @@ impl PostingsIndex {
     /// record at, live or dead, each list in strictly increasing key order,
     /// each list's dead count is the postings on it whose position is in the
     /// dead set, the dead postings are the sum of those counts, the dead set
-    /// lies inside the records held, the length table is the record table's
-    /// length, and the slot count reaches past every record. Every write
-    /// keeps it true.
+    /// lies inside the records held and its size is the dead record count,
+    /// the live count and the live set's size are the records held and not
+    /// dead, the length table is the record table's length, and the slot
+    /// count reaches past every record. Every write keeps it true.
     pub fn keys_agree(&self) -> bool {
         let held = |key: usize| self.records.get(key).is_some_and(Slot::held);
         let mut counted_dead = 0usize;
@@ -706,10 +701,10 @@ impl PostingsIndex {
     /// keeping every live record's position, and return every buffer's spare
     /// capacity to the allocator.
     ///
-    /// What the collection's `compact` calls for a sparse space. A third of
-    /// the memory a built index holds is `Vec` slack, which the shrink
-    /// reclaims. The unit costs are timed again afterwards, since the lists
-    /// the scan reads have just changed shape.
+    /// What the collection's `compact` calls for a sparse space. A built
+    /// index holds `Vec` slack, which the shrink reclaims. The unit costs are
+    /// timed again afterwards, since the lists the scan reads have just
+    /// changed shape.
     pub fn compact(&mut self) {
         let postings_before = self.postings_total;
         let dead_before = self.dead_records;
@@ -779,7 +774,8 @@ impl PostingsIndex {
     /// list sorted since the map keeps order, and the record table, the
     /// lengths and the live set move with the records and give back what
     /// they hold past them, as a compaction gives back its slack. The slot
-    /// count is the largest internal id inserted, which nothing here moves.
+    /// count is one past the largest internal id inserted, which nothing here
+    /// moves.
     ///
     /// The close-up a collection runs is [`PostingsIndex::closed_up`] and
     /// [`PostingsIndex::swap_parts`]. This is the same pass made in place,
@@ -829,7 +825,7 @@ impl PostingsIndex {
         }
     }
 
-    /// The parts [`PostingsIndex::close_up`] leaves, built from this index
+    /// The parts `PostingsIndex::close_up` leaves, built from this index
     /// and leaving it as it is, so a search goes on reading the index while
     /// they are made.
     ///
@@ -1146,9 +1142,7 @@ impl VectorIndex<Sparse> for PostingsIndex {
     }
 
     /// Nothing to plan. A postings insert reads nothing from the index before
-    /// it writes, so the whole of it runs under the write guard, and at five
-    /// to fourteen microseconds that is a small fraction of a graph insert on
-    /// the same record.
+    /// it writes, so the whole of it runs under the write guard.
     ///
     /// Each time the live count doubles past the smallest index worth
     /// timing, the unit costs are timed again, so an index built by

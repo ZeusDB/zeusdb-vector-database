@@ -1,10 +1,11 @@
 //! The frame a whole-buffer artefact is written inside.
 //!
-//! An artefact an index holds in memory before it writes it, which is every
-//! artefact but the graph dump, goes to disk as a 64 byte header, the payload
-//! and a 16 byte trailer. The header says what the payload is, how it is
-//! encoded, how long it is, how many entries its outermost container holds
-//! and what the whole file measures, and it carries a checksum over itself.
+//! A binary artefact an index holds in memory before it writes it, which is
+//! every binary artefact but the graph dump, goes to disk as a 64 byte
+//! header, the payload and a 16 byte trailer. The header says what the
+//! payload is, how it is encoded, how long it is, how many entries its
+//! outermost container holds and what the whole file measures, and it
+//! carries a checksum over itself.
 //! The trailer carries a checksum over the payload and the magic again.
 //!
 //! # Why a frame at all
@@ -184,9 +185,9 @@ pub struct Framed<'a> {
 ///
 /// One copy of the payload. A writer that builds its payload itself avoids
 /// even that by appending it into the buffer [`begin`] returns and closing
-/// the frame with [`finish`], which is what the two artefact writers do: a
-/// second buffer for a 70 MB payload cost a save a quarter of its time in
-/// the allocation's first touch.
+/// the frame with [`finish`], so no second buffer of the payload's size is
+/// allocated, which is what the writers of `mappings.bin`, `vectors.bin`,
+/// `pq_centroids.bin`, the sparse postings and the term dictionary do.
 pub fn frame(kind: FrameKind, encoding: FrameEncoding, entries: u64, payload: &[u8]) -> Vec<u8> {
     let mut out = begin(kind, encoding, payload.len());
     out.extend_from_slice(payload);
@@ -383,7 +384,7 @@ pub mod fuzz {
         restamp_header(blob);
     }
 
-    /// splitmix64, which is what every fuzzer in the workspace draws from.
+    /// splitmix64, which the fuzzers that import this module draw from.
     pub struct Rng(pub u64);
 
     impl Rng {
@@ -433,14 +434,15 @@ pub mod fuzz {
         u64::MAX,
     ];
 
-    /// Apply up to three mutations to a valid framed artefact and repair the
-    /// frame so the payload's reader sees them. Returns whether the frame
-    /// verifies afterwards, which is what a fuzzer counts to prove its
-    /// mutations reach past the checksums.
+    /// Apply up to three mutations to a valid framed artefact and, seven
+    /// times in eight, repair the frame so the payload's reader sees them.
+    /// Returns the mutated bytes, and a fuzzer counts how many of them
+    /// verify to prove its mutations reach past the checksums.
     ///
-    /// Half the draws land inside the payload, where the counts and lengths
-    /// the artefact's reader defends itself with live. The rest land on the
-    /// header's `entries`, the frame's own fields, or the file's length.
+    /// Six draws in ten land inside the payload, where the counts and
+    /// lengths the artefact's reader defends itself with live. The rest land
+    /// on the header's `entries`, the frame's own fields, or the file's
+    /// length.
     pub fn mutate(rng: &mut Rng, base: &[u8], kind: FrameKind) -> Vec<u8> {
         let mut blob = base.to_vec();
         let ops = 1 + rng.below(3);
@@ -467,7 +469,8 @@ pub mod fuzz {
                     }
                 }
                 5 => {
-                    // Cut the file short, inside the payload or the trailer.
+                    // Cut the file to a random length up to its whole length,
+                    // which can fall in the header, the payload or the trailer.
                     let cut = rng.below(len + 1);
                     blob.truncate(cut);
                 }

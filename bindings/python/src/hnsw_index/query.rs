@@ -274,8 +274,8 @@ impl HNSWIndex {
     }
 }
 
-/// A dense arm's vector: a list of numbers or a one dimensional array of
-/// either float width.
+/// A dense arm's vector: a list of numbers or a one dimensional array of an
+/// integer or floating dtype.
 fn dense_vector(value: &Bound<PyAny>, position: usize) -> Result<Vec<f32>, PyEngineError> {
     if let Ok(array) = value.cast::<PyArray1<f32>>() {
         return Ok(super::input::c_ordered(array)?
@@ -396,7 +396,7 @@ fn parse_fusion(value: Option<&Bound<PyAny>>) -> Result<Fusion, PyEngineError> {
 }
 
 /// A page as the list of dicts Python receives, each hit carrying its id,
-/// its score, its metadata and its place on every arm's page.
+/// its score, its metadata and its place on every arm's page it appeared on.
 pub(super) fn page_to_python(
     hits: Vec<QueryHit>,
     py: Python<'_>,

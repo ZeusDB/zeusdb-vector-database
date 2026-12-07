@@ -2,16 +2,15 @@
 //!
 //! These build a graph directly rather than through an index, because what they
 //! assert is a property of the graph rather than of anything around it. Two of
-//! them, `self_query_reachability` and `layer_zero_in_degree`, hold the two
-//! defects the vendored crate had and ZeusDB patched: reverse links filed at
-//! the wrong layer, and an overflow pop that could evict a point's last inbound
-//! link. Both patches are behaviour the ZeusDB insert reproduces, so these now
-//! guard the shipped builder rather than a reference. The other five assert
-//! that a quantized graph is built on the codes at all, which no release before
-//! the symmetric distance existed managed.
+//! them, `self_query_reachability` and `layer_zero_in_degree`, guard the insert
+//! against two defects: reverse links filed at the wrong layer, and an overflow
+//! pop that evicts a point's last inbound link. Five assert that a quantized
+//! graph is built on the codes at all and searched through its query table,
+//! and `neighbour_selection_threshold_is_twice_m` holds the `ef_construction`
+//! at which the neighbour selection heuristic stops running.
 //!
-//! They have their own file because they belong to `DistPQ`, which is used
-//! beside them, rather than to any one part of the index.
+//! They have their own file because they belong to the graph rather than to
+//! any one part of the index.
 //!
 //! The graph is built through [`super::test_graph`], which is the small
 //! `cfg(test)` surface the graph module offers beside its seam. The seam takes
@@ -30,15 +29,14 @@ use std::sync::{Arc, OnceLock};
 // `search_layer` to return more than `2 * M` candidates.
 //
 // Eight bits is the setting the README recommends and it is not
-// negotiable here for speed. Six was tried, and on data with this cluster
-// structure a 64 centroid codebook is coarse enough that every record in a
-// cluster quantizes to the same codes in every subvector. Their distance is
-// then genuinely zero, the diversity heuristic ties for real, and roughly
-// 45 percent of nodes come out with one neighbour. That is the quantizer
-// being too coarse for the data rather than the defect these tests guard,
-// but it is indistinguishable from it at the assertion, so the tests run at
-// the width real indexes use. k-means over 256 centroids is what makes them
-// the slowest in the crate.
+// negotiable here for speed. On data with this cluster structure a 64
+// centroid codebook is coarse enough that every record in a cluster
+// quantizes to the same codes in every subvector. Their distance is then
+// genuinely zero and the diversity heuristic ties for real. That is the
+// quantizer being too coarse for the data rather than the defect these
+// tests guard, but it is indistinguishable from it at the assertion, so
+// the tests run at the width real indexes use. k-means over 256 centroids
+// is the expensive part of them.
 const PQ_N: usize = 1200;
 const PQ_NQ: usize = 100;
 const PQ_DIM: usize = 32;
@@ -110,12 +108,9 @@ fn build_pq_graph(pq: Arc<PQ>, codes: &[Vec<u8>]) -> TestGraph<u8, DistPQ> {
 /// sequence is identical, once with each id holding its own codes and once
 /// with every id holding a different record's codes. A graph built on real
 /// distances comes out different. A graph built on a constant comes out
-/// byte for byte identical, which is what `DistPQ::eval` produced for every
-/// release that shipped quantization: it returned infinity whenever no
-/// query table was set, and no insertion path sets one.
-///
-/// Measured on the shipped v0.4.1 code at 10,000 records, layer zero
-/// adjacency was identical for 10,000 of 10,000 nodes.
+/// byte for byte identical, which is what a `DistPQ::eval` returning
+/// infinity whenever no query table is set would build, since no insertion
+/// path sets one.
 #[test]
 fn quantized_graph_depends_on_the_data() {
     let f = fixture();
@@ -177,9 +172,7 @@ fn quantized_graph_layer_zero_out_degree() {
 }
 
 /// Quantized search has to find the right answers, not merely return the
-/// right number of them. Measured on the shipped code at this scale the
-/// graph reached 33 nodes of 1,200 and recall was under one percent, so
-/// the threshold below fails against the old behaviour by a wide margin.
+/// right number of them.
 ///
 /// The ceiling is the quantizer rather than the graph, so this asserts a
 /// floor and not equality with the raw path.
@@ -229,9 +222,8 @@ fn quantized_graph_recall_against_brute_force() {
     );
 }
 
-/// The whole graph has to be reachable, which is the property the shipped
-/// code lost most visibly. Asking for more results than the graph can reach
-/// is what exposed it: a request for 1,000 came back with 34.
+/// The whole graph has to be reachable. A request for every record comes back
+/// short where the traversal cannot reach the whole graph.
 #[test]
 fn quantized_graph_is_fully_reachable() {
     let f = fixture();
@@ -255,8 +247,8 @@ fn quantized_graph_is_fully_reachable() {
 }
 
 /// The symmetric distance must not leak into search. With a query table set
-/// the distance has to be the asymmetric one, byte for byte as before, so
-/// a quantized graph and a raw graph rank a query's own record the same way.
+/// the distance has to be the asymmetric one, byte for byte, so a quantized
+/// graph and a raw graph rank a query's own record the same way.
 #[test]
 fn quantized_search_still_uses_the_query_table() {
     let f = fixture();
@@ -314,13 +306,10 @@ fn quantized_search_still_uses_the_query_table() {
 
 /// Holds the reverse link filing the graph depends on.
 ///
-/// The crate ZeusDB was built on filed a reverse link at the inserting point's
-/// own top layer instead of at the layer being processed. Points assigned a
-/// level above zero then lost their layer-zero inbound adjacency and could
-/// become unreachable to similarity search, and at this index size roughly one
-/// to two percent of self-queries failed. ZeusDB patched that, and the insert
-/// that replaced it files reverse links the corrected way, so this now holds
-/// the shipped builder rather than a reference.
+/// The insert files a reverse link at the layer being processed rather than
+/// at the inserting point's own top layer. Filed at the top layer, points
+/// assigned a level above zero would lose their layer-zero inbound adjacency
+/// and could become unreachable to similarity search.
 ///
 /// The distance is ZeusDB's `CosineDist` and the data is unit normalised, which
 /// is what `process_vector_for_space` hands every cosine insertion and every
@@ -354,25 +343,19 @@ fn self_query_reachability() {
 
 /// Holds the guard on the layer-zero overflow pop.
 ///
-/// The crate ZeusDB was built on always discarded the farthest entry, so a
-/// point whose only inbound link happened to be that entry was left with no
-/// layer-zero in-edge and became an orphan no search could reach through the
-/// graph. The unpatched crate stranded 24 of these 5,000 points. ZeusDB
-/// patched it and the insert that replaced it carries the same guard, so this
-/// now holds the shipped builder rather than a reference.
+/// The overflow pop evicts, from the farthest entry inward, the first whose
+/// target keeps an inbound link at that layer, and the farthest only where
+/// none does. Evicting a point's only inbound link would leave it with no
+/// layer-zero in-edge, an orphan no search could reach through the graph.
 ///
 /// In-degree is counted from the adjacency lists rather than from the guard's
 /// own counters, so the assertion holds against the graph itself and stays
 /// meaningful if the counters are ever wrong.
 ///
-/// `M` is 4 rather than the shipped 16 on purpose. The layer-zero
+/// `M` is 4 rather than the default 16 or 32 on purpose. The layer-zero
 /// neighbour cap is `2 * M`, so a small `M` fills lists early and makes
 /// the overflow pop frequent, which is the only site that can strand a
-/// point. Whether the shipped `M` of 16 strands points depends on the
-/// data model rather than on index size. On uniform vectors like these
-/// it strands none up to 30,000 points, while on clustered data, 50
-/// Gaussian clusters at sigma 0.15 in 768 dimensions, it strands 6 of
-/// 10,000. A small `M` lets this uniform generator fail fast instead.
+/// point. A small `M` lets this uniform generator fail fast.
 #[test]
 fn layer_zero_in_degree() {
     const N: usize = 5000;
@@ -384,8 +367,8 @@ fn layer_zero_in_degree() {
     assert_eq!(graph.nb_points(), N);
 
     // The fixture has to reach the guard, or this asserts nothing. A small `M`
-    // fills lists early, so the pop fires far more often than once per node and
-    // the guard skips the farthest entry thousands of times.
+    // fills lists early, so the pop fires more often than once per node and
+    // the guard skips the farthest entry.
     let (overflows, saves, fallbacks) = graph.guard_stats();
     println!(
         "overflow pop over {} nodes: {} events, {} saves, {} fallbacks",
@@ -420,12 +403,12 @@ fn layer_zero_in_degree() {
 /// running, which `VectorDatabase._warn_if_selection_disabled` warns at.
 ///
 /// `select_neighbours` opens with `if candidates.len() <= nb_neighbours_asked`
-/// and, with `extend_candidates` false, copies every candidate into the
-/// neighbour list and returns from inside that branch. The budget is
-/// `2 * max_nb_connection` at layer zero. The candidate list is exactly
-/// `ef_construction` long once the graph holds more points than that, because
-/// `search_layer` pushes every point it visits into the result heap as well as
-/// the candidate heap and trims the result heap only above `ef`.
+/// and copies every candidate into the neighbour list and returns from inside
+/// that branch. The budget is `2 * max_nb_connection` at layer zero. The
+/// candidate list is exactly `ef_construction` long once the graph holds more
+/// points than that, because `search_layer` pushes every point it visits into
+/// the result heap as well as the candidate heap while the result heap holds
+/// fewer than `ef`, and trims the result heap only above `ef`.
 ///
 /// So at `ef_construction == 2 * m` every node takes exactly `2 * m`
 /// neighbours and sits at the degree cap, and one above it the heuristic runs

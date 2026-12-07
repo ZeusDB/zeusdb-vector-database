@@ -5,9 +5,9 @@
 //! directory a save writes before it is moved into place, `<name>.zdbold`
 //! holds the directory being replaced while the new one moves in,
 //! `<name>.zdbjournal` is the journal's directory of segments,
-//! `<name>.zdbwal` is the journal of format version 1 an older release
-//! wrote, and `<name>.zdblock` is the lock file. [`FsDir`] is a directory
-//! of artefacts under one path.
+//! `<name>.zdbwal` is the journal of format version 1, one file, and
+//! `<name>.zdblock` is the lock file. [`FsDir`] is a directory of artefacts
+//! under one path.
 
 use super::{
     refuses_writes, ArtefactWriter, Dir, JournalDir, JournalFile, LockFailure, LockGuard, LockMode,
@@ -22,8 +22,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{MutexGuard, PoisonError};
 use tracing::info;
 
-/// The target the records this module emits carry, being the module path
-/// the staging code had in the binding. See the crate root.
+/// The target the records this module emits carry, which is the target the
+/// index crate's persistence module names. See the crate root.
 const LOG_TARGET: &str = "zeusdb_vector_database::persistence";
 
 /// Suffix of the directory a save builds before it is moved into place.
@@ -36,9 +36,8 @@ const REPLACED_SUFFIX: &str = ".zdbold";
 /// its directory.
 pub const JOURNAL_SUFFIX: &str = ".zdbjournal";
 
-/// The suffix the journal of format version 1, one file, took beside its
-/// directory. Releases from 0.11.0 to 0.13.0 wrote it, and this build reads
-/// it to upgrade the directory.
+/// The suffix the journal of format version 1, one file, takes beside its
+/// directory. This build reads it to upgrade the directory.
 pub const LEGACY_JOURNAL_SUFFIX: &str = ".zdbwal";
 
 /// The suffix of the lock file beside a directory.
@@ -199,10 +198,7 @@ impl ArtefactWriter for FsArtefact {
 /// Every artefact goes into `<name>.zdbtmp` beside the target and the whole
 /// directory is renamed into place at the end, so a reader sees the previous
 /// index or this one and never a mixture, and a stale artefact of an earlier
-/// save cannot survive. Before staging, every artefact went straight into
-/// the target one write at a time, and a raw index saved over a quantized
-/// one left `quantization.json`, `pq_centroids.bin` and `pq_codes.bin`
-/// behind for ever.
+/// save cannot survive.
 ///
 /// # What "moves it into place" means
 ///
@@ -225,7 +221,7 @@ impl ArtefactWriter for FsArtefact {
 ///
 /// A file's sync does not make its name durable, so each directory's own
 /// entries are synced, and a sync that fails fails the commit; see
-/// [`sync_directory`]. Step 4 comes before step 5, so a power loss leaves
+/// `sync_directory`. Step 4 comes before step 5, so a power loss leaves
 /// the new directory or the whole previous one.
 ///
 /// Steps 2 and 3 are each atomic on both platforms. Between them the target
@@ -250,11 +246,13 @@ impl ArtefactWriter for FsArtefact {
 ///
 /// # What a killed process leaves
 ///
-/// A leftover `<name>.zdbtmp` from a save that died before the move, and a
-/// leftover `<name>.zdbold` from one that died inside the window.
-/// [`Storage::stage`] deals with both before it stages. Neither is inside the
-/// index directory, so a load reads neither, but for a load that may not
-/// write, which reads `<name>.zdbold` where no index directory stands.
+/// A leftover `<name>.zdbtmp` from a save that died before the move, a
+/// leftover `<name>.zdbold` from one that died inside the window, and a
+/// `<name>.zdbold` beside the target from one that died after step 3 and
+/// before step 5 ended. [`Storage::stage`] deals with all three before it
+/// stages. None is inside the index directory, so a load reads none, but for
+/// a load that may not write, which reads `<name>.zdbold` where no index
+/// directory stands.
 ///
 /// # The journal
 ///
@@ -436,7 +434,7 @@ impl Storage for FsStorage {
     /// The target is read through its link where it is one, so a link to an
     /// index directory is an index directory. A folder is an index directory
     /// where its `manifest.json` is one a save writes; see
-    /// [`written_by_a_save`].
+    /// `written_by_a_save`.
     fn foreign_target(&self) -> Option<String> {
         let metadata = fs::metadata(&self.target).ok()?;
         if !metadata.is_dir() {
@@ -1900,7 +1898,7 @@ mod tests {
     }
 
     /// The probe makes and removes the staging directory, and removes one an
-    /// interrupted save left, so it leaves the folder as it found it.
+    /// interrupted save left, so it leaves no staging directory behind.
     #[test]
     fn the_write_probe_leaves_the_folder_as_it_found_it() {
         let tmp = tempfile::tempdir().unwrap();

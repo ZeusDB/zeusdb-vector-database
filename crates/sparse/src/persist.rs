@@ -1,9 +1,10 @@
 //! The one artefact, live records only, ids kept.
 //!
 //! The payload carries every live record's id and vector in id order, so a
-//! restore replays it through `insert` and the lists come back sorted without
-//! a sort. Dead records and their postings are not written, which is why a
-//! restored index is compact whatever the policy the saved one ran under.
+//! restore replays it through `insert_record` and the lists come back sorted
+//! without a sort. Dead records and their postings are not written, which is
+//! why a restored index is compact whatever the policy the saved one ran
+//! under.
 //!
 //! # Layout
 //!
@@ -23,8 +24,8 @@
 //!
 //! # What bounds each length
 //!
-//! `slots` is held to the largest internal id the collection holds, which
-//! the collection reads from its own mappings, plus one. `live` is held to
+//! `slots` is held to the last internal id the collection issued, which the
+//! collection reads from its `config.json`, plus one. `live` is held to
 //! `slots` and to the payload's length at eight bytes a record, and to the
 //! frame's `entries`. Each `nnz` is held to what is left of the payload at
 //! eight bytes a nonzero. Each `id` is held below `slots` and above the one
@@ -152,8 +153,8 @@ pub(crate) fn restore(
 /// [`Error::SparseRecordUnmapped`], with the space left for the caller to
 /// name. A record the forward arena's ceiling refuses is refused as
 /// [`Error::SparseForwardFull`], with the space left to name as well.
-/// Nothing is sized from the slot count, which is the largest id and not a
-/// count of records.
+/// Nothing is sized from the slot count, which is one past the largest id and
+/// not a count of records.
 pub(crate) fn decode(
     bytes: &[u8],
     config: &SparseConfig,
@@ -725,9 +726,9 @@ mod tests {
     /// at the position the mappings give its id, to the same bytes again.
     /// A save made once the newest record with a sparse half is gone records
     /// a slot count past every id the mappings hold, and reads back under the
-    /// last id the collection issued. The refusals are the ones a space keyed
-    /// by internal id met: a slot count past the bound, and a record whose id
-    /// the mappings do not hold, named once the payload is read whole.
+    /// last id the collection issued. The refusals are a slot count past the
+    /// bound, and a record whose id the mappings do not hold, named once the
+    /// payload is read whole.
     #[test]
     fn a_space_at_dense_positions_writes_and_reads_the_bytes_ids_write() {
         let far = |k: u32| 3 + k * 1_009;

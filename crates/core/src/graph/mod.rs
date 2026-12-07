@@ -1,46 +1,33 @@
 //! The boundary between the index and the graph it is built on.
 //!
 //! Everything the index does to the graph goes through [`VectorGraph`], and
-//! everything the graph hands back arrives as a [`GraphHit`], so the crate's
-//! own types stop here rather than travelling into `hnsw_index.rs`.
+//! every hit a search hands back arrives as a [`GraphHit`], so the graph's
+//! structure, its vector store and its level generator stop here rather than
+//! travelling into the index.
 //!
-//! The on-disk format is [`dump`], which is ZeusDB's own. The vendored crate's
-//! two file dump is no longer written or read.
+//! The on-disk format is [`dump`], which is ZeusDB's own.
 //!
 //! # The graph is ZeusDB's own
 //!
 //! Every variant holds a [`mutable::MutableGraph`] with a
 //! [`levels::LevelGenerator`] beside it. The structure, the traversal, the
 //! insert, the level stream, the distance trait and the dump are all in this
-//! module, and nothing outside the crate is involved in any of them. The
-//! vendored graph crate the first six releases were built on is gone, source
-//! and dependency both.
+//! module.
 //!
 //! # What the seam does not cover
 //!
 //! One thing cannot be hidden, because ZeusDB implements it rather than calling
 //! it. [`Distance`] is the trait `CosineDist`, `L1Dist`, `L2Dist`, `DotDist`,
 //! `DistPQ` and `Int8Dist` implement, and a trait has to be nameable where the
-//! implementation is written. It is declared here so `distance.rs` and
-//! `hnsw_index.rs` import it from the seam and the set of implementors stays
-//! countable from one line.
+//! implementation is written. It is declared here so `distance.rs` imports it
+//! from the seam and the set of implementors stays countable from one line.
 //!
-//! # The distance types are no longer pinned to their modules
+//! # The distance types are not pinned to their modules
 //!
-//! `Hnsw::file_dump` wrote `std::any::type_name::<D>()` into the dump header
-//! and the loader compared the saved string against the same call. `type_name`
-//! is the full module path of the declaration, so moving `CosineDist`,
-//! `L1Dist`, `L2Dist` or `DistPQ` to another module changed what a save wrote
-//! and stopped every previously saved index from loading. That is why `DistPQ`
-//! was declared in `hnsw_index` and the three raw distances in `distance.rs`,
-//! even though the graph is what uses them.
-//!
-//! ZeusDB's header carries a [`dump::GraphKind`] discriminant instead, which is
-//! a number ZeusDB chose rather than a fact about where a type is declared. The
-//! four types can now be moved, renamed or replaced without a saved index
-//! becoming unreadable. `DistPQ` has been, and now sits in `distance.rs` with
-//! the other four, which is what removed this module's dependency on
-//! `hnsw_index`.
+//! The dump header carries a [`dump::GraphKind`] discriminant, which is a
+//! number ZeusDB chose rather than a fact about where a type is declared, so a
+//! distance type can be moved, renamed or replaced without a saved index
+//! becoming unreadable.
 
 // `levels: Mutex<LevelGenerator>` is not a field of the index, so it is
 // outside the registry in `zeusdb_vector_hnsw::locks` and outside the order it
@@ -121,13 +108,11 @@ use traverse::LAYERS;
 /// declared here rather than in `distance.rs` because the graph is what calls
 /// it and `distance.rs` is one of the modules that implements it.
 ///
-/// The implementors are `CosineDist`, `L2Dist`, `L1Dist`, `DotDist`, `DistPQ`
-/// and `Int8Dist`, all six in `distance.rs`. Every one imports the name from this
-/// module, so the set is countable from the `use` sites of this line.
-///
-/// The shape is the one the trait it replaced had, unchanged, because changing
-/// it would have been a second edit landing at the same time as the deletion
-/// and there is nothing wrong with it.
+/// The shipped implementors are `CosineDist`, `L2Dist`, `L1Dist`, `DotDist`,
+/// `DistPQ` and `Int8Dist`, and the kernel path scorers `CosineOn`, `L2On`,
+/// `L1On` and `DotOn`, all in `distance.rs`, and a borrowed distance, below.
+/// Every one in `distance.rs` imports the name from this module, so the set is
+/// countable from the `use` sites of this line.
 pub trait Distance<T> {
     /// The distance from `va` to `vb`. Both slices are the graph's width.
     fn eval(&self, va: &[T], vb: &[T]) -> f32;
@@ -199,38 +184,30 @@ macro_rules! on_kernel_path {
 /// the check computes and a square root would only add error to it.
 ///
 /// The residual a correct normalisation leaves is the whole of what this has to
-/// absorb. `Space::normalize_vector` divides by an `f32` norm accumulated in
-/// `f32`, and the worst `|sum(x * x) - 1|` that leaves, measured over the real
-/// 128, 768 and 1,536 dimensional sets and over adversarial input of four
-/// thousand values spanning eight orders of magnitude, is 3.576e-7, which is
-/// three `f32` steps at one. This is 1e-3, so it sits about 2,800 times above
-/// the worst residual observed and about 20 times below what a vector whose
-/// norm is wrong by one percent would produce. Nothing legitimate lands between
-/// those.
+/// absorb. `normalize_vector` divides by a norm accumulated in `f32`, or in
+/// `f64` where the `f32` sum is not a normal number, so the residual is
+/// rounding alone. This is 1e-3, about 20 times below what a vector whose norm
+/// is wrong by one percent would produce.
 ///
 /// Both uses sit inside `assert_unit_for_cosine`'s `cfg(debug_assertions)`
 /// block, so a release build reads this constant nowhere and `dead_code` fires
-/// on it. That warning was the only one a release build of this crate emitted.
-/// The allow is conditioned the same way the uses are, so a debug build still
-/// reports it if the assertion is ever deleted.
+/// on it. The allow is conditioned the same way the uses are, so a debug build
+/// still reports it if the assertion is ever deleted.
 #[cfg_attr(not(debug_assertions), allow(dead_code))]
 const COSINE_UNIT_TOLERANCE: f32 = 1e-3;
 
 /// Assert, in debug builds only, that a vector reaching a cosine graph is unit
 /// length.
 ///
-/// The check belongs here rather than in [`Distance::eval`] for two reasons.
-/// The seam sees a vector once per insertion and once per search where the
-/// kernel sees it several thousand times per search, so this costs one pass
-/// over the vector where the kernel would cost one per evaluation. And
-/// `rerank::rescore_candidate` hands `CosineDist` a PQ reconstruction, which is
-/// deliberately not unit length, so a kernel level assertion could not be
-/// written without a tolerance loose enough to admit an unnormalised vector.
+/// The check belongs here rather than in [`Distance::eval`] because the seam
+/// sees a vector once per insertion and once per search where the kernel sees
+/// it several thousand times per search, so this costs one pass over the
+/// vector where the kernel would cost one per evaluation.
 ///
 /// A zero vector passes. `normalize_vector` returns it unchanged, since there
 /// is nothing to divide by, and `CosineDist` scores it one against everything,
-/// which the departure recorded on that type describes. It is a vector of no
-/// direction rather than a violated precondition.
+/// being `1 - dot` with a dot of zero. It is a vector of no direction rather
+/// than a violated precondition.
 ///
 /// **This compiles to nothing in release.** The body is behind
 /// `cfg(debug_assertions)` rather than inside `debug_assert!`, so the sum is
@@ -258,11 +235,9 @@ fn assert_unit_for_cosine(_vector: &[f32], _site: &str) {
 
 /// One result of a graph traversal, in ZeusDB's own terms.
 ///
-/// The vendored `Neighbour` carries a third field, `p_id`, which locates the
-/// point inside the layer structure. No ZeusDB caller reads it. Every search
-/// path takes the record's position, resolves it through the id store, and
-/// takes the distance as the score when no rerank is in play, so those two
-/// fields are what the seam carries and nothing else.
+/// Every search path takes the record's position, resolves it through the id
+/// store, and takes the distance as the score when no rerank is in play, so
+/// those two fields are what the seam carries and nothing else.
 #[derive(Debug, Clone, Copy)]
 pub struct GraphHit {
     /// The position of the record the node holds, which the id store
@@ -377,9 +352,7 @@ where
     /// recorded.
     ///
     /// The generator is seeded at `DEFAULT_LEVEL_SEED`, so a loaded index that
-    /// keeps inserting starts the level stream over. That is what
-    /// `Hnsw::from_loaded_points` does through `new_with_absolute_scale`, so it
-    /// is the behaviour this restores rather than a new one.
+    /// keeps inserting starts the level stream over.
     fn restored(loaded: (MutableGraph<T, D>, VectorStore<T>)) -> Self {
         let (graph, store) = loaded;
         let scale = graph.level_scale();
@@ -483,8 +456,9 @@ where
 // The variants carry `Backend`, which is `pub(crate)`. A caller outside the
 // crate can bind one by matching a variant and can do nothing with it, since
 // every method on it is crate-private, so the type stays crate-private rather
-// than widening for an interface nothing outside uses. The binding never
-// matches a variant; it goes through the methods below.
+// than widening for an interface nothing outside uses. The index in
+// `zeusdb_vector_hnsw` never matches a variant; it goes through the methods
+// below.
 #[allow(private_interfaces)]
 pub enum VectorGraph {
     // Raw vector variants
@@ -503,10 +477,8 @@ pub enum VectorGraph {
     /// One variant for all four spaces rather than one per space, because
     /// the metric travels inside [`Int8Dist`] and nothing outside it has to
     /// match on the space: the dump header takes its kind from the metric
-    /// through [`VectorGraph::kind`] and the loader hands the metric back
-    /// through [`restore_int8_graph`]. The product quantized graphs carry
-    /// one variant per space because their first dump format pinned each to
-    /// a type name, which this one never did.
+    /// through `VectorGraph::kind` and the loader hands the metric back
+    /// through [`restore_int8_graph`].
     ///
     /// It keeps no raw side store. A record is one code and nothing else,
     /// which is what makes the memory case: the store holds a quarter of
@@ -545,7 +517,7 @@ impl CodeScores<'_> {
 
 /// One record on its way into the graph, in whichever form that graph holds.
 ///
-/// The six variants split two ways at once, by distance and by element type,
+/// The eight variants split two ways at once, by distance and by element type,
 /// and only the second decides what an insertion carries. Naming the payload
 /// rather than writing one method per element type means the mismatch between a
 /// raw record and a quantized graph is stated once per phase instead of four
@@ -728,9 +700,7 @@ impl VectorGraph {
             "cosine" => quantized!(CosinePQ, PqMetric::Cosine),
             "l2" => quantized!(L2PQ, PqMetric::SquaredL2),
             // Unreachable. `validate_space_supports_quantization` refuses the
-            // pair at create() and at load, and records the L1 tables and the
-            // k-medians codebook that were measured before keeping it refused.
-            // Squared L2 is what it was built with while the pair was served.
+            // pair at create() and at load.
             "l1" => quantized!(L1PQ, PqMetric::SquaredL2),
             // "dot" is not here and cannot reach here. The same function
             // refuses that pair at both doors and records the measurement
@@ -797,21 +767,22 @@ impl VectorGraph {
         ))
     }
 
-    /// Search the graph, admitting only the internal ids the filter accepts.
+    /// Search the graph, admitting only the nodes whose record position the
+    /// filter accepts.
     ///
     /// The filter runs inside the traversal, before the fixed `top_k` cut, so a
     /// node the caller rejects routes the search but never consumes a result
     /// slot. Removal and overwrite both leave a node behind that no longer
     /// resolves to a record, and without the filter each such node inside a
-    /// query's `top_k` costs one result. Passing `None` restores the previous
-    /// unfiltered behaviour.
+    /// query's `top_k` costs one result. Passing `None` runs the search with no
+    /// filter.
     ///
     /// It is taken by generic reference rather than as a trait object so the
     /// closure the caller passes is monomorphised into the traversal.
     ///
     /// A search under a predicate runs the traversal with the size test, and
     /// a search with none runs it without, as `traverse::search_layer` sets
-    /// out. Each is an instance of [`Self::search_with`].
+    /// out. Each is an instance of `Self::search_with`.
     pub fn search<F>(
         &self,
         query: &[f32],
@@ -922,21 +893,18 @@ impl VectorGraph {
         }
     }
 
-    /// Bytes the graph asks the allocator for.
+    /// Bytes the adjacency, the levels, the origin ids and the position each
+    /// node files its record at ask for, with no vector counted.
     ///
     /// Exact rather than sampled. Every buffer the structure holds has a known
     /// capacity and there is no per node or per edge allocation to estimate, so
     /// this is arithmetic over the capacities rather than a measurement over a
-    /// sample of the points. The figure it replaced had to sample, because the
-    /// vendored structure allocated six blocks per point and the adjacency count
-    /// is a property of the data rather than of `m`. What the figure now covers
-    /// is on `MutableGraph::memory_bytes`.
+    /// sample of the points. What the figure covers is on
+    /// `MutableGraph::memory_bytes`.
     ///
     /// It is a request count and not a commitment. The allocator's headers, its
     /// rounding and its fragmentation sit outside it, and a process holding this
     /// graph commits more than this names.
-    /// Bytes the adjacency, the levels, the origin ids and their inverse ask
-    /// for, with no vector counted.
     pub fn links_memory_bytes(&self) -> usize {
         match self {
             VectorGraph::Cosine(b) => b.graph.memory_bytes(),
@@ -1322,15 +1290,17 @@ impl VectorGraph {
     /// nanoseconds, as the median of `rounds` rounds of `evaluations`
     /// evaluations between stored points.
     ///
-    /// What a search costs is a number of these, so an index prices a
-    /// search by multiplying a count by this figure. It is measured rather
-    /// than tabulated because it moves with the machine and the build, and
-    /// it is never persisted for the same reason. `None` where the store
-    /// holds fewer than two points, in which case the caller falls back to
-    /// its compiled-in floor.
+    /// What an exact scan costs is a number of these, so an index prices a
+    /// scan by multiplying the records it scores by this figure. It is measured
+    /// rather than tabulated because it moves with the machine and the build,
+    /// and it is never persisted for the same reason. `None` where the store
+    /// holds fewer than two points, in which case the caller falls back to its
+    /// compiled-in floor.
     ///
-    /// A quantized graph evaluates against a table computed for one query of
-    /// zeros, which costs the same table reads a real query does.
+    /// A product quantized graph evaluates against a table computed for one
+    /// query of zeros, which costs the same table reads a real query does. A
+    /// scalar quantized graph evaluates against the decoded row of the point a
+    /// raw graph takes as its query.
     pub fn time_distance_ns(
         &self,
         evaluations: usize,
@@ -1343,12 +1313,9 @@ impl VectorGraph {
         // prime from an offset that moves with the round, so a round touches
         // records the last one did not and the figure is what the kernel
         // costs over memory rather than over a line the last evaluation
-        // left in cache. Measured at width 1,536 over 50,000 points, a
-        // sequential walk priced the exact scan at 1.8 to 2.4 times its
-        // measured cost between 250 and 1,000 admitted and this walk at 1.2
-        // to 1.8; at width 100 the two agree within 30 percent. Timed against
-        // one of the graph's own points as the query, where a query vector
-        // is a stored point's twin in every way the kernel can see.
+        // left in cache. Timed against one of the graph's own points as the
+        // query, where a query vector is a stored point's twin in every way
+        // the kernel can see.
         fn time<T, D: Distance<T>>(
             dist: &D,
             store: &VectorStore<T>,
@@ -1428,13 +1395,10 @@ impl VectorGraph {
     ///
     /// What a traversal costs is not what a distance evaluation costs
     /// multiplied by a count. A traversal's time is the memory it touches,
-    /// being the neighbour lists and the vectors of nodes scattered across
-    /// the store, where a kernel timed in a loop runs from cache. Measured
-    /// at width 100 over 50,000 points, a search at `ef` 200 took as long as
-    /// eleven thousand kernel evaluations and visited about a thousand
-    /// nodes. So an index prices a traversal from this figure and a scan
-    /// from [`VectorGraph::time_distance_ns`]. `None` where the graph holds
-    /// fewer than two points.
+    /// being the neighbour lists as well as the vectors of nodes scattered
+    /// across the store. So an index prices a traversal from this figure and
+    /// a scan from [`VectorGraph::time_distance_ns`]. `None` where the graph
+    /// holds fewer than two points.
     ///
     /// The query is the midpoint of two points scattered across the store,
     /// normalised on a cosine graph, rather than a stored point itself, so
@@ -1533,10 +1497,8 @@ impl VectorGraph {
     /// `Vec::with_capacity` that cannot be served aborts the process rather
     /// than unwinding, so a declaration of 100 million records at dimension
     /// 1,536 asks a raw store for 614 GB and takes the interpreter with it. No
-    /// exception can be raised after that. The graph's own arenas have been
-    /// held to a byte budget since they started reserving a vector per declared
-    /// record; the side store a quantized graph opens was reserved from the
-    /// declaration directly and was not.
+    /// exception can be raised after that. The graph's own arenas are held to
+    /// the same byte budget.
     pub fn reserved_raw_records(dim: usize, expected_size: usize) -> usize {
         let per_record = dim.saturating_mul(std::mem::size_of::<f32>()).max(1);
         expected_size.min((mutable::RESERVE_BYTES / per_record).max(1))
@@ -1545,18 +1507,14 @@ impl VectorGraph {
     /// Open a raw side store on a quantized graph, sized for `records`.
     ///
     /// A raw graph refuses, because its own store already is the raw vectors
-    /// and a second one would be the duplication this replaced.
+    /// and a second one would hold them twice.
     pub fn open_raw_store(&mut self, dim: usize, records: usize) -> Result<(), String> {
-        // The one construction site of a store that does not clamp its width,
-        // because the two graph constructors do and this takes the index's
-        // declared dimension instead. That dimension is validated where an
-        // index is created and is not validated where one is loaded, so a
-        // config.json naming a zero reaches here rather than being stopped
-        // earlier. Every such directory is refused before this by the checks
-        // that compare the dump header and the codebook against the declared
-        // dimension, so this is the belt rather than the braces, and it is
-        // here because a refusal costs nothing and a store of no width can
-        // address no node.
+        // A store built here takes the index's declared dimension rather than
+        // a width the graph constructors clamp. That dimension is validated
+        // where an index is created and where one is loaded, so a zero does
+        // not reach here from either, and this refusal is the belt rather
+        // than the braces: a refusal costs nothing and a store of no width
+        // can address no node.
         if dim == 0 {
             return Err("a raw store holds vectors of at least one value".to_string());
         }
@@ -1799,9 +1757,8 @@ impl VectorGraph {
     ///
     /// No shipped path calls this. Every graph draws from `DEFAULT_LEVEL_SEED`,
     /// which is what makes a build a function of its data and its parameters
-    /// alone. It exists under `cfg(test)` so that the capability the vendored
-    /// `Hnsw::set_level_seed` carried is still reachable where a test needs two
-    /// graphs drawn from one chosen stream.
+    /// alone. It exists under `cfg(test)` for a test that needs two graphs
+    /// drawn from one chosen stream.
     #[cfg(test)]
     pub(crate) fn set_level_seed(&mut self, seed: u64) {
         let reseed = |levels: &Mutex<LevelGenerator>| {
@@ -2288,7 +2245,7 @@ where
 /// fails are what the caller rebuilds from.
 ///
 /// A restored graph draws levels at the scale the dump recorded, if the index
-/// goes on inserting. See [`Backend::restored`].
+/// goes on inserting. See `Backend::restored`.
 ///
 /// The dump is the artefact `name` in `dir`.
 #[allow(clippy::too_many_arguments)]

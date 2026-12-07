@@ -27,7 +27,8 @@
 //! returns under a test by internal id that the model answers, read through
 //! the nodes' origin ids. After every save the artefacts list the model's
 //! records in increasing internal id, the graph dump holds each record's row
-//! once, a load answers the same, and a second save writes the same bytes.
+//! once, a load answers the same, and a second save writes the same bytes,
+//! the sparse postings aside where the load restores a lower slot count.
 //! After a recovery from a checkpoint and a journal, the recovered collection
 //! holds the holes the model replays and answers and saves what the live one
 //! does. After every compaction, rebuild and load, every per-record structure
@@ -722,8 +723,8 @@ fn check_traversals(collection: &Collection, model: &Model, probe: &Probe, step:
 }
 
 /// Every page a collection answers through its public calls: the
-/// unfiltered and each filtered dense search, and the sparse arm under each
-/// filter and scope.
+/// unfiltered and each filtered dense search, and the sparse arm and, where
+/// the run declares a text space, the text arm under each filter and scope.
 fn pages(collection: &Collection, probe: &Probe) -> Vec<Page> {
     let mut out = Vec::new();
     let params = || collection.search_params(K, Some(EF), false, None).unwrap();
@@ -1247,8 +1248,8 @@ fn saved_files(dir: &Path) -> BTreeMap<String, Vec<u8>> {
 // THE SEQUENCE
 // ============================================================================
 
-/// One run's state: the collection, the model, and the names a new record
-/// takes.
+/// One run's state beside its collection: the model, and the names a new
+/// record takes.
 struct Run {
     kind: Kind,
     /// The dense space's metric.
@@ -1268,7 +1269,7 @@ struct Run {
     close_ups_before: usize,
     /// The close-ups on removal the recoveries replayed.
     replayed: usize,
-    /// The journals that churned.
+    /// The churns the run has made with a journal attached.
     journal_churns: usize,
 }
 
@@ -1347,8 +1348,8 @@ impl Run {
     }
 
     /// Add one record with a sparse half, which takes the next internal id
-    /// and so makes the slot count one a load restores, where there is room
-    /// for it.
+    /// and so makes the slot count one a load restores, removing a held
+    /// record first where the model holds the most a sequence holds.
     fn hold_slot_count(&mut self, collection: &Collection) {
         if self.model.len() == MOST {
             let name = self.held_names(1).pop().unwrap();
@@ -1636,8 +1637,8 @@ impl Run {
     }
 
     /// One write, chosen by weight, applied to the collection and the model.
-    /// Returns what it was, and whether every structure's extent is then the
-    /// records held.
+    /// Returns what it was, and, where every structure's extent is then the
+    /// records held, whether the graph's nodes are held to them as well.
     fn write(&mut self, collection: &Collection, journaled: bool) -> (&'static str, Option<bool>) {
         let untrained = self.kind != Kind::Raw && !collection.is_quantized();
         let insert_weight = if untrained { 55 } else { 30 };

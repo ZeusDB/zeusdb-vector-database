@@ -113,7 +113,8 @@ fn a_search_through_stranded_nodes_returns_the_live_records_nearest_the_query() 
         // Every kind scores a record as the scan does: a raw and a scalar
         // graph with the scan's kernel, a product quantized graph keeping raw
         // vectors by reranking its page against them, and one keeping codes
-        // alone with the kernel its scan takes, so every page is the scan's.
+        // alone with the kernel its scan takes, so every page the index
+        // scores rather than traverses is the scan's.
         let queries: Vec<Vec<f32>> = live
             .iter()
             .map(|&i| collection.process_vector_for_space(vectors[i].clone()))

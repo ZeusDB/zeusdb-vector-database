@@ -4,10 +4,15 @@
 //! Nothing here kills a process; that is `crash_tests`. What is here is the
 //! rest of the contract a caller acts on: that the interval policy's thread
 //! lives exactly as long as the collection and does nothing while the
-//! journal is clean, that a failed commit is withdrawn from the journal and
-//! refuses everything after it until a checkpoint commits, which alone
-//! clears a failed sync of that thread, and that a recovery takes the
-//! tokenizer a text layer was declared with.
+//! journal is clean, that a failed commit is withdrawn from the journal or,
+//! where neither an abort nor a cut back lands, named in its refusal as one
+//! whose records may come back after a crash, and refuses everything after
+//! it until a checkpoint commits, which alone clears a failed sync of that
+//! thread, that a checkpoint needs a journal and its status names the
+//! sequence the directory in place holds, that a load that would checkpoint
+//! past an abort opens read only where a sparse space's name leads outside
+//! the directory, and that a recovery takes the tokenizer a text layer was
+//! declared with.
 //!
 //! A device fault cannot be produced on demand, so a failure is injected
 //! through a journal directory that fails a chosen write, sync or cut; see
@@ -969,8 +974,9 @@ fn a_checkpoint_whose_save_fails_names_the_sequence_the_directory_holds() {
 }
 
 /// `checkpoint` is a save into the journal's own directory, and needs one.
-/// The status reports the journal's directory, the operation records a
-/// replay would apply, the bytes of every segment and the segments.
+/// The status reports the journal's directory, its policy, the sequence the
+/// checkpoint holds, the last sequence handed to the journal, the operation
+/// records a replay would apply, the bytes of every segment and the segments.
 #[test]
 fn checkpoint_writes_to_the_journals_own_directory_and_needs_one() {
     let plain = Collection::build(declaration(), None);

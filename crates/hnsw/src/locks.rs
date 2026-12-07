@@ -23,11 +23,11 @@
 //! `debug_assertions`, the tracked types are `#[repr(transparent)]` over the
 //! standard ones there, the guards have no `Drop` of their own, and every
 //! registry call is behind `#[cfg(debug_assertions)]`.
-//! [`tests::a_tracked_lock_is_the_size_of_the_lock_it_wraps`] asserts the
-//! sizes, and it is the one test here that is not itself gated on
-//! `debug_assertions`, so it runs on a release build too. The three assertion
-//! messages below are absent from a release artefact, so the whole body is gone
-//! rather than merely unreachable.
+//! `tests::a_tracked_lock_is_the_size_of_the_lock_it_wraps` asserts the
+//! sizes, and it is not gated on `debug_assertions`, so it runs on a release
+//! build too. The two assertion messages below, and the names they print,
+//! are absent from a release artefact, so the whole body is gone rather than
+//! merely unreachable.
 //!
 //! In debug, one byte and its padding per lock, one thread local access, a
 //! scan of at most a few dozen entries and a push per acquisition, against a
@@ -35,7 +35,7 @@
 //!
 //! # Why the rank is a field and not a const generic
 //!
-//! It was a const generic, which put the rank in the type beside the field's
+//! A const generic would put the rank in the type beside the field's
 //! declaration and cost no memory at all. A collection holding several spaces
 //! cannot do that, because every space's index guard sits at the same place
 //! in the order relative to the collection's own locks and at a different
@@ -48,9 +48,9 @@
 //!
 //! `clippy.toml` disallows `std::sync::RwLock` and `std::sync::Mutex` by name,
 //! and the lint gate runs `-D warnings`, so a bare lock anywhere in the crate
-//! fails the build. The two modules that legitimately hold one, `pq` and
-//! `graph`, carry a module level allow that says why. This file carries one
-//! because it is where the wrapping happens.
+//! fails the build. `flusher` here, and `pq` and `graph` in zeusdb-vector-core,
+//! legitimately hold one and carry a module level allow that says why. This
+//! file carries one because it is where the wrapping happens.
 //!
 //! # What it tracks
 //!
@@ -70,7 +70,7 @@ use std::sync::{LockResult, Mutex, PoisonError, RwLock};
 /// The declared acquisition order, as a rank per lock.
 ///
 /// **Ascending is earlier.** A thread may take a lock only when every lock it
-/// already holds ranks strictly below it, so the numbers here are the order
+/// already holds has a smaller rank, so the numbers here are the order
 /// `Collection` documents in prose, written down once in a form the
 /// build can check.
 ///
@@ -88,31 +88,31 @@ use std::sync::{LockResult, Mutex, PoisonError, RwLock};
 ///
 /// The spaces sit in one block between the record set and the storage maps,
 /// each at a stride of two ranks, so a search over several spaces takes every
-/// space's guards after the reverse map and before the metadata, which is the
+/// space's guards after the id store and before the metadata, which is the
 /// shape a search over one space already has. A space's position in the block
 /// is its position in the collection's declaration, and two spaces' guards are
 /// therefore ordered against each other, which is what lets the registry see
 /// an inversion between them.
 ///
 /// Each space's `rerank_calibration` and `training_completed_at`, and the
-/// collection's `created_at`, are the leaves. The prose says they are never
-/// held together with any other guard, which is stronger than a rank can
-/// express, so they take the bottom ranks: anything may be held while one of
-/// them is taken, and none of them may be held while anything else is. That is
-/// the weaker half of the claim, and it is the half a rank can state without
-/// inventing a rule the code has not agreed to. The journal sink is the
-/// last leaf, below them all, because it is taken under `writers` on the
-/// mutation paths and under the dictionary's guard for an interning.
+/// collection's `created_at`, are leaves. The prose says they are never held
+/// together with any other guard, which is stronger than a rank can express,
+/// so they rank below every guard that is not a leaf: any such guard may be
+/// held while one of them is taken, and none may be taken while one of them
+/// is held. That is the weaker half of the claim, and it is the half a rank
+/// can state without inventing a rule the code has not agreed to. The other
+/// leaves rank below them, in this order: `generated_ids`, the journal sink,
+/// which is taken under `writers` on the mutation paths and under the
+/// dictionary's guard for an interning, `journal_sequence` and `lineage`.
 pub mod order {
     /// The mutation lock, taken by a Python entry point before any guard.
     pub const WRITERS: u8 = 0;
-    /// The id store, being the record set and the live set. It used to be
-    /// two ranks, the forward map and the reverse map, and a search took
-    /// both; the store is one structure and one guard.
+    /// The id store, being the record set and the live set, one structure
+    /// under one guard.
     pub const IDS: u8 = 1;
 
-    /// Spaces a collection may hold. Each takes two ranks in the block below
-    /// and two among the leaves.
+    /// Spaces the order has ranks for, at least as many as a collection may
+    /// hold. Each takes two ranks in the block below and two among the leaves.
     pub const MAX_SPACES: usize = 4;
     const SPACE_BASE: u8 = 2;
     const SPACE_STRIDE: u8 = 2;
@@ -128,7 +128,8 @@ pub mod order {
         SPACE_BASE + (space as u8) * SPACE_STRIDE
     }
 
-    /// The guard over a dense space's code store, taken after its index.
+    /// The guard over a dense space's code store or a sparse space's term
+    /// dictionary, taken after its index.
     pub const fn space_codes(space: usize) -> u8 {
         space_index(space) + 1
     }
@@ -153,7 +154,8 @@ pub mod order {
         LEAF_BASE + (space as u8) * 2
     }
 
-    /// A leaf. When the dense space at `space` fitted its codebook.
+    /// A leaf. When the dense space at `space` fitted its codebook or its
+    /// scales.
     pub const fn space_trained_at(space: usize) -> u8 {
         space_calibration(space) + 1
     }
@@ -162,14 +164,14 @@ pub mod order {
     const AFTER_LEAVES: u8 = LEAF_BASE + (MAX_SPACES as u8) * 2;
     /// A leaf.
     pub const CREATED_AT: u8 = AFTER_LEAVES;
-    /// A leaf, taken by `generate_id` and `follow_generated_id` and held
-    /// across nothing.
+    /// A leaf, taken by `generate_id`, `follow_generated_id`, `generated_ids`
+    /// and `set_generated_ids`, and held across nothing.
     pub const GENERATED_IDS: u8 = AFTER_LEAVES + 1;
-    /// A leaf below every other rank. The sink a mutation hands its record
-    /// to, taken with `writers` held and nothing else on the mutation paths
-    /// and with the text layer's dictionary guard held for an interning, so
-    /// any guard may be held while it is taken and none may be taken under
-    /// it.
+    /// A leaf below every rank but `JOURNAL_SEQUENCE` and `LINEAGE`. The sink
+    /// a mutation hands its record to, taken with `writers` held and nothing
+    /// else on the mutation paths and with the text layer's dictionary guard
+    /// held for an interning, so any guard but those two may be held while it
+    /// is taken, and none but those two may be taken under it.
     pub const JOURNAL: u8 = AFTER_LEAVES + 2;
     /// A leaf. The sequence the checkpoint in the collection's directory
     /// holds, written by a checkpoint under `writers` and read by the save
@@ -399,7 +401,7 @@ fn waits(name: &str, wait: Wait) {
 /// The standard lock's own acquisition through `$take`, being `read`,
 /// `write` or `lock`. In the tests alone it tries `$try` first, and where
 /// another thread holds the lock it calls this thread's wait hook before it
-/// waits and once it has taken the lock; see [`WAIT_HOOK`]. Every other
+/// waits and once it has taken the lock; see `WAIT_HOOK`. Every other
 /// build compiles the acquisition as written.
 #[cfg(not(test))]
 macro_rules! acquire {
@@ -598,7 +600,7 @@ impl<T> MutexAt<T> {
 /// identical.
 macro_rules! guard {
     ($name:ident, $inner:ident) => {
-        /// A guard that pops its lock's rank off the held set when it is
+        /// A guard that removes its lock's rank from the held set when it is
         /// dropped.
         ///
         /// In release it is a `#[repr(transparent)]` wrapper with no `Drop` of
@@ -903,8 +905,8 @@ mod tests {
             assert_eq!(held_now(), vec!["ids", "columns"]);
         }
         assert!(held_now().is_empty());
-        // And the same pair again, so a release really did happen rather than
-        // the first block merely ending.
+        // And the first lock again, so a release really did happen rather
+        // than the first block merely ending.
         let _again = ids.read().unwrap();
         assert_eq!(held_now(), vec!["ids"]);
     }

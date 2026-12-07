@@ -1,20 +1,11 @@
 //! A column per declared filterable field, and the bitmap a filter selects
 //! into.
 //!
-//! # What this replaces
-//!
-//! A filtered search used to answer "which records match" by walking
-//! `vector_metadata`, which was then a `HashMap<String, HashMap<String, Value>>`.
-//! That walk cost about 250 nanoseconds a record, so a filter matching ten
-//! records over 100,000 cost 26 to 39 milliseconds where an unfiltered search
-//! cost 0.3 to 1.2. The walk is 73 to 100 percent of a filtered search, and a
-//! column per field was measured walking 224 times faster.
-//!
 //! A column here is addressed by position, so the same bitmap answers both
 //! paths a filtered search can take. The exact scan reads the set bits and
 //! scores those records. The graph traversal tests one bit per node it reaches,
-//! in place of the node, id store, `vector_metadata`, field lookup chain that
-//! measured at 154 nanoseconds a probe on that map.
+//! in place of reading the record's metadata from `vector_metadata` and
+//! finding the field in it.
 //!
 //! # Every operator is served, because the leaf is the same function
 //!
@@ -124,9 +115,9 @@ enum Column {
     /// High cardinality. One value a record, which is a second copy of that
     /// value, the first being the one `vector_metadata` holds.
     ///
-    /// Measured smaller and faster than a dictionary once nearly every record
-    /// holds a distinct value, because there the dictionary holds one entry per
-    /// record as well as one code per record and its lookup table holds a third.
+    /// Smaller than a dictionary once nearly every record holds a distinct
+    /// value, because there the dictionary holds one entry per record as well
+    /// as one code per record and its lookup table holds a third.
     Plain { values: Vec<Option<Value>> },
 }
 
@@ -262,7 +253,7 @@ impl Column {
         }
     }
 
-    /// The codes or the values [`Column::close_up`] leaves, built from this
+    /// The codes or the values `Column::close_up` leaves, built from this
     /// column and leaving it as it is: the slot at `old_of_new[k]` copied to
     /// `k`, in a vector that keeps what the column's holds, or the records
     /// or `reserved` slots where that is less. A plain column's values are
@@ -546,39 +537,15 @@ fn value_payload(value: &Value) -> usize {
 
 /// How much of the corpus a bound has to remove before it is worth reporting.
 ///
-/// # Why a bound that reads fewer records can still be slower
-///
-/// The walk iterates `vector_metadata` in its own layout and reads each entry
-/// where it lies. A caller reading a bound takes a slot and reads that slot's
-/// entry, so it pays the bitmap walk and an access pattern the layout has
-/// nothing to do with. Measured at 100,000 records on sift-128, when the
-/// store was a hash map keyed by external id and a bound cost two hash
-/// lookups a candidate, the walk cost 0.345 microseconds a record and the
-/// bounded read 0.4 to 1.1 a candidate.
-///
-/// A bound holding four fifths of the corpus therefore reads a fifth fewer
-/// records at up to three times the cost each. Measured, a mixed filter whose
-/// bound held 80,000 of 100,000 records cost 4.12 milliseconds through the
-/// bound against 3.66 through the walk, which is 12 percent worse.
-///
-/// # Why one third
-///
-/// The upper end of that per-record ratio is 3.1, so a bound that removes two
-/// thirds of the corpus breaks even in the worst case measured and wins in
-/// every other. The filters this actually pays for are far below the line,
-/// their bounds holding 1 to 20,000 records out of 100,000.
-///
-/// Between one third and the whole corpus the two are within a factor the
-/// machine's own load moves them by. Two runs of the same cell put a bound of
-/// half the corpus at 0.9 and 1.7 times the walk, so no direction is claimed
-/// there and no bound is reported, which leaves those filters costing exactly
-/// what they cost before.
+/// A bound is reported only where it holds at most a third of the live
+/// records, and a caller reading one pays the bitmap walk on top of reading
+/// each candidate's metadata. A larger bound is reported as none, and the
+/// caller walks every record's metadata.
 ///
 /// # What it costs to decide
 ///
 /// One pass of each declared column the filter names, thrown away where the
-/// bound turns out not to pay. That is about 4 bytes a record a column, which
-/// at 100,000 records is a tenth of a millisecond against a walk of 30.
+/// bound turns out not to pay. That is about 4 bytes a record a column.
 const BOUND_PAYS_BELOW: usize = 3;
 
 /// Whether reading the bound beats walking the metadata store. See
@@ -596,7 +563,7 @@ fn bound_pays(candidates: usize, live: usize) -> bool {
 /// A filter every field of which is declared is answered outright. A filter
 /// naming one field with no column is answered as far as the declared ones
 /// reach, which for a conjunction is a candidate set the caller narrows and for
-/// a disjunction is usually nothing at all. See [`ColumnStore::bound`] for
+/// a disjunction is usually nothing at all. See `ColumnStore::bound` for
 /// which shapes yield which.
 pub enum Selection<'f> {
     /// Exactly the records the filter matches. Nothing else has to be read.
@@ -606,7 +573,7 @@ pub enum Selection<'f> {
     /// judges the whole filter on it, which is the same work the walk does over
     /// fewer records. **At most a third of the store**, since a bound that
     /// removes less than that is reported as `Whole` instead; see
-    /// [`BOUND_PAYS_BELOW`].
+    /// `BOUND_PAYS_BELOW`.
     Narrowed(Bitmap, &'f str),
     /// The declared fields bound nothing, so the caller reads every record.
     /// Carries the first field with no column, for the warning.
@@ -616,7 +583,7 @@ pub enum Selection<'f> {
 /// A matching set bracketed from both sides.
 ///
 /// `Exact` is the two sides having met, which is every node of a fully declared
-/// tree, and it is kept as its own arm so that such a tree allocates one bitmap
+/// tree, and it is kept as its own arm so that such a tree carries one bitmap
 /// per node rather than two.
 enum Bounds {
     Exact(Bitmap),
@@ -712,19 +679,19 @@ impl Bounds {
 /// Every declared field's column, and which slots hold a record.
 ///
 /// A store with no declared fields is what an index created without
-/// `indexed_fields` carries and what every directory saved before this existed
-/// loads as. It answers [`ColumnStore::select`] with the first field the filter
-/// names, so every caller falls back to the metadata walk and the index behaves
-/// exactly as it did.
+/// `indexed_fields` carries and what a directory whose `config.json` declares
+/// no indexed field loads as. It answers [`ColumnStore::select`] with the
+/// first field the filter names, so every caller falls back to the metadata
+/// walk.
 pub struct ColumnStore {
     names: Vec<String>,
     columns: Vec<Column>,
     index_of: HashMap<String, usize>,
     /// One bit per position, set while a record occupies the slot.
     ///
-    /// It exists for `$not`, which is the only shape that has to name the
-    /// records a filter does not select. Every other bitmap is a subset of this
-    /// one by construction.
+    /// `$not`, a presence test, an empty `$and` and a field with no column are
+    /// answered within it. Every other bitmap is a subset of this one by
+    /// construction.
     live: Bitmap,
     /// Highest position written since the last close-up plus one, which is
     /// how far any walk goes.
@@ -840,7 +807,7 @@ impl ColumnStore {
         self.slots = old_of_new.len();
     }
 
-    /// The parts [`ColumnStore::close_up`] leaves, built from this store
+    /// The parts `ColumnStore::close_up` leaves, built from this store
     /// and leaving it as it is, so a reader goes on reading the store while
     /// they are made: every column's codes or values with the record at
     /// `old_of_new[k]` at `k`, the live set as the positions below the
@@ -929,8 +896,10 @@ impl ColumnStore {
     /// would compute an empty upper bound and drop every record. It is also
     /// what makes a filter carrying no field leaf at all behave: `{}` compiles
     /// to an empty conjunction, which holds for every record, and an empty
-    /// store has no records to hold it, so answering it here returned no
-    /// results for `search(filter={})` and gave `remove_where` nothing to
+    /// store has no records to hold it, so answering it here would return no
+    /// results for `search(filter={})`. The name is what the tree carries, or
+    /// the empty string where it names no field, which the warning already
+    /// declines to print on an index with no declaration.
     /// refuse. The name is what the tree carries, or the empty string where it
     /// names no field, which the warning already declines to print on an index
     /// with no declaration.
@@ -1004,10 +973,9 @@ impl ColumnStore {
     ///
     /// # What it costs
     ///
-    /// A fully declared tree never leaves the `Exact` arm, so it allocates one
-    /// bitmap per node exactly as it did before this existed. A tree with an
-    /// undeclared leaf carries two bitmaps from that leaf upwards, which at
-    /// 100,000 records is 12.5 kilobytes each.
+    /// A fully declared tree never leaves the `Exact` arm, so it carries one
+    /// bitmap per node. A tree with an undeclared leaf carries two bitmaps from
+    /// that leaf upwards, which at 100,000 records is 12.5 kilobytes each.
     fn bound(&self, filter: &Filter) -> Bounds {
         match filter {
             Filter::Field { name, test } => match self.index_of.get(name) {
@@ -1104,8 +1072,8 @@ impl ColumnStore {
         out
     }
 
-    /// **The invariant that ties a column to a record**, asserted by every path
-    /// that writes one.
+    /// **The invariant that ties a column to a record**, asserted by every
+    /// insertion and every metadata update.
     ///
     /// A record at position `slot` occupies the slot, and every declared
     /// field reads back the value `vector_metadata` holds for that record, with
@@ -1115,15 +1083,13 @@ impl ColumnStore {
     ///
     /// **True for a store with no declaration, whatever the slot.** Such a
     /// store holds nothing and tracks nothing, so there is nothing to be out of
-    /// step with. Requiring the live bit here instead is what the first version
-    /// of this did, and it fired on the first debug build against every index
-    /// created without `indexed_fields`, which is most of them.
+    /// step with. Requiring the live bit here instead would fail the assertion
+    /// on every index created without `indexed_fields`.
     ///
     /// Compiled in every profile and called from every one, because
     /// `debug_assert!` type checks its expression in a release build even
     /// though it does not run it. The attribute is conditioned the same way the
-    /// call is, so a debug build still reports it if the assertion is ever
-    /// deleted.
+    /// call is.
     #[cfg_attr(not(debug_assertions), allow(dead_code))]
     pub fn agrees_with<M: FieldLookup + ?Sized>(&self, slot: usize, metadata: &M) -> bool {
         if self.names.is_empty() {
@@ -1581,8 +1547,7 @@ mod tests {
         assert_eq!(selected(&store, &filter), Vec::<usize>::new());
     }
 
-    /// A conjunction of undeclared leaves bounds nothing, which is what the
-    /// index did before any of this existed.
+    /// A conjunction of undeclared leaves bounds nothing.
     #[test]
     fn a_conjunction_of_undeclared_leaves_bounds_nothing() {
         let (store, _) = mixed();

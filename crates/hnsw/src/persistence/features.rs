@@ -357,8 +357,7 @@ mod tests {
 
     /// A record listing `probe` as `read_only` is read as the feature's own
     /// by a table that knows it, as a read-only feature by this build's
-    /// table, and refused by name by a table that does not read the mark,
-    /// which is the rule a build before the mark follows.
+    /// table, and refused by name by a table that does not read the mark.
     #[test]
     fn the_read_only_mark_is_read_by_the_table_that_reads_it() {
         let listed = record(&[("identity", "compatible"), ("probe", "read_only")]);

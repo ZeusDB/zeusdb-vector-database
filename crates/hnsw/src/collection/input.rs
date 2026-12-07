@@ -1,11 +1,12 @@
 //! What a vector becomes once it is out of Python.
 //!
 //! The binding turns five input shapes into records and three into query
-//! vectors, and what it hands over is owned Rust. The two rules that apply
-//! after that are here: how a vector is processed for the space it will be
-//! stored in, and how a query is checked before it is processed the same way.
-//! Both are the space's, because both depend on the metric and the width, and
-//! the collection delegates to them for the binding's sake.
+//! vectors, and what it hands over is owned Rust. The three rules that apply
+//! after that are here: how a record's vector is screened, how a vector is
+//! processed for the space it will be stored in, and how a query is checked
+//! before it is processed the same way. All three are the space's, because
+//! each depends on the metric or the width, and the collection delegates to
+//! them for the binding's sake.
 //!
 //! The parsing itself stays in the binding, in `hnsw_index/input.rs`. This is
 //! the engine's half of that module and its records keep that module's target.
@@ -57,9 +58,6 @@ impl DenseSpace {
     pub(super) fn process_vector_for_space(&self, vector: Vec<f32>) -> Vec<f32> {
         match self.metric.to_lowercase().as_str() {
             "cosine" => self.normalize_vector(vector),
-            // Future extensions:
-            // "l2" => self.preprocess_l2(vector),
-            // "l1" => self.preprocess_l1(vector),
             _ => vector,
         }
     }

@@ -20,8 +20,8 @@
 //! A test that holds a write between two of its steps arms a pause at one of
 //! these points instead, under the `pause-points` feature and in this crate's
 //! own tests, and `at` holds the armed thread there before it reads whether
-//! the process is armed to abort; see `panic_point`. A build without the
-//! feature compiles none of it.
+//! the process is armed to abort; see `panic_point`. Every other build
+//! compiles none of it.
 //!
 //! # Why the points are an enum
 //!
@@ -45,7 +45,8 @@
 /// fails and one only in an overwrite, two in a roll by size, ten inside a
 /// checkpoint, five inside a backup, four inside the upgrade of a journal of
 /// format version 1, three inside a repair, one with the lock held, and one
-/// inside the close-up on removal, each named for the step it follows.
+/// inside the close-up on removal, each named for the step it follows,
+/// precedes or falls inside.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
 pub enum KillPoint {

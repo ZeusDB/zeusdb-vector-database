@@ -37,8 +37,7 @@ impl Exception {
     /// The class's name, as Python spells it.
     ///
     /// A `PyErr` displays as `<class>: <message>`, and the per record messages
-    /// `add` collects were built from that display, so they carry the class
-    /// name and keep carrying it.
+    /// `add` collects carry the class name in the same form.
     pub fn name(self) -> &'static str {
         match self {
             Exception::Value => "ValueError",
@@ -258,7 +257,7 @@ pub enum Error {
     AdoptRawFailed(String),
     /// A vector could not be quantized
     QuantizeFailed(String),
-    /// A failure reported by the graph or the quantizer, verbatim
+    /// A failure carried as its message alone, verbatim
     Engine(String),
 
     // ------------------------------------------------------------------
@@ -280,9 +279,9 @@ pub enum Error {
         expected: &'static str,
         got: &'static str,
     },
-    /// An insert under an internal id the index already holds
+    /// An insert at a position the index already holds
     RecordAlreadyHeld { id: u32 },
-    /// A removal of an internal id the index does not hold
+    /// A removal at a position the index does not hold
     RecordNotHeld { id: u32 },
     /// A sparse vector whose two slices differ in length
     SparseVectorShape { dims: usize, values: usize },
@@ -354,7 +353,7 @@ pub enum Error {
     LogDirEmpty,
 
     // ------------------------------------------------------------------
-    // The graph rebuild at load
+    // The graph rebuild at load, and the graph dump a save writes
     // ------------------------------------------------------------------
     /// A record of the wrong width reached the rebuild
     RebuildRefusedDimension {
@@ -617,8 +616,7 @@ pub enum Error {
 
     // ------------------------------------------------------------------
     // The journal of segments and the lock. Appended after every variant
-    // above, and none wider than the widest above, so the type's size and
-    // the tags of the variants above stay as they were.
+    // above, and none wider than the widest above.
     // ------------------------------------------------------------------
     /// The journal's segments do not form one history: out of order, a gap,
     /// an overlap, an empty segment that is not the last, or a framing
@@ -725,8 +723,8 @@ pub enum Error {
         cause: String,
         stopped: bool,
     },
-    /// An insert under an internal id the index holds as removed, which it
-    /// holds until a compaction or a close-up drops the removed records
+    /// An insert at a position the index holds as removed, which it holds
+    /// until a compaction or a close-up drops the removed records
     RecordRemoved { id: u32 },
     /// A count or a size a call takes, given below zero
     ArgumentNegative { name: &'static str, value: i64 },

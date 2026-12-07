@@ -1,9 +1,9 @@
 //! A collection holding a dense space and a sparse space at once.
 //!
-//! What the binding cannot reach yet, exercised here: a record that fills
-//! both spaces, a sparse search under the collection's own admit sets, a
-//! removal that leaves both, a compaction that reclaims the sparse space's
-//! dead postings, and the refusals at the doors.
+//! Exercised here: a record that fills both spaces, a sparse search under
+//! the collection's own admit sets, a removal that leaves both, a compaction
+//! that reclaims the sparse space's dead postings, and the refusals at the
+//! doors.
 
 use std::collections::HashMap;
 
@@ -129,7 +129,7 @@ fn a_collection_holds_both_arms_and_answers_each() {
         .unwrap();
     assert!(page.is_empty());
 
-    // A short page, since one record shares the query's only term.
+    // A short page, since two records share the query's only term.
     let rare = SparseVector {
         dims: vec![7],
         values: vec![1.0],

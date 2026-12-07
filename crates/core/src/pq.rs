@@ -12,21 +12,20 @@ use std::sync::RwLock;
 
 /// Seed driving every draw training makes.
 ///
-/// Training used to draw from the thread generator, which is seeded from OS
-/// entropy, so two trainings of one data set produced two codebooks, two sets
-/// of codes, two graphs and two rerank calibrations. A fixed seed makes the
-/// codebook a function of the training data alone, the same way
-/// `DEFAULT_LEVEL_SEED` in the vendored graph crate fixes level assignment
-/// and `TRAINING_SAMPLE_SEED` in `collection::training` fixes the sample order.
+/// A fixed seed makes the codebook a function of the training data alone, so
+/// two trainings of one data set produce one codebook, the same way
+/// `DEFAULT_LEVEL_SEED` in `graph::levels` fixes level assignment and
+/// `TRAINING_SAMPLE_SEED` in `collection::training` fixes the sample order.
 ///
-/// The k-means of each subvector runs on its own rayon worker, so one shared
-/// generator would hand out draws in thread arrival order and reintroduce the
+/// The k-means of each subvector runs on a rayon worker, so one shared
+/// generator would hand out draws in thread arrival order, which is the
 /// nondeterminism the seed exists to remove. Each subvector therefore derives
 /// its own stream as `PQ_TRAINING_SEED ^ (s + 1)`, which no scheduling order
-/// can perturb, and the sampling shuffle in `train` takes the base stream.
+/// can perturb, and the sampling shuffle in `fit` takes the base stream.
 /// `seed_from_u64` expands the value through PCG32, so the nearby seeds
 /// produce unrelated streams. The generator itself is named in `crate::rng`
-/// rather than taken from `StdRng`, so a `rand` release cannot move a codebook.
+/// rather than taken from `StdRng`, so a `rand` release cannot move a codebook
+/// by replacing `StdRng`.
 const PQ_TRAINING_SEED: u64 = 0x5A_EE_5D_B0_5E_ED_57_02;
 
 // The quantizer fits made on this thread, by `PQ::fit` and `Int8Codec::fit`,
@@ -68,11 +67,9 @@ struct Derived {
     /// Only the strict upper triangle is held. The distance from centroid `i`
     /// to centroid `j` equals the distance from `j` to `i`, so a full square
     /// stores every value twice, and the diagonal is zero because a centroid is
-    /// at distance zero from itself. That takes the table from
-    /// `subvectors * k * k` entries to `subvectors * k * (k - 1) / 2`, which is
-    /// 2.00 MiB down to 0.996 MiB at the default eight subvectors of eight
-    /// bits and 24.0 MiB down to 12.0 MiB at 96 subvectors. The values are
-    /// unchanged, so the graph and the recall are unchanged with them.
+    /// at distance zero from itself. The table holds
+    /// `subvectors * k * (k - 1) / 2` entries, which is 0.996 MiB at eight
+    /// subvectors of eight bits and 12.0 MiB at 96 subvectors.
     ///
     /// Flat, one plane of `k * (k - 1) / 2` entries per subvector, the pair
     /// `(i, j)` with `i < j` at `s * plane + sdc_offset(k, i, j)`. Written in
@@ -95,17 +92,16 @@ struct Derived {
 /// Product Quantization implementation for vector compression
 pub struct PQ {
     /// The five scalars below are written once, by `PQ::new`, and read
-    /// everywhere. They were `pub` on a struct whose interior state was already
-    /// behind accessors, so the type asked a reader to hold two rules at once
-    /// about what may be touched. They are private now and each has an accessor
-    /// of its own name.
+    /// everywhere. `dim`, `subvectors` and `bits` are private and each has an
+    /// accessor of its own name. `training_size` and `max_training_vectors`
+    /// are public fields with no accessor.
     dim: usize,
     subvectors: usize,
     bits: usize,
     pub training_size: usize,
     pub max_training_vectors: Option<usize>,
 
-    /// Centroids: [subvector_idx][centroid_idx][dimension_within_subvector]
+    /// Centroids: `[subvector_idx][centroid_idx][dimension_within_subvector]`
     ///
     /// Thread-safe storage for concurrent access during search. Private, and
     /// reached from outside this module only through `with_centroids`, so the
@@ -162,7 +158,6 @@ impl PQ {
         }
     }
 
-    /// Check if PQ has been trained
     /// Values in a vector this quantizer encodes.
     pub fn dim(&self) -> usize {
         self.dim
@@ -201,11 +196,11 @@ impl PQ {
 
     /// Serve the codebook to a caller that must not own the guard
     ///
-    /// The save writes the codebook to pq_centroids.bin and used to take this
-    /// lock itself, which put the guard's lifetime in the storage layer and
-    /// held it across the file write. The closure receives a borrow and returns
-    /// whatever it built from it, so the codebook is not copied and the lock is
-    /// released the moment the closure returns.
+    /// The save builds the bytes of pq_centroids.bin through this and writes
+    /// the file after the closure returns, so the guard is not held across the
+    /// file write. The closure receives a borrow and returns whatever it built
+    /// from it, so the codebook is not copied and the lock is released the
+    /// moment the closure returns.
     pub fn with_centroids<R>(&self, f: impl FnOnce(&Vec<Vec<Vec<f32>>>) -> R) -> R {
         f(&self.centroids.read().unwrap())
     }
@@ -410,9 +405,6 @@ impl PQ {
     }
 
     /// The squared reconstruction norm a code implies, given the table
-    ///
-    /// Split out because `symmetric_cosine_distance` needs it twice under one
-    /// guard.
     #[inline]
     fn norm_sum(norms: &[f32], k: usize, codes: &[u8]) -> f32 {
         if norms.is_empty() {
@@ -433,14 +425,11 @@ impl PQ {
     ///
     /// Returns zero when no codebook has been installed. Nothing can hold a
     /// code before then, so the case is unreachable through the index, and zero
-    /// keeps the value finite rather than reintroducing the infinity that
-    /// collapsed neighbour selection.
+    /// keeps the value finite.
     ///
     /// The table holds the strict upper triangle, so the two codes are ordered
     /// before the lookup and an equal pair is answered as zero without reading
-    /// anything. Measured against the full square, this is 22.1 ns against
-    /// 15.6 ns for one eight subvector distance in isolation, and 7.2 percent
-    /// on the whole graph build at 10,000 records of 64 dimensions.
+    /// anything.
     pub fn symmetric_distance(&self, a: &[u8], b: &[u8]) -> f32 {
         let derived = self.derived.read().unwrap();
         Self::sdc_sum(&derived.sdc, self.num_centroids, a, b)
@@ -464,13 +453,12 @@ impl PQ {
     ///
     /// No third table and no reconstruction. It costs one norm lookup per
     /// subvector per code on top of the symmetric lookup the squared L2 branch
-    /// already does, and two square roots per call.
+    /// already does, and one square root per call.
     ///
     /// **A reconstruction of length zero is at distance one from everything.**
     /// It has no direction, which is where `cosine_normalized` puts a zero
-    /// vector too, and it keeps the value finite rather than returning the
-    /// infinity that once collapsed neighbour selection. The same answer covers
-    /// the unreachable state where no codebook has been installed.
+    /// vector too, and it keeps the value finite. The same answer covers the
+    /// unreachable state where no codebook has been installed.
     pub fn symmetric_cosine_distance(&self, a: &[u8], b: &[u8]) -> f32 {
         let derived = self.derived.read().unwrap();
         let k = self.num_centroids;
@@ -479,8 +467,8 @@ impl PQ {
         }
         // One walk of the codes rather than three. The three lookups a
         // subvector needs are made together, so the loop is entered once and
-        // the two norm reads land in a 48 KiB table while the symmetric read
-        // walks a table three orders of magnitude larger.
+        // the two norm reads land in a table of `k` entries a subvector while
+        // the symmetric read walks one of `k * (k - 1) / 2` a subvector.
         let plane = Self::sdc_plane(k);
         let (mut n_a, mut n_b, mut sdc) = (0.0f32, 0.0f32, 0.0f32);
         for (s, (&code_a, &code_b)) in a.iter().zip(b.iter()).enumerate() {
@@ -519,8 +507,7 @@ impl PQ {
 
     /// The symmetric table sum for a pair of codes, given the table
     ///
-    /// The body of [`Self::symmetric_distance`] with the guard lifted out, so
-    /// the cosine branch reads both tables under one guard rather than two.
+    /// The body of [`Self::symmetric_distance`] with the guard lifted out.
     #[inline]
     fn sdc_sum(table: &[f32], k: usize, a: &[u8], b: &[u8]) -> f32 {
         if table.is_empty() {
@@ -583,15 +570,15 @@ impl PQ {
     /// tables it implies, and mark the quantizer trained. Nothing reads the
     /// tables before the flag is set, so the graph never sees a half-built
     /// one. Refused, leaving the quantizer as it was, for a codebook of
-    /// another shape.
+    /// another shape or one whose tables hold a value that is not finite.
     pub fn install(&self, centroids: Vec<Vec<Vec<f32>>>) -> Result<(), String> {
         self.set_centroids(centroids)?;
         self.set_trained(true);
         Ok(())
     }
 
-    /// Fit a codebook to `vectors` by k-means, one subvector at a time on
-    /// streams of their own, and return it without installing it. The
+    /// Fit a codebook to `vectors` by k-means, every subvector in parallel on
+    /// a stream of its own, and return it without installing it. The
     /// codebook is a function of the vectors alone, see `PQ_TRAINING_SEED`.
     pub fn fit(&self, vectors: &[Vec<f32>]) -> Result<Vec<Vec<Vec<f32>>>, String> {
         #[cfg(any(test, feature = "test-support"))]
@@ -762,7 +749,7 @@ impl PQ {
         Ok(codes)
     }
 
-    /// Reconstruct a vector from PQ codes (for debugging/verification)
+    /// Reconstruct a vector from PQ codes
     pub fn reconstruct(&self, codes: &[u8]) -> Result<Vec<f32>, String> {
         if !self.is_trained() {
             return Err("PQ must be trained before reconstruction".to_string());
@@ -884,13 +871,6 @@ impl PQ {
         Ok(lut)
     }
 
-    // `adc_distance` used to sit here. It was reachable only from this file's
-    // own unit test, and it rooted the sum that the live `DistPQ::eval` returns
-    // unrooted, so the two disagreed by a square root. A second implementation
-    // of a distance, unused and on a different scale from the one that runs, is
-    // how the graph came to be built on infinity. It is gone rather than
-    // corrected, since `DistPQ::eval` is the implementation.
-
     /// Get memory usage statistics
     pub fn get_memory_stats(&self) -> (f64, usize) {
         let total_centroids = self.subvectors * self.num_centroids;
@@ -901,7 +881,6 @@ impl PQ {
     }
 
     /// Get training statistics and information
-    /// Comprehensive training info method - kept for debugging, testing, and future API consistency
     #[allow(dead_code)]
     pub fn get_training_info(&self) -> std::collections::HashMap<String, String> {
         let mut info = std::collections::HashMap::new();
@@ -1047,7 +1026,8 @@ impl PQ {
             }
 
             if total_distance == 0.0 {
-                // All points are identical, just pick randomly
+                // Every point is at distance zero from a centroid already
+                // chosen, so pick randomly
                 let idx = rng.random_range(0..data.len());
                 centroids.push(data[idx].clone());
             } else {
@@ -1211,7 +1191,7 @@ mod tests {
     /// far end of its own subvector's plane and must not spill into the next
     /// one. The last entry of a plane is the pair `(k - 2, k - 1)`, which is
     /// what `254` against `255` reaches below. Eight bits is the only setting
-    /// where that boundary exists, and the graph tests run at six.
+    /// where that boundary exists.
     #[test]
     fn test_sdc_indexing_over_the_full_code_range() {
         // Two subvectors so a spill across the plane boundary would show, and
@@ -1228,8 +1208,7 @@ mod tests {
         let vectors: Vec<Vec<f32>> = (0..300).map(|_| (0..4).map(|_| next()).collect()).collect();
         pq.train(&vectors).unwrap();
 
-        // 2 * 32,640 * 4 = 261,120 bytes, against 2 * 65,536 * 4 = 524,288 for
-        // the full square the table used to hold.
+        // 2 * 32,640 * 4 = 261,120 bytes.
         assert_eq!(pq.sdc_memory_bytes(), 2 * (256 * 255 / 2) * 4);
         assert_eq!(PQ::sdc_plane(256), 32_640);
 
@@ -1309,9 +1288,8 @@ mod tests {
             .collect()
     }
 
-    /// Two trainings of one data set produce one codebook. This is the
-    /// regression test for the unseeded generator the trainer used to draw
-    /// from, and it failed on every run of the old code.
+    /// Two trainings of one data set produce one codebook. A trainer drawing
+    /// from a generator seeded from OS entropy would fail it.
     #[test]
     fn test_training_is_reproducible() {
         let vectors = lcg_vectors(65, 300, 8);

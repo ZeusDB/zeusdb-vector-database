@@ -1,7 +1,6 @@
 """Run the README's Python examples and check their documented output.
 
-The README drifted from the code because nothing executed it. This module
-executes it.
+A README nothing executes drifts from the code, so this module executes it.
 
 Every fenced ``python`` block in README.md is run, in document order. Blocks
 share a namespace within a level-2 section and start fresh at the next one, so
@@ -10,9 +9,8 @@ is not run; that marker is on the logging examples alone, which set process wide
 environment variables and install a global logging subscriber.
 
 Where a block is followed by an italic ``*Output*`` line and a plain fence, the
-captured stdout is compared against it. Lines beginning with a non-ASCII
-character are dropped from the comparison first, which is what removes the
-progress banner ``save()`` and ``load()`` print.
+captured stdout is compared against it. Lines whose first non-space character
+is non-ASCII are dropped from the comparison first.
 """
 
 import io
@@ -44,7 +42,8 @@ class Block:
 
 
 def _visible(text):
-    """Drop the progress lines save() and load() print, and trailing blanks."""
+    """Drop the lines whose first non-space character is non-ASCII, and
+    trailing blanks."""
     kept = []
     for line in text.splitlines():
         stripped = line.lstrip()
@@ -146,7 +145,7 @@ def test_no_em_dashes():
 
 
 def test_readme_names_only_entry_points_that_exist():
-    """Catch a method named in prose that the extension no longer exposes."""
+    """Catch a method named in prose that the extension does not expose."""
     import zeusdb_vector_database
     from zeusdb_vector_database import VectorDatabase, AddResult, HNSWIndex
 
@@ -158,7 +157,6 @@ def test_readme_names_only_entry_points_that_exist():
         | set(dir(VectorDatabase))
         # The package's own exports, read rather than listed, so a function
         # added to __all__ and documented does not also have to be named here.
-        # The three logging initializers used to be in the literal below.
         | set(dir(zeusdb_vector_database))
         | {
             "create", "load", "search", "add",

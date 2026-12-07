@@ -23,9 +23,10 @@ from .vector_database import VectorDatabase # noqa: E402
 # VectorDatabase.load.
 #
 # The three logging functions are exported because the documented programmatic
-# logging recipe calls them at package level and there was nothing here to
-# resolve. Their names come from the #[pyfunction(name = ...)] attributes in
-# bindings/python/src/logging.rs, not from the Rust function names.
+# logging recipe calls them at package level. init_logging and
+# init_file_logging take their names from the #[pyfunction(name = ...)]
+# attributes in bindings/python/src/logging.rs rather than from the Rust
+# function names, and is_logging_initialized takes its Rust function's name.
 #
 # shutdown_logging drains the file appender. Importing the extension registers
 # it with atexit, so a normally exiting process needs no call; it is exported

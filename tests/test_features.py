@@ -2,11 +2,11 @@
 
 What every kind of save lists under `features` in `manifest.json`, a feature
 this build does not know refused by its name unless the directory marks it
-compatible, one marked compatible opened and dropped by the next save, a
-record that does not describe its directory refused, and the directories
-that list no features, below 4.0.0 and the 4.0.0 ones saved before the record
-existed, opening as they did. At 5.0.0 the identity is part of the base and
-is never listed, and a manifest carrying no features record is refused.
+compatible or read_only, one marked compatible opened and dropped by the next
+save, a record that does not describe its directory refused, and a directory
+below 5.0.0 whose manifest lists no features opening, its next save listing
+what it holds. At 5.0.0 the identity is part of the base and is never listed,
+and a manifest carrying no features record is refused.
 """
 
 import gc
@@ -187,9 +187,8 @@ def test_a_held_feature_left_unlisted_is_refused(tmp_path):
 # ------------------------------------------------------------
 @pytest.mark.parametrize("version", ["1.1.0", "4.0.0"])
 def test_a_directory_listing_no_features_opens_and_lists_them_at_its_next_save(tmp_path, version):
-    """1.1.0 in the old wire, as 0.11.0 wrote it, and 4.0.0 framed, as the
-    builds before the record wrote it. Each opens as it did, and its next save
-    lists what it holds."""
+    """1.1.0 in bincode's wire and 4.0.0 framed, each with a manifest that
+    lists no features. Each opens, and its next save lists what it holds."""
     path = tmp_path / "older.zdb"
     filled(create(quantization_config={**PQ, "storage_mode": "quantized_only"}), 1100).save(str(path))
     if version == "4.0.0":
@@ -210,8 +209,9 @@ def test_a_directory_listing_no_features_opens_and_lists_them_at_its_next_save(t
 
 
 def test_below_the_fourth_major_the_version_decides(dense_dir, tmp_path):
-    """No release before 4.0.0 listed features, so below it a record is read
-    for a feature this build does not know and is not held to the directory."""
+    """Below format 4.0.0 the version decides what a directory holds, so a
+    record is read for a feature this build does not know and is not held to
+    the directory."""
     def third(name, edit):
         path = tmp_path / name
         shutil.copytree(dense_dir, path)

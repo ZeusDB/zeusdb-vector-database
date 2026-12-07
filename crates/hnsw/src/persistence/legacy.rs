@@ -1,13 +1,13 @@
 //! The four binary artefacts as a directory below format 4.0.0 holds them.
 //!
-//! Releases 0.3.0 to 0.11.0 wrote `mappings.bin`, `vectors.bin`,
-//! `pq_codes.bin` and `pq_centroids.bin` with `bincode` 2 under its standard
-//! configuration, and every directory they saved holds them that way. This
-//! reads that wire for exactly those four shapes. A length or an integer is
-//! an unsigned varint, being one byte below 251, or the marker 251, 252 or
-//! 253 followed by a little-endian `u16`, `u32` or `u64`. A string is a
-//! length and that many bytes of UTF-8, a float is four little-endian bytes,
-//! and a map or a vector is a length and that many entries.
+//! Such a directory can hold `mappings.bin`, `vectors.bin`, `pq_codes.bin`
+//! and `pq_centroids.bin` in the wire `bincode` 2 writes under its standard
+//! configuration. This reads that wire for exactly those four shapes. A
+//! length or an integer is an unsigned varint, being one byte below 251, or
+//! the marker 251, 252 or 253 followed by a little-endian `u16`, `u32` or
+//! `u64`. A string is a length and that many bytes of UTF-8, a float is
+//! four little-endian bytes, and a map or a vector is a length and that
+//! many entries.
 //!
 //! | Artefact | Shape |
 //! | --- | --- |
@@ -26,11 +26,11 @@
 //! configuration describes, and a codebook holding a value that is not
 //! finite is refused as it is read.
 //!
-//! **A value that reads is the value the old decode returned for the same
-//! bytes**, a map keeping the last copy of a key it holds twice. A file the
-//! old decode refused is refused here too, in this reader's own words. Bytes
-//! after the last entry, which the old decode left unread and no release
-//! wrote, are refused.
+//! **A value that reads is the value `bincode` 2's decode under that
+//! configuration returns for the same bytes**, a map keeping the last copy of
+//! a key it holds twice. A file that decode refuses is refused here too, in
+//! this reader's own words. Bytes after the last entry, which that decode
+//! leaves unread and no save in that wire writes, are refused.
 
 use super::framed::{non_finite_codebook, Shape};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -51,7 +51,7 @@ pub(super) type Codebook = Vec<Vec<Vec<f32>>>;
 enum Stop {
     /// The value starting at `at` runs to `to`, past the end of the file.
     End { at: usize, to: usize },
-    /// A length at `at` names more entries than the bytes after it carry.
+    /// A length names more entries than the bytes after it carry.
     Length,
     /// A length marker the wire does not write, at `at`.
     Marker { at: usize, marker: u8 },
@@ -114,7 +114,7 @@ impl Stop {
     }
 }
 
-/// A cursor over the old wire, refusing every read the bytes do not carry.
+/// A cursor over bincode's wire, refusing every read the bytes do not carry.
 struct Wire<'a> {
     bytes: &'a [u8],
     at: usize,
@@ -153,7 +153,7 @@ impl<'a> Wire<'a> {
         })
     }
 
-    /// An integer the old wire wrote as a `usize`.
+    /// An integer bincode's wire holds for a `usize`.
     fn usize(&mut self) -> Result<usize, Stop> {
         let at = self.at;
         let value = self.varint()?;

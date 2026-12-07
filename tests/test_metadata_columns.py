@@ -1,6 +1,6 @@
 """The columns a filtered search reads, and the proof they answer what the walk answers.
 
-Every test here compares two indexes built over the identical corpus, one
+Most tests here compare two indexes built over the identical corpus, one
 declaring its filterable fields and one declaring none. The declared one answers
 from its columns and the undeclared one walks every record's metadata, so any
 disagreement between them is a defect in the columns rather than a change of
@@ -23,9 +23,9 @@ QUERY = np.zeros(DIM, dtype=np.float32)
 QUERY[0] = 1.0
 
 # Every field the corpus below carries, which is what the declared index
-# declares. Two are strings of low cardinality, one is a distinct integer per
-# record, one is an array, one is a float, one is a boolean and one is absent
-# from a tenth of the records.
+# declares. Two are strings of low cardinality, one of them absent from a tenth
+# of the records, one is a distinct string per record, one is a distinct
+# integer per record, one is an array, one is a float and one is a boolean.
 DECLARED = ["cat", "flag", "rank", "ratio", "tags", "name", "sometimes"]
 
 CATS = ["alpha", "beta", "gamma", "delta", "epsilon"]
@@ -222,7 +222,7 @@ def test_both_paths_agree_across_the_scan_threshold():
         {"rank": {"lt": 10}},          # scan
         {"rank": {"lt": 4999}},        # scan, just under
         {"rank": {"lt": 5001}},        # traversal, just over
-        {"cat": "beta"},               # traversal, 2400 of 12000
+        {"cat": "beta"},               # scan, 2400 of 12000
         {"rank": {"gte": 0}},          # traversal, everything
     ]:
         assert page(with_columns, filter, top_k=10) == page(
@@ -288,8 +288,8 @@ def test_a_filter_on_an_undeclared_field_returns_the_same_records():
 # the partly declared index against the undeclared one, which walks, so a bound
 # that dropped a record shows up as a short page rather than as a slow one.
 
-# Two fields of the seven, chosen so that every filter in FILTERS naming
-# anything else becomes mixed.
+# Two fields of the seven, so that FILTERS holds filters naming declared fields
+# alone, undeclared fields alone, and both.
 PARTIAL = ["cat", "flag"]
 
 
@@ -305,9 +305,9 @@ def test_a_partial_declaration_answers_what_the_walk_answers(
         pair, partly_declared, label, filter, predicate):
     """Every filter in the suite again, over an index declaring two fields.
 
-    Most of them are now mixed, since they name a field with no column beside
-    one that has. The page has to be identical to the walk's in ids, in order
-    and in score bits.
+    Each names declared fields alone, undeclared fields alone, or both, which
+    is a mixed filter. The page has to be identical to the walk's in ids, in
+    order and in score bits.
     """
     _, without_columns, _, _ = pair
     assert page(partly_declared, filter) == page(without_columns, filter), label
@@ -316,7 +316,8 @@ def test_a_partial_declaration_answers_what_the_walk_answers(
 
 
 # One filter per tree shape a mixed declaration can produce, with the shape
-# named. `cat` and `flag` have columns; `rank`, `name` and `tags` do not.
+# named. `cat` and `flag` have columns; `rank`, `name`, `tags` and `sometimes`
+# do not.
 MIXED_SHAPES = [
     ("conjunction, flat",
      {"cat": "beta", "rank": {"lt": 300}},
@@ -396,7 +397,7 @@ def test_a_mixed_filter_agrees_across_the_scan_threshold():
 
     for filter in [
         {"cat": "beta", "rank": {"lt": 10}},        # bounded scan, few matches
-        {"cat": "beta", "rank": {"lt": 4999}},      # bounded scan, just under
+        {"cat": "beta", "rank": {"lt": 4999}},      # bounded scan, 1,000 matches
         {"cat": "beta", "rank": {"gte": 0}},        # 2,400 matches, bounded scan
         {"rank": {"lt": 8000}, "$not": {"cat": "nosuchvalue"}},  # 8,000, traversal
         {"$or": [{"cat": "beta"}, {"rank": {"lt": 8000}}]},      # no bound, traversal
@@ -502,8 +503,9 @@ def test_clear_empties_the_columns_and_keeps_the_declaration():
 
 
 def test_compact_leaves_the_columns_alone():
-    """Compaction rebuilds the graph and keeps every internal id, so it must not
-    disturb a store addressed by internal id."""
+    """Compaction rebuilds the graph under the internal ids the records hold
+    and closes the positions up, moving the columns, which are addressed by
+    position, with the records, so no filter's answer moves."""
     declared, _, _ = build(DECLARED, size=200)
     plain, _, _ = build(None, size=200)
     for index in (declared, plain):
@@ -551,15 +553,15 @@ def test_every_storage_mode_round_trips_with_identical_filtered_pages(
 
 
 def test_a_directory_saved_without_a_declaration_still_opens(tmp_path):
-    """Which is every directory written before the columns existed."""
+    """A config.json carrying no `indexed_fields` key opens with no
+    declaration."""
     index, _, metadata = build(None, size=300)
     directory = tmp_path / "nodeclaration.zdb"
     index.save(str(directory))
 
     config = json.loads((directory / "config.json").read_text(encoding="utf-8"))
     assert config["indexed_fields"] == []
-    # Strip the key outright, which is what a directory written by an older
-    # release actually holds.
+    # Strip the key outright, so config.json carries no declaration at all.
     del config["indexed_fields"]
     (directory / "config.json").write_text(json.dumps(config), encoding="utf-8")
     repair_manifest(directory, "config.json")
@@ -604,20 +606,19 @@ def test_the_columns_are_reported_in_the_memory_accounting():
 # ---------------------------------------------------------------------------
 
 def test_a_declared_index_survives_a_concurrent_insert():
-    """Every search path now holds a sixth read guard, so this is where a
-    deadlock would show.
+    """Every search path holds the columns' read guard across the search, so
+    this is where a deadlock would show.
 
-    The three filters below take the three paths a filtered search can take.
-    ``rank gte 0`` admits every record and so runs above the scan threshold with
-    a bitmap predicate, ``cat=beta`` runs below it and is answered from the
-    columns outright, and ``name startswith`` names a field this index did not
-    declare and so takes the walk and the warning.
+    ``rank gte 0`` admits every record and ``cat=beta`` a fifth of the corpus,
+    both under the scan threshold at this size and answered from the columns,
+    and ``name startswith`` names a field this index did not declare and so
+    takes the walk and the warning.
 
     **The warning is what this test exists for.** It asks whether anything is
-    declared, and the first version asked ``self.columns`` rather than the guard
-    the caller already held, which is a second read on a thread holding one.
-    ``std::sync::RwLock`` queues readers behind a waiting writer, so it blocks
-    forever the moment the inserter below lands between the two.
+    declared, and it asks the guard the caller already holds: a second read of
+    ``self.columns`` on a thread holding one blocks forever the moment the
+    inserter below lands between the two, since ``std::sync::RwLock`` queues
+    readers behind a waiting writer.
     """
     import threading
     import time

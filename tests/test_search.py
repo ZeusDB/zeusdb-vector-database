@@ -76,8 +76,7 @@ def test_all_formats_search_functionality():
 
     # Seven records, literal vectors, top_k above the record count and a
     # sequential build with a seeded level generator, so the search is exhaustive
-    # here and the count is exact. This was relaxed to a range while the graph
-    # varied between runs.
+    # here and the count is exact.
     all_results = index.search(query_vector, top_k=10)
     assert len(all_results) == 7
     all_ids = {r["id"] for r in all_results}
@@ -87,11 +86,9 @@ def test_all_formats_search_functionality():
     assert all(np.isfinite(s) for s in scores)
     assert scores == sorted(scores)
 
-    # The filter is applied to the candidates the graph returned rather than
-    # driving the traversal, so in general a filtered search yields fewer results
-    # than there are matching records. On this index the unfiltered search
-    # already returns all seven, so every matching record survives the filter and
-    # the counts are exact.
+    # The filter decides which records the search ranks rather than trimming
+    # the page the graph returned, so with seven records and top_k of 10 every
+    # matching record comes back and the counts are exact.
     filtered_results = index.search(query_vector, filter={"type": "test"}, top_k=10)
     assert len(filtered_results) == 7
     assert all(r["metadata"]["type"] == "test" for r in filtered_results)
@@ -137,14 +134,13 @@ def test_comprehensive_search():
         all_results = index.search(vector=query_vec, top_k=10)
         print(f"All results: {[(r['id'], r['metadata']['author']) for r in all_results]}")
     # Three Alice records exist and all three come back. Five literal vectors and
-    # a sequential build make this exact. It was relaxed to >= 2 while the graph
-    # varied between runs.
+    # a sequential build make this exact.
     assert alice_count == 3
     for result in alice_results:
         assert result["metadata"]["author"] == "Alice"
 
     # top_k above the record count over five records, so the search is
-    # exhaustive. Relaxed to >= 3 for the same reason.
+    # exhaustive.
     all_results = index.search(vector=query_vec, filter=None, top_k=10)
     assert len(all_results) == 5
 
@@ -194,10 +190,9 @@ def test_distance_metrics():
     result_cos = index_cos.add(records)
     assert result_cos.is_success()
     results_cos = index_cos.search(query_vector, top_k=2)
-    # Two records and top_k of 2, so both come back. An unseeded parallel build
-    # could return one. The build is sequential and the level generator is
-    # seeded, and the reverse link fix files layer zero adjacency for both
-    # points, so neither point can be unreachable.
+    # Two records and top_k of 2, so both come back. The build is sequential
+    # and the level generator is seeded, and insertion files layer zero
+    # adjacency for both points, so neither point can be unreachable.
     assert len(results_cos) == 2
     assert {r["id"] for r in results_cos} == expected_ids
     assert all(np.isfinite(r["score"]) for r in results_cos)
@@ -272,9 +267,7 @@ def test_edge_cases():
     
     # An empty filter imposes no conditions, so every record satisfies it and it
     # is equivalent to passing no filter. Both find both records, including the
-    # one added without a metadata field. This used to be an if/elif/else that
-    # accepted three different outcomes and so could not fail on the behaviour it
-    # names.
+    # one added without a metadata field.
     assert len(no_filter_results) == 2
     assert actual_count == 2
     assert {r["id"] for r in results} == {"empty_meta", "no_meta"}
@@ -491,7 +484,7 @@ def test_batch_search_with_metadata_filter():
     
     assert len(published_alice_2024) == 3  # Three queries
     for query_results in published_alice_2024:
-        # May not find results for all queries due to strict filter
+        # One record, article_001, matches all three conditions.
         for result in query_results:
             assert result["metadata"]["author"] == "Alice"
             assert result["metadata"]["year"] == 2024
@@ -625,10 +618,8 @@ def test_search_none_query():
     # validates its query argument the way add validates its data argument,
     # which rejects None with an explicit message.
     #
-    # PyO3 owns this wording and changed it at 0.29. It used to name the type,
-    # so this matched NoneType, and it now names the value. The rejection is
-    # the same one from the same line, the extract to Vec<f32> that follows the
-    # failed cast to a one dimensional array.
+    # PyO3 owns this wording. The rejection comes from the extract to
+    # Vec<Real32> that follows the failed casts to a one dimensional array.
     with pytest.raises(TypeError, match="'None' is not an instance of 'Sequence'"):
         index.search(None)
 
@@ -763,11 +754,10 @@ def test_search_empty_index():
 def test_return_vector_is_a_list_of_floats():
     """The container is a list, from search and from get_records alike.
 
-    An unreleased change returned a float32 ndarray instead. Both adapters
-    read the vector as a list, and one of them tests isinstance(v, list) and
-    silently falls back to a plain top-k page when that fails, so the array
-    was a different answer rather than a faster one. The values are the
-    stored f32 components, widened to Python floats.
+    Both adapters read the vector as a list, and one of them tests
+    isinstance(v, list) and silently falls back to a plain top-k page when
+    that fails. The values are the stored f32 components, widened to Python
+    floats.
     """
     index = build_validation_index()
 
@@ -818,12 +808,12 @@ def test_return_vector_is_a_list_of_floats():
 # Test 105: the batch dispatch reads an array through the array branch
 # ------------------------------------------------------------
 def test_batch_dispatch_reads_arrays_without_the_sequence_protocol():
-    """cast now runs before extract, so the zero copy branch is reachable.
+    """cast runs before extract, so the zero copy branch is reachable.
 
-    extract::<Vec<Vec<f32>>> succeeds on a 2-D array through the sequence
-    protocol, so tried first it consumed exactly the input the array branch
-    below it was written for. What is asserted here is that the three input
-    shapes still answer identically, since a reordered dispatch reads the same
+    extract::<Vec<Vec<Real32>>> succeeds on a 2-D array through the sequence
+    protocol, so tried first it would consume exactly the input the array
+    branch below it is written for. What is asserted here is that the three
+    input shapes answer identically, since the array branch reads the same
     values through a different path.
     """
     index = build_validation_index()
@@ -848,7 +838,7 @@ def test_batch_dispatch_reads_arrays_without_the_sequence_protocol():
     ]
     assert single_bits[0] == single_bits[1] == single_bits[2]
 
-    # The checks the list branch ran are still run on an array. An array with
+    # The checks the list branch runs are run on an array too. An array with
     # no rows is an empty batch, whatever its dtype.
     for dtype in (np.float32, np.float64):
         with pytest.raises(ValueError, match="Batch cannot be empty"):
@@ -861,7 +851,7 @@ def test_batch_dispatch_reads_arrays_without_the_sequence_protocol():
 
         # Three dimensions is not a batch of queries at all. It fails the
         # array cast, which checks the rank as well as the dtype, and falls
-        # through every arm to the single vector one, exactly as before.
+        # through every arm to the single vector one.
         with pytest.raises(TypeError):
             index.search(np.zeros((2, 2, 4), dtype=dtype))
 
@@ -877,7 +867,7 @@ def test_batch_dispatch_reads_arrays_without_the_sequence_protocol():
 #
 # `space="dot"` is the fourth metric. It is the only one whose score can be
 # negative, because it returns `1 - dot` and an inner product above one gives
-# one, and the only one that does not normalise what it is given.
+# one, and unlike cosine it does not normalise what it is given.
 
 
 def _dot_corpus(seed=31, n=240, dim=16, scale=3.0):
@@ -914,7 +904,8 @@ def test_an_unsupported_space_names_dot_among_the_four():
 
 
 def test_dot_does_not_normalise_what_it_stores():
-    """The one difference between this space and cosine, and it is the point.
+    """The difference between this space and cosine in what each stores, and
+    it is the point.
 
     Under cosine a stored vector comes back as the unit vector, so the length a
     caller supplied is gone. Under dot the length is part of the score, so it is
@@ -966,7 +957,7 @@ def test_a_dot_index_round_trips_through_a_save_and_a_load(tmp_path):
     assert after == before
 
     # The graph came back from the dump rather than being rebuilt, which is what
-    # a new GraphKind discriminant has to get right.
+    # the dump's GraphKind discriminant for dot has to get right.
     assert np.allclose(
         np.asarray(loaded.get_records("d0", return_vector=True)[0]["vector"]),
         corpus[0], atol=0, rtol=0)
@@ -975,8 +966,8 @@ def test_a_dot_index_round_trips_through_a_save_and_a_load(tmp_path):
 def test_a_filtered_dot_search_scores_with_the_inner_product():
     """The exact scan path, which reads `raw_distance_fn` rather than the graph.
 
-    Without a `dot` arm there it scored with cosine, so a filtered search and an
-    unfiltered one on the same index ranked by two different quantities.
+    Its `dot` arm scores with the inner product, so a filtered search and an
+    unfiltered one on the same index rank by one quantity.
     """
     corpus = _dot_corpus(n=180)
     index = _dot_index(corpus)
@@ -994,10 +985,9 @@ def test_a_filtered_dot_search_scores_with_the_inner_product():
 def test_dot_cannot_be_quantized():
     """Named rather than served wrongly.
 
-    A quantized graph scores against a table of squared L2 distances to the
-    codebook whatever the space. For cosine that orders identically, because
-    every vector is a unit vector. For an inner product it does not, because the
-    stored vector's own length enters the L2 and not the inner product.
+    A quantized graph's tables hold squared L2 distances to the codebook, and
+    for an inner product they do not order as the inner product does, because
+    the stored vector's own length enters the L2 and not the inner product.
     """
     with pytest.raises(ValueError, match=r"space='dot' cannot be product quantized"):
         VectorDatabase().create(
@@ -1042,15 +1032,14 @@ def test_a_hand_assembled_dot_directory_claiming_quantization_is_refused(tmp_pat
 def test_l1_cannot_be_quantized():
     """Refused on measurement, and the arithmetic says why the measurement was needed.
 
-    A quantized graph ranks by a squared L2 distance to the codebook whatever
-    space is declared. Against the query `[0, 0]` the point `[2, 0]` is at L1
-    2.0 and squared L2 4.0 while `[1.1, 1.1]` is at L1 2.2 and squared L2 2.42,
-    so the two rank that pair in opposite orders and no rescaling joins them.
+    A quantized graph's tables hold squared L2 distances to the codebook.
+    Against the query `[0, 0]` the point `[2, 0]` is at L1 2.0 and squared L2
+    4.0 while `[1.1, 1.1]` is at L1 2.2 and squared L2 2.42, so the two rank
+    that pair in opposite orders and no rescaling joins them.
     `the_l1_counterexample_is_ordered_by_squared_l2` in `distance.rs` holds the
     arithmetic against the live scorer. L1 tables over the shipped codebook and
-    over a k-medians codebook were then measured by brute force on three corpora
-    and ranked 0.03 to 0.08 below what quantized l2 reaches at its own game, so
-    the pair stays refused. `validate_space_supports_quantization` records the
+    over a k-medians codebook ranked below what quantized l2 reaches, so the
+    pair stays refused. `validate_space_supports_quantization` records the
     figures.
     """
     with pytest.raises(ValueError, match=r"space='l1' cannot be product quantized"):
@@ -1064,8 +1053,8 @@ def test_l1_cannot_be_quantized():
 def test_a_hand_assembled_l1_directory_claiming_quantization_is_refused(tmp_path):
     """The same rule at load, because a config.json is not a caller.
 
-    A directory saved by a release that allowed the pair reaches this too, and
-    the message names the remedy rather than only the refusal.
+    A directory holding the pair reaches this too, whatever wrote it, and the
+    message names the remedy rather than only the refusal.
     """
     rng = np.random.default_rng(1105)
     corpus = rng.normal(size=(60, 16)).astype(np.float32)
@@ -1095,7 +1084,7 @@ def test_the_refusal_message_names_the_remedy():
 
 
 def test_an_unquantized_l1_index_is_untouched():
-    """Only the pair is refused. l1 on its own is unchanged."""
+    """Only the pair is refused. l1 on its own ranks by the l1 distance."""
     rng = np.random.default_rng(4)
     corpus = rng.normal(size=(200, 16)).astype(np.float32)
     index = VectorDatabase().create("hnsw", dim=16, space="l1", expected_size=200)
@@ -1136,15 +1125,13 @@ def test_dot_and_cosine_agree_on_normalised_input():
 # top_k and ef_search ceilings
 # ------------------------------------------------------------
 def test_top_k_and_ef_search_have_ceilings():
-    """Both sized the candidate heaps with no upper bound, and 2**40 killed the interpreter.
+    """Both size the candidate heaps, so each is held to a ceiling.
 
     The traversal allocates two heaps of 8 bytes a slot from the search width
     before it visits a node, and top_k reaches the same width through the
-    default ef_search of twice top_k. search(top_k=2**40) asked for 16 TB,
-    search(ef_search=2**40) for 8 TB, and top_k=2**33 for 137 GB, each ending
-    the process with exit status 3221226505 on a healthy index. No subprocess:
-    the bound is checked before anything is allocated, so a broken bound would
-    return results or die rather than raise, and either fails the assertions.
+    default ef_search of twice top_k. No subprocess: the bound is checked
+    before anything is allocated, so a broken bound would return results or
+    die rather than raise, and either fails the assertions.
     """
     index = VectorDatabase().create("hnsw", dim=4, expected_size=4)
     index.add({"ids": ["a", "b"], "embeddings": [[1.0, 0, 0, 0], [0, 1.0, 0, 0]]})

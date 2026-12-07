@@ -24,11 +24,13 @@
 //! carries one or the other. Which of the two the space takes is the
 //! space's rule and is applied in `add` after parsing, where a text is
 //! tokenized with the interpreter lock held; see the crate's `tokenizer`
-//! module. Every shape without either key parses as it always did.
+//! module. A record that carries neither fills the dense space alone.
 //!
-//! A record's vector is read by `extract_single_vector_safe`, which returns
-//! the words `add` reports against the record it belongs to, so a bad vector
-//! in any shape is that record's error and the records around it go in.
+//! A record's vector is read by `extract_single_vector_safe`, or as a row of
+//! a two dimensional array, and its refusal is worded against the record it
+//! belongs to, so a bad vector in any shape is that record's error and the
+//! records around it go in. A two dimensional array whose rows are not the
+//! index's width raises instead, before any record is parsed.
 //!
 //! # A record's metadata
 //!
@@ -125,9 +127,10 @@ const SPARSE_VECTOR_KEYS: [&str; 2] = ["dims", "values"];
 /// values as numbers, from a list or a one dimensional array of either. The
 /// rules the vector itself has to satisfy, being parallel slices, strictly
 /// increasing dims and finite values at most 2^40 in magnitude, are the
-/// engine's and are applied
-/// where the vector is used, so a malformed vector is refused with the
-/// engine's message wherever it arrives.
+/// engine's and are applied where the vector is used, so a malformed vector
+/// is refused with the engine's message wherever it arrives, except one
+/// holding a finite value a float32 holds only as an infinity, which is
+/// refused here, naming the value given and the infinity.
 pub(super) fn extract_sparse_vector(value: &Bound<PyAny>) -> Result<SparseVector, String> {
     let dict = value.cast::<PyDict>().map_err(|_| {
         format!(
@@ -378,8 +381,9 @@ fn in_native_order<'py>(array: &Bound<'py, PyUntypedArray>) -> PyResult<Bound<'p
 /// string, date, time span, structured or one another library defines, is
 /// refused wherever `add`, `search`, `query` and `explain` read a vector or
 /// sparse weights, before any of its values is read. An array these read
-/// other than in place is read value by value through Python's float
-/// protocol, which reads a NumPy complex value by its real part.
+/// other than in place is read value by value through `conversion::Real` or
+/// `conversion::Real32`, which read each value through Python's float
+/// protocol and refuse a NumPy complex value.
 pub(super) fn unreal_dtype(value: &Bound<PyAny>) -> Option<String> {
     let dtype = value.cast::<PyUntypedArray>().ok()?.dtype();
     match dtype.kind() {
@@ -806,11 +810,8 @@ impl HNSWIndex {
     ///
     /// A batch dict pairs its arrays by position, so `ids[i]` names `vectors[i]`
     /// and `metadatas[i]` describes it. Nothing in the shape says how long each
-    /// is, and until this check existed a disagreement was absorbed in both
-    /// directions. Three ids against two vectors inserted two records under the
-    /// first two ids and dropped the third, and two ids against three vectors
-    /// inserted the third under a generated `vec_N`. Both reported
-    /// `inserted=n, errors=0`.
+    /// is, so arrays of two lengths raise here rather than being paired as far
+    /// as the shorter one reaches.
     ///
     /// It raises rather than rejecting a record, because which record the caller
     /// meant is unrecoverable. A short `ids` does not say whether the trailing
@@ -818,7 +819,7 @@ impl HNSWIndex {
     /// have to guess. Every other mistake `add` reports is a property of one
     /// record, and the surrounding records are still what the caller asked for.
     ///
-    /// A parallel array that is not a list is the same loss by another route,
+    /// A parallel array that is not a list loses the pairing by another route,
     /// and raises `TypeError` naming the field, under every field. Only a list
     /// keeps the pairing by position, so a tuple or an `ndarray` under any
     /// field is refused whole, before any record takes an id or loses its
@@ -931,8 +932,8 @@ impl HNSWIndex {
     /// Every record of a batch whose vectors are a list, each parsed on its
     /// own, so a refused record is named, by its id or by its position as
     /// `item_N`, and the records after it are parsed as the records before
-    /// it were. A record takes a generated id once every check on it has
-    /// passed.
+    /// it were. A record given no id takes a generated id in `add`, once these
+    /// checks and its sparse half have passed; see `Parsed`.
     fn process_vector_list(
         &self,
         vectors: &Bound<PyList>,
@@ -1179,7 +1180,7 @@ impl HNSWIndex {
                         }
                     }
                     Err(e) => {
-                        // Collect error with item index and ID for context
+                        // The id where it extracts as a `String`, else `item_N`
                         let id = item_dict
                             .get_item("id")
                             .ok()

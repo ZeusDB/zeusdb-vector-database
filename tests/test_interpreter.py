@@ -12,8 +12,8 @@ with the interpreter held, so a release that finds the stopped thread waiting
 shows that the call it stopped did not hold the interpreter at that point.
 Where the call holds it, the releasing thread cannot run until the pause gives
 up at its limit, and the release then finds no thread waiting. Every wait in
-this module ends at a pause's limit or at a join's, so no check hangs the
-suite.
+this module ends at a pause's limit, at a join's or at a forked child's alarm,
+so no check hangs the suite.
 
 `_Pause` exists only in an extension built with the binding's `test-support`
 feature,

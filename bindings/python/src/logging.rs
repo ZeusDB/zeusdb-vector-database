@@ -13,9 +13,10 @@
 //! - **File target**: `ZEUSDB_LOG_FILE` names the file that is written, as given
 //!   (e.g. `app.log` writes `app.log`). A path that names a folder, such as `.` or
 //!   `logs/`, writes no file, and the target falls back to stderr as for a file it
-//!   cannot open. Set `ZEUSDB_LOG_ROTATION=daily` to
-//!   bound disk growth, which appends a date (`app.log.2026-08-03`). The resolved
-//!   path is logged at startup either way. Rotation is also available through
+//!   cannot open. Set `ZEUSDB_LOG_ROTATION=daily` to start a new file each
+//!   day, which appends a date (`app.log.2026-08-03`). The resolved path is
+//!   logged at startup, at `info` where the file opens and at `warn` where it
+//!   cannot. Rotation is also available through
 //!   `init_file_logging(log_dir, level, file_prefix)`, whose `file_prefix` is a
 //!   prefix by name and by behaviour.
 //! - **Programmatic control**: To take control programmatically, set
@@ -68,7 +69,7 @@
 //! export ZEUSDB_LOG_TARGET=file
 //! export ZEUSDB_LOG_FILE=logs/zeusdb.log  # Writes logs/zeusdb.log
 //!
-//! # The same, rotated daily to bound disk growth
+//! # The same, rotated to a new file each day
 //! export ZEUSDB_LOG_ROTATION=daily        # Writes logs/zeusdb.log.2026-08-03
 //! ```
 
@@ -99,9 +100,10 @@ static INIT: Once = Once::new();
 /// The non-blocking appender hands each formatted record to a worker thread
 /// over a channel and returns. Dropping this guard is the only drain that
 /// channel has. The drop sends the worker a shutdown message behind whatever is
-/// already queued and then waits for the acknowledgement, so everything queued
-/// is written before the drop returns. `NonBlocking::flush` is a no-op, so
-/// there is no other way to empty it.
+/// already queued and then waits for the acknowledgement for as long as
+/// `tracing_appender` waits for it, so what the worker writes in that time is
+/// written before the drop returns. `NonBlocking::flush` is a no-op, so there
+/// is no other way to empty it.
 ///
 /// It is a `Mutex<Option<_>>` rather than a `OnceLock` because a value held in
 /// a `static` is never dropped, and the drop is the whole point. The guard has
@@ -123,7 +125,7 @@ static WORKER_GUARD: std::sync::Mutex<Option<WorkerGuard>> = std::sync::Mutex::n
 
 /// Hold the worker guard for the life of the process
 ///
-/// The first guard wins, which is what `OnceLock::set` did. Only one can ever
+/// The first guard wins. Only one can ever
 /// arrive, because every initialization path runs inside `INIT.call_once` and
 /// installs exactly one subscriber.
 fn store_worker_guard(guard: WorkerGuard) {
@@ -173,27 +175,27 @@ pub fn shutdown_logging() -> bool {
 /// Returns true if there was a file appender to drain.
 #[pyfunction(name = "shutdown_logging")]
 pub fn py_shutdown_logging(py: Python<'_>) -> bool {
-    // The drop blocks on the appender's worker for as long as the backlog
-    // takes. Nothing below touches a Python object, so the GIL is released for
-    // it rather than held across a wait.
+    // The drop blocks on the appender's worker until it acknowledges the
+    // shutdown or `tracing_appender` stops waiting for it. Nothing below
+    // touches a Python object, so the GIL is released for it rather than held
+    // across a wait.
     py.detach(shutdown_logging)
 }
 
 /// Names of the auto-logging disable flag
 ///
 /// `ZEUSDB_DISABLE_AUTO_LOGGING` is the published name. It is what the
-/// documentation site, the package README and the Python layer all use, and it
-/// is the one this reads. `ZEUSDB_DISABLE_AUTOLOG` is what the Rust read before
-/// and is honoured as a deprecated alias so a process that set it keeps working.
+/// documentation site, the package README and the Python layer all use.
+/// `ZEUSDB_DISABLE_AUTOLOG` is read as well, as a deprecated alias, so a
+/// process that sets either is not initialized automatically.
 const DISABLE_AUTOLOG_VAR: &str = "ZEUSDB_DISABLE_AUTO_LOGGING";
 const DISABLE_AUTOLOG_VAR_DEPRECATED: &str = "ZEUSDB_DISABLE_AUTOLOG";
 
 /// Read a boolean environment variable the way the Python layer reads it
 ///
 /// A bare name with no value, or a value outside the truthy set, does not
-/// disable anything. The Python layer has always required `true`, `1` or `yes`,
-/// and the two layers disagreeing about what counts as set is the defect this
-/// closes.
+/// disable anything. The Python layer requires `true`, `1` or `yes` as well,
+/// so the two layers agree about what counts as set.
 fn env_flag_is_set(name: &str) -> bool {
     matches!(
         std::env::var(name)
@@ -213,7 +215,9 @@ fn autolog_disabled() -> bool {
 /// Initialize logging automatically on module import
 ///
 /// Respects ZEUSDB_DISABLE_AUTO_LOGGING for power users who want programmatic
-/// control. Uses RUST_LOG if set; otherwise uses ZEUSDB_* environment variables.
+/// control. Uses RUST_LOG for the filter if set, and ZEUSDB_LOG_LEVEL
+/// otherwise; the format and the target come from ZEUSDB_LOG_FORMAT and
+/// ZEUSDB_LOG_TARGET either way.
 ///
 /// Called automatically from lib.rs - users don't need to call this directly.
 pub(crate) fn init_from_env_if_unset() {
@@ -531,21 +535,16 @@ fn create_env_filter(log_level: &str) -> EnvFilter {
 
 /// The one place a level name becomes a level, for both layers
 ///
-/// The two layers used to disagree about the spelling. Python's `logging` names
-/// the level `WARNING` and `CRITICAL`, and `tracing`'s `EnvFilter` names it
-/// `warn` and has no critical at all. So `ZEUSDB_LOG_LEVEL=warning` was accepted
-/// by the Python side and rejected by this one, which printed
-/// `ignoring zeusdb_vector_database=warning` to stderr and then filtered nothing
-/// through the directive, and `ZEUSDB_LOG_LEVEL=warn` was the reverse: accepted
-/// here and recorded as invalid by the Python side, which fell back to its own
-/// default.
+/// Python's `logging` names the level `WARNING` and `CRITICAL`, and
+/// `tracing`'s `EnvFilter` names it `warn` and has no critical at all. Both
+/// spellings of each level are one level, resolved here and by
+/// `_LEVEL_ALIASES` in `logging_config.py`, which is the Python half of the
+/// same table, so `ZEUSDB_LOG_LEVEL=warning` and `ZEUSDB_LOG_LEVEL=warn` name
+/// the same level on both sides.
 ///
-/// Both spellings of each level are now one level, resolved here and by
-/// `_LEVEL_ALIASES` in `logging_config.py`, which is the Python half of the same
-/// table.
-///
-/// An unrecognised name falls back to `warn`, which is the default this module
-/// already used, rather than being passed through for `EnvFilter` to reject.
+/// An unrecognised name falls back to `warn`, which is the default of
+/// `ZEUSDB_LOG_LEVEL`, rather than being passed through for `EnvFilter` to
+/// reject.
 fn canonical_level(log_level: &str) -> &'static str {
     known_level(log_level).unwrap_or("warn")
 }
@@ -618,7 +617,7 @@ where
         fmt::layer()
             .compact()
             .with_timer(UtcTime::rfc_3339())
-            .with_span_events(FmtSpan::ENTER | FmtSpan::EXIT) // <-- Fix here
+            .with_span_events(FmtSpan::ENTER | FmtSpan::EXIT)
             .with_target(false)
             .with_thread_ids(false)
             .with_thread_names(false)
@@ -640,7 +639,7 @@ where
         fmt::layer()
             .compact()
             .with_timer(UtcTime::rfc_3339())
-            .with_span_events(FmtSpan::ENTER | FmtSpan::EXIT) // <-- Fix here
+            .with_span_events(FmtSpan::ENTER | FmtSpan::EXIT)
             .with_target(false)
             .with_thread_ids(false)
             .with_thread_names(false)
@@ -712,8 +711,8 @@ where
 /// `never` is the default, so `ZEUSDB_LOG_FILE` names the file that is written
 /// and the Python and Rust layers write the same one. `daily` routes to the
 /// rolling appender, which reads the value as a directory plus a base name and
-/// appends the date, and is the way to bound disk growth without an external
-/// log rotator.
+/// appends the date, so each day's records go to a file of their own, and
+/// nothing here limits how many of those files are kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LogRotation {
     Never,
@@ -799,16 +798,13 @@ fn file_in_folder(path: &Path) -> Option<(&Path, &OsStr)> {
 /// Create a file appender for the file the caller named
 ///
 /// `ZEUSDB_LOG_FILE=app.log` writes `app.log` under the default rotation of
-/// `never`. It previously always went through `tracing_appender::rolling::daily`,
-/// which reads the path as a directory plus a base name and appends the date, so
-/// the file the caller named was never written and nothing said where the output
-/// had gone. Three things point at a file and none pointed at a prefix. The
+/// `never`. Three things point at a file rather than a prefix. The
 /// published documentation calls it a log file path with a default of
 /// `zeusdb.log`, the Python layer opens the same value with
 /// `logging.FileHandler` and writes it verbatim, and the variable is named
-/// `_FILE`. Rotation stays available for the callers who need disk growth
-/// bounded, under `ZEUSDB_LOG_ROTATION=daily`, where the date suffix is asked
-/// for rather than imposed.
+/// `_FILE`. Under `ZEUSDB_LOG_ROTATION=daily` the rolling appender reads the
+/// path as a directory plus a base name and appends the date, a suffix the
+/// caller asks for by setting it.
 ///
 /// A path that names a folder, by `file_in_folder`, names no file, so it is
 /// refused with the cause `is a directory` before any folder is made or file
@@ -887,12 +883,9 @@ fn resolved_log_file_path() -> String {
 
 /// Check if output is a TTY and colors should be used
 ///
-/// `std::io::IsTerminal` rather than the `atty` crate, which is unmaintained
-/// and carries RUSTSEC-2021-0145. The standard library has answered this
-/// question since Rust 1.70 and does so through the same system calls, being
-/// `isatty` on unix and `GetConsoleMode` plus the msys named pipe check on
-/// Windows. A redirected stream fails that check and reports false, which is
-/// what `atty` reported for the same handle.
+/// `std::io::IsTerminal` answers through `isatty` on unix and
+/// `GetConsoleMode` plus the msys named pipe check on Windows. A redirected
+/// stream fails that check and reports false.
 fn is_tty_with_color(target: &str) -> bool {
     // Respect NO_COLOR environment variable
     if std::env::var("NO_COLOR").is_ok() {

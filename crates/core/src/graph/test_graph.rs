@@ -4,8 +4,7 @@
 //! cannot be handed an arbitrary distance. Two test modules need exactly that:
 //! `distance` builds one graph per kernel and compares the two, and
 //! `graph::guard_tests` builds one per fixture and holds it to a
-//! property of its adjacency. Both did it through the vendored `Hnsw`, which
-//! was `pub` and so reachable from anywhere in the crate.
+//! property of its adjacency.
 //!
 //! [`super::mutable::MutableGraph`] is `pub(super)` and its methods are too,
 //! which is deliberate: the index reaches the graph through the seam and
@@ -20,7 +19,7 @@ use super::store::VectorStore;
 use super::traverse::LAYERS;
 use super::Distance;
 
-/// One built graph, and the level stream it was built from.
+/// One built graph, and the store of the values it was built from.
 pub(crate) struct TestGraph<T, D> {
     graph: MutableGraph<T, D>,
     store: VectorStore<T>,

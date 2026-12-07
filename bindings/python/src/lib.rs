@@ -125,8 +125,7 @@ impl From<numpy::AsSliceError> for PyEngineError {
 }
 
 /// What `#[instrument(err)]` records when a method returns an error. It is
-/// the `PyErr`'s own rendering, `<class>: <message>`, so the record is the
-/// one the method wrote before this type existed.
+/// the `PyErr`'s own rendering, `<class>: <message>`.
 impl std::fmt::Display for PyEngineError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.0.fmt(f)
@@ -166,9 +165,9 @@ impl From<PyEngineError> for PyErr {
 /// copied without its sibling, and for a caller who wants the state as of
 /// the last checkpoint.
 ///
-/// A journaled directory saved by a release before 0.14.0 is upgraded by its
-/// first load: its journal is replayed and the directory is written again at
-/// format 5.0.0, after which those releases do not open it. A load holds the
+/// A journaled directory below format 5.0.0 is upgraded by its first load:
+/// its journal is replayed and the directory is written again at format
+/// 5.0.0. A load holds the
 /// directory's lock, `<path>.zdblock`, while it reads where that file can be
 /// locked, and a journaled index keeps it for its life, so a second holder is
 /// refused with `RuntimeError` (`CollectionLocked`). A journaled directory on
@@ -349,7 +348,7 @@ fn engine(py: Python, m: &Bound<pyo3::types::PyModule>) -> PyResult<()> {
     // documented route and applies the defaults this function does not.
     m.add_function(wrap_pyfunction!(hnsw_index::create_hnsw_index, m)?)?;
 
-    // Persistence functions, private because VectorDatabase.load is the
+    // The load function, private because VectorDatabase.load is the
     // documented route.
     m.add_function(wrap_pyfunction!(load_index, m)?)?;
 

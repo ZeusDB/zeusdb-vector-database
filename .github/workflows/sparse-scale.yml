@@ -2,10 +2,11 @@
 #
 # crates/sparse/src/verify.rs holds three tests that compare every result page
 # the sparse index returns with a brute-force ranking, over 50,000 records of
-# text, 50,000 records of text under BM25 and 20,000 records of splade. They
-# are `#[ignore]`d, so the gate in ci.yml runs their smaller versions and stays
-# fast, and this workflow is where they run. --ignored runs the ignored tests
-# alone, and in this crate those are these three.
+# text, 50,000 records of text under BM25 and 20,000 records shaped as a
+# learned sparse encoder's output. They are `#[ignore]`d, so the gate in
+# ci.yml runs their smaller versions and stays fast, and this workflow is
+# where they run. --ignored runs the ignored tests alone, and in this crate
+# those are these three.
 #
 # They build with the `checked` profile in the root Cargo.toml, which is the
 # release profile with debug assertions on, so the engine's own assertions run
@@ -20,7 +21,8 @@
 #
 # The workspace manifest is at the repository root, so cargo runs from there,
 # and rust-cache's key holds the runner image's name and version, as in
-# ci.yml. Cargo passes --locked, as every cargo step in this project does.
+# ci.yml. Cargo passes --locked, as every cargo step in ci.yml that accepts it
+# does.
 #
 # Every job names its runner image, ubuntu-24.04, rather than a label such as
 # ubuntu-latest that GitHub moves to a newer image on its own schedule. A

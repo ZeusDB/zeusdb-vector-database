@@ -8,9 +8,10 @@
 //! that writes either numbering, being additions, removals, overwrites, the
 //! training transition, a journal's replay, compaction, a load from the dump,
 //! a load through a rebuild and a clear, and check the numbering after each.
-//! They run once with the counter as churn leaves it, so the records' internal
-//! ids sit far past their positions, and once from a counter at zero, and the
-//! two answer every query alike.
+//! Both run with the counter as churn leaves it, so the records' internal ids
+//! sit far past their positions, and the sparse keys' test runs again from a
+//! counter at zero, and the two runs answer every sparse and fused query
+//! alike.
 
 use std::collections::HashMap;
 

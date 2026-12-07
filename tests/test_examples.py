@@ -11,10 +11,7 @@ working directory, and its stdout is compared against that string.
 Two allowances are applied to both sides of the comparison, uniformly across the
 set.
 
-Lines whose first non-space character is non-ASCII are dropped. That is what
-removes the progress banner ``save()`` and ``load()`` print, which is emitted by
-the Rust layer straight to the file descriptor and so does not even arrive in
-document order when stdout is a pipe.
+Lines whose first non-space character is non-ASCII are dropped.
 
 A literal ``...`` in an expected line matches any run of characters. It is used
 only where a value is not held fixed, which is wall clock timing and anything
@@ -54,7 +51,8 @@ def _expected_output(path):
 
 
 def _visible(text):
-    """Drop the save() and load() progress banner, and trailing blank lines."""
+    """Drop the lines whose first non-space character is non-ASCII, and
+    trailing blank lines."""
     kept = []
     for line in text.splitlines():
         stripped = line.lstrip()

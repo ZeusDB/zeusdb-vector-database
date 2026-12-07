@@ -14,13 +14,14 @@
 //! it fsyncs, and aborts at one named point. The parent then opens the
 //! directory the child left, and holds it to four rules.
 //!
-//! Every record an acknowledged step added is present, with the vector and
-//! the metadata it was given. Nothing the script never added is present. No
-//! record of a call that returned refused is present. A record the step
-//! the child died inside replaces is present in its old form or its new
-//! one, and never absent. An unacknowledged record may be present or
-//! absent, since a batch the child died inside leaves whatever prefix of
-//! itself had reached the journal, and either is correct.
+//! Every record an acknowledged step added and no acknowledged step removed
+//! is present, with the vector and the metadata it was given. Nothing the
+//! script never added is present. No record of a call that returned refused
+//! is present. A record the step the child died inside replaces is present
+//! in its old form or its new one, and never absent. An unacknowledged
+//! record may be present or absent, since a batch the child died inside
+//! leaves whatever prefix of itself had reached the journal, and either is
+//! correct.
 //!
 //! The backup the script writes is held to its own rule: its directory is
 //! absent where no backup was acknowledged, holds the last acknowledged
@@ -40,14 +41,16 @@
 //! repair, one with the lock held, and one inside the close-up on removal.
 //! The script's segments roll at a
 //! length set so its last step passes it and no earlier step does. The
-//! ordinary gate runs a reduced matrix, being every point once: the add,
-//! overwrite, roll, checkpoint and backup points under the per-call arm, the
-//! backup points at the second backup, the three failing points under the
-//! failing arm at each step it fails, the lock, the upgrade over one fixture,
-//! the repair of one class of damage and the close-up on removal under the
-//! per-call arm. `ZEUSDB_KILL_MATRIX=full` runs every point at every step
-//! under every arm, the upgrade over every fixture, the repair of every class
-//! and the close-up under the three durability arms.
+//! ordinary gate runs a reduced matrix, which reaches every point at least
+//! once: the add, overwrite, roll, checkpoint and backup points under the
+//! per-call arm, the backup points at the second backup, the three failing
+//! points under the failing arm at each step it fails, the lock, the upgrade
+//! over one fixture, the repair of one class of damage and the close-up on
+//! removal under the per-call arm. `ZEUSDB_KILL_MATRIX=full` runs every point
+//! at every step under the three durability arms, the three failing points
+//! at each step the failing arm fails and every point of every step after
+//! the first it fails under that arm, the upgrade over every fixture, the
+//! repair of every class and the close-up under the three durability arms.
 //!
 //! # The close-up on removal
 //!
@@ -87,12 +90,14 @@
 //!
 //! Each builds a journal of six calls in two segments and damages it one
 //! way: a corrupt middle in the last segment, damage in the segment that is
-//! not the last, a header that will not read, or a record whose checksum
-//! holds and which will not decode. A child loads it with a repair armed at
-//! one of the repair's points. A plain load then refuses the damage where
-//! the child died before its cut and holds the kept calls otherwise, and a
-//! second repair finishes, holding the kept calls, one quarantine folder
-//! with no marker, and the bytes set aside equal to the bytes the cut took.
+//! not the last, a header that will not read, a record whose checksum holds
+//! and which will not decode, or a stale segment whose header will not read
+//! beside a live one. A child loads it with a repair armed at one of the
+//! repair's points. A plain load then refuses the damage where the child
+//! died before its cut and holds the kept calls otherwise, and a second
+//! repair finishes, holding the kept calls, one quarantine folder with no
+//! marker, and the bytes set aside equal to the bytes the cut took, or to
+//! the stale segment whole.
 //!
 //! # How the child is run
 //!
@@ -189,7 +194,7 @@ const CLOSE_UP_RECORDS: usize = 4_100;
 /// The collection the script runs over.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Shape {
-    /// The raw collection the script was written for.
+    /// The raw collection, which takes nothing before the script.
     Raw,
     /// A scalar quantized one, trained by the records it takes before the
     /// script.
@@ -496,7 +501,7 @@ fn record_lengths(vectors: &[Vec<f32>]) -> (u64, u64) {
 /// inserts and four commits past a segment's header. The segment after the
 /// second checkpoint takes eleven inserts, two removals and four commits by
 /// the second backup, short of it, and passes it at the last step, as the
-/// failing arm's segment after its last checkpoint does with eight inserts,
+/// failing arm's segment after its last checkpoint does with six inserts,
 /// one removal and two commits before the last step. Every earlier segment
 /// holds less, so the last step's commit rolls and no earlier commit does.
 fn roll_length(vectors: &[Vec<f32>]) -> u64 {
@@ -1083,8 +1088,8 @@ fn points_of(step: usize) -> Vec<KillPoint> {
     points
 }
 
-/// Every case the script can reach, or the reduced set the ordinary gate
-/// runs, being every point once.
+/// The full matrix, or the reduced set the ordinary gate runs, which
+/// reaches every point at least once; see the module's matrix.
 fn cases(full: bool) -> Vec<Case> {
     let mut cases = Vec::new();
     let case = |arm: &'static str, step: usize, point: KillPoint| Case {
