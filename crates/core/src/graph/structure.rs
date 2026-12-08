@@ -11,7 +11,7 @@ use super::dump::{
 };
 use super::dump::{LoadedEdge, LoadedPoint, PointId, NB_LAYER_MAX};
 use super::levels::{LevelGenerator, DEFAULT_LEVEL_SEED};
-use super::mutable::{reserved_records, MutableGraph, RESERVE_BYTES};
+use super::mutable::{expected_span, reserved_records, MutableGraph, RESERVE_BYTES};
 use super::store::VectorStore;
 use super::traverse::LAYERS;
 use super::{
@@ -494,7 +494,7 @@ fn a_non_finite_query_traverses_and_returns_a_page() {
 /// 1e10 give the two infinities in two lanes of the dot kernel.
 #[test]
 fn a_distance_that_is_not_a_number_orders_as_the_farthest() {
-    let mut data = sample_vectors(400, 8, 0x0238_b001);
+    let mut data = sample_vectors(400, 8, 0x328a_efef);
     for row in data.iter_mut().take(4) {
         row[0] = 1e38;
         row[1] = -1e38;
@@ -894,10 +894,11 @@ fn the_entry_sort_keeps_its_insertion_order() {
     let mut tie_bearing = 0usize;
     let mut tied_pairs = 0usize;
     // A layer zero list runs to `2 * m + 1`, which is 33 at the shipped `m` and
-    // 513 at the largest `m` the index accepts. Lengths above 20 are the ones
-    // that matter most, since that is where the standard library stops running
-    // a plain insertion sort and starts merging.
-    for len in 1..=130usize {
+    // 513 at the largest `m` the index accepts, so every length to 513 is run.
+    // Lengths above 20 are the ones that matter most, since that is where the
+    // standard library stops running a plain insertion sort and starts
+    // merging.
+    for len in 1..=513usize {
         for _ in 0..40 {
             // A small number of distinct distances, so ties are the rule.
             let distinct = 1 + (next() % 6) as usize;
@@ -1094,11 +1095,12 @@ fn the_level_seed_resets_the_generator() {
 /// being prevented.
 #[test]
 fn the_reservation_is_capped_in_bytes() {
-    // What `MAX_EXPECTED_SIZE` admits, at dimension 1,536 and `m` 16, with a
-    // span of 5.
+    // What `MAX_EXPECTED_SIZE` admits, at dimension 1,536 and `m` 16, with
+    // the span `MutableGraph::new` takes for that declaration.
     let declared = 100_000_000usize;
-    let per_record = 20 + 1536 * 4 + 33 * 4 + 5 * 4 + (10 + 17 * 4usize).div_ceil(15);
-    let reserved = reserved_records::<f32>(1536, 16, 5, declared);
+    let span = expected_span(16, declared);
+    let per_record = 20 + 1536 * 4 + 33 * 4 + span * 4 + (10 + 17 * 4usize).div_ceil(15);
+    let reserved = reserved_records::<f32>(1536, 16, span, declared);
     let uncapped = declared * per_record;
     let capped = reserved * per_record;
     println!(
@@ -1432,7 +1434,7 @@ where
 /// goes on until its heap holds the width.
 #[test]
 fn a_traversal_under_a_sparse_predicate_returns_the_nearest_admitted_points() {
-    let data = sample_vectors(1_000, 8, 0x0223);
+    let data = sample_vectors(1_000, 8, 0x5c39);
     let (graph, store) = build(&data, 16, 64, L2Dist {});
     assert!(
         base_layer_strongly_connected(&graph),
@@ -1460,7 +1462,7 @@ fn a_traversal_under_a_sparse_predicate_returns_the_nearest_admitted_points() {
         assert!(page.iter().all(|hit| admits(&hit.position)));
     }
 
-    let sparse = crate::test_vectors::clustered(400, 2, 0x0223);
+    let sparse = crate::test_vectors::clustered(400, 2, 0x5c39);
     let (graph, store) = build(&sparse, 2, 16, L2Dist {});
     assert!(
         base_layer_strongly_connected(&graph),
@@ -1532,7 +1534,7 @@ where
 /// return pages they do not.
 #[test]
 fn a_predicate_admitting_every_point_returns_the_unfiltered_page() {
-    let data = sample_vectors(300, 8, 0x0227);
+    let data = sample_vectors(300, 8, 0x5aeb);
     let (graph, store) = build(&data, 8, 32, L2Dist {});
     let every = |_: &usize| true;
     for q in [0usize, 77, 299] {
@@ -1548,7 +1550,7 @@ fn a_predicate_admitting_every_point_returns_the_unfiltered_page() {
         }
     }
 
-    let sparse = crate::test_vectors::clustered(400, 2, 0x0223);
+    let sparse = crate::test_vectors::clustered(400, 2, 0x5c39);
     let (graph, store) = build(&sparse, 2, 16, L2Dist {});
     let bits = |page: &[super::GraphHit]| -> Vec<(usize, u32)> {
         page.iter()
@@ -1579,7 +1581,7 @@ fn a_predicate_admitting_every_point_returns_the_unfiltered_page() {
 #[test]
 fn a_twin_keeps_the_neighbours_the_rule_selects_past_it() {
     for m in [2usize, 8] {
-        let mut data = sample_vectors(400, 8, 0x0224);
+        let mut data = sample_vectors(400, 8, 0x14ec);
         let original = 123;
         data.push(data[original].clone());
         let (graph, store) = build(&data, m, 64, L2Dist {});
@@ -1724,8 +1726,8 @@ fn a_twin_keeps_its_neighbours_on_every_graph_kind() {
     // scores the rows it is given, so one holds rows of lengths from a half to
     // eight tenths with the head the longest, at nine tenths. Under the inner
     // product the head is three times its length, so it is the nearest.
-    let plain = sample_vectors(N, 8, 0x0229);
-    let unit = unit_sample_vectors(N, 8, 0x022b);
+    let plain = sample_vectors(N, 8, 0x65d4);
+    let unit = unit_sample_vectors(N, 8, 0x2636);
     let scaled: Vec<Vec<f32>> = unit
         .iter()
         .enumerate()
@@ -1861,7 +1863,7 @@ fn a_twin_keeps_its_neighbours_on_every_graph_kind() {
     // one, so its codes there are not zero.
     let fitted = Arc::new(Int8Codec::fit(5, &[vec![0.0, 0.0, 0.0, 0.0, 1.0]]).unwrap());
     let cosine5 = Int8Dist::new(fitted.clone(), Int8Metric::Cosine);
-    let mut rows5: Vec<Vec<i8>> = sample_vectors(N, 5, 0x022d)
+    let mut rows5: Vec<Vec<i8>> = sample_vectors(N, 5, 0x6ecf)
         .iter()
         .enumerate()
         .map(|(at, s)| {
@@ -1909,14 +1911,14 @@ fn a_twin_keeps_its_neighbours_on_every_graph_kind() {
     // only in the sign of dimension 7, which every other point holds at
     // zero. The pair lies about a point none of the others holds, at three
     // times its length under the inner product.
-    let flat: Vec<Vec<f32>> = sample_vectors(N, 8, 0x022f)
+    let flat: Vec<Vec<f32>> = sample_vectors(N, 8, 0x779a)
         .into_iter()
         .map(|mut v| {
             v[7] = 0.0;
             v
         })
         .collect();
-    let centre = sample_vectors(1, 8, 0x0231)[0].clone();
+    let centre = sample_vectors(1, 8, 0x6389)[0].clone();
     let pair = |rows: &[Vec<f32>], centre: &[f32], a: f32| -> Vec<Vec<f32>> {
         let mut data = rows.to_vec();
         for sign in [1.0f32, -1.0] {
@@ -2016,7 +2018,7 @@ fn a_twin_keeps_its_neighbours_on_every_graph_kind() {
 
     // Copies of one row fill no list: the last of 3 m copies keeps one copy
     // and the neighbours the rule selects past them.
-    let row = sample_vectors(1, 8, 0x0233)[0].clone();
+    let row = sample_vectors(1, 8, 0x13ae)[0].clone();
     let mut copies = plain.clone();
     copies.extend((0..3 * M).map(|_| row.clone()));
     let (graph, _) = build(&copies, M, 64, L2Dist {});
@@ -2141,8 +2143,8 @@ fn place(graph: &mut VectorGraph, kind: &StructureKind, vector: &[f32], id: usiz
 #[test]
 fn every_graph_kind_holds_its_structure_under_random_writes() {
     let budget = structure_insertions();
-    let sample = sample_vectors(1_000, 8, 0x0224_5eed);
-    let units = unit_sample_vectors(1_000, 8, 0x0224_5eed);
+    let sample = sample_vectors(1_000, 8, 0x429e_e5f3);
+    let units = unit_sample_vectors(1_000, 8, 0x429e_e5f3);
     let trained = |space: &str| {
         let pq = Arc::new(PQ::new(8, 4, 4, 1_000, None));
         pq.train(if space == "cosine" { &units } else { &sample })
@@ -2168,7 +2170,7 @@ fn every_graph_kind_holds_its_structure_under_random_writes() {
     );
     for (k, kind) in kinds.iter().enumerate() {
         let label = kind.label();
-        let mut state = 0x0224_0000_5eed_0001u64 ^ ((k as u64) << 40);
+        let mut state = 0x21b1_8718_ed3b_5957u64 ^ ((k as u64) << 40);
         let mut draw = move |bound: usize| {
             state ^= state << 13;
             state ^= state >> 7;
@@ -2184,7 +2186,7 @@ fn every_graph_kind_holds_its_structure_under_random_writes() {
                 raw
             }
         };
-        let mut graph = kind.empty(4 + draw(5), 0x0224 + k as u64);
+        let mut graph = kind.empty(4 + draw(5), 0x14ec + k as u64);
         let mut held: BTreeMap<usize, Placed> = BTreeMap::new();
         let (mut inserted, mut since_rebuild, mut next_id) = (0usize, 0usize, 0usize);
         let (mut step, mut rebuilds, mut stranded) = (0usize, 0usize, 0usize);
@@ -2230,7 +2232,7 @@ fn every_graph_kind_holds_its_structure_under_random_writes() {
                 let mut order: Vec<(u32, usize)> =
                     held.iter().map(|(&id, placed)| (placed.node, id)).collect();
                 order.sort_unstable();
-                graph = kind.empty(4 + draw(5), 0x0224 + k as u64 + rebuilds as u64);
+                graph = kind.empty(4 + draw(5), 0x14ec + k as u64 + rebuilds as u64);
                 for (_, id) in order {
                     let v = held[&id].vector.clone();
                     let node = place(&mut graph, kind, &v, id);

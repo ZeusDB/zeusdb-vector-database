@@ -145,7 +145,7 @@ fn mix(seed: u64) -> u64 {
 /// which `a` is one in ten, `tag`, `i` and a unique `u`, and a sparse half
 /// three times in four.
 fn record(i: usize) -> ParsedRecord {
-    let mut state = i as u64 ^ 0x00c1_05e0_0206;
+    let mut state = i as u64 ^ 0x548a_fc60_f0c4;
     let mut next = || {
         state = mix(state);
         state
@@ -388,7 +388,7 @@ fn both_copies(collection: &Collection, replace: bool, label: &str) {
     });
     let timed = graph.as_ref().and_then(DenseIndex::time_graph);
     let ((closed, closed_text), (copied, copied_text)) =
-        collection.close_up_both_copies(graph, timed);
+        collection.close_up_and_copy_every_part(graph, timed);
     assert_eq!(closed_text, copied_text, "{label}: the id text let go of");
     assert_eq!(
         closed.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
@@ -421,7 +421,7 @@ fn both_copies(collection: &Collection, replace: bool, label: &str) {
 /// and the graph's positions by node, and the sparse space's lists, record
 /// table, lengths, live and dead sets and counts.
 #[test]
-fn the_close_up_leaves_what_the_close_up_that_copied_every_part_leaves() {
+fn the_close_up_leaves_what_the_routine_that_copies_every_part_leaves() {
     for (kind, unlink, weighting, expected) in [
         (Kind::Raw, Unlink::Lazy, Weighting::Dot, 100usize),
         (Kind::Raw, Unlink::Strand, Weighting::BM25, 50_000),
@@ -1161,11 +1161,11 @@ fn searches_run_while_the_build_is_held_and_wait_only_for_the_swap() {
         let wrote = answer_after(
             &writer,
             limit,
-            "the second writer returns once the close-up is done",
+            "the second writer returns once the close-up's swap is done",
         );
         assert!(
             wrote >= swapped.recv().unwrap(),
-            "the second writer went once the close-up was done"
+            "the second writer goes after the close-up's swap"
         );
         assert_eq!(holes(&collection), 0, "the close-up ran");
         assert_eq!(after_swap, probes.all(&collection));

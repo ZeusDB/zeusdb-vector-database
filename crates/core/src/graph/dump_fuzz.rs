@@ -468,7 +468,7 @@ pub(crate) fn draw_op(rng: &mut Rng, len: usize, layout: &Layout) -> Op {
         },
         #[expect(
             clippy::cast_possible_truncation,
-            reason = "a pick taken modulo the entries and a value taken modulo the nodes, so any                       bits of a draw serve"
+            reason = "a pick taken modulo the entries and a value taken modulo the nodes, so any bits of a draw serve"
         )]
         _ => Op::Target {
             pick: rng.draw() as usize,

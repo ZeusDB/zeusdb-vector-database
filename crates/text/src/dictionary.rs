@@ -3,9 +3,9 @@
 //!
 //! # The structure
 //!
-//! One hash map from the term to its id, and nothing else. Ids are issued
-//! from zero in the order terms first arrive, so the map's size is the next
-//! id. The term is stored once, as the map's key. The id-to-term direction
+//! One hash map from the term to its id, with the buckets of its table kept
+//! beside it, and nothing else. Ids are issued from zero in the order terms
+//! first arrive, so the map's size is the next id. The term is stored once, as the map's key. The id-to-term direction
 //! is needed only when the dictionary is written out, and is built then by
 //! sorting the entries, which costs a save one sort of the vocabulary and
 //! costs every lookup nothing.
@@ -20,6 +20,8 @@
 //! A term is never removed, since the postings that carried its id may be
 //! gone while the id stays the term's, and a query for the term must find
 //! the same id. A compaction of the space does not shrink the dictionary.
+//! A load may key a term by the form the built-in tokenizer hands over for
+//! it, under the id it holds; see [`TermDictionary::lower_terms`].
 //!
 //! # How it is written
 //!
@@ -32,9 +34,13 @@
 //! left of the payload, so nothing is sized from a field the payload has not
 //! earned. The collection owns the artefact this becomes.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
-use zeusdb_vector_core::{frame_begin, frame_finish, unframe, Error, FrameEncoding, FrameKind};
+use zeusdb_vector_core::{
+    frame_begin, frame_finish, unframe, Error, FrameEncoding, FrameKind, SizedMap,
+};
+
+use crate::tokenizer::lowercase_form;
 
 /// Bytes a term costs at least, being its length and one byte of text.
 const TERM_MIN_BYTES: usize = 5;
@@ -81,7 +87,7 @@ pub fn refuse_term(term: &str) -> Result<(), Error> {
 /// Every distinct term a space has seen, by id.
 #[derive(Clone, Debug, Default)]
 pub struct TermDictionary {
-    ids: HashMap<Box<str>, u32>,
+    ids: SizedMap<Box<str>, u32>,
 }
 
 impl TermDictionary {
@@ -125,13 +131,65 @@ impl TermDictionary {
         self.ids.is_empty()
     }
 
-    /// Heap bytes the structure holds, by capacity, being the map's buckets
-    /// and every term's bytes. The allocator's per-term header sits outside
-    /// it.
+    /// Heap bytes the structure holds, by capacity, being the table the
+    /// map holds and every term's bytes. The allocator's per-term header
+    /// sits outside it.
     pub fn heap_bytes(&self) -> usize {
-        let buckets = self.ids.capacity() * (std::mem::size_of::<(Box<str>, u32)>() + 1);
         let terms: usize = self.ids.keys().map(|k| k.len()).sum();
-        buckets + terms
+        self.ids.table_bytes() + terms
+    }
+
+    /// Key every term the built-in tokenizer hands over in another form by
+    /// that form, and return the joins the postings must follow, each a pair
+    /// of the id whose postings move and the id that takes them, in
+    /// increasing order of the first.
+    ///
+    /// What a load does to a text space under the built-in tokenizer, once
+    /// its checkpoint is read and its journal replayed. The terms of one form
+    /// join one id, being the form's own where the dictionary holds the form,
+    /// and otherwise the lowest of theirs, which takes the form as its key.
+    /// Every other term of the form keeps its id, since the ids run from zero
+    /// without a gap, and holds no posting once the joins are made. The
+    /// result is a function of the terms and their ids alone. A second call
+    /// keys nothing and returns the joins the first returned, whose postings
+    /// have moved. A form longer than the dictionary holds refuses the call
+    /// before anything changes.
+    pub fn lower_terms(&mut self) -> Result<Vec<(u32, u32)>, Error> {
+        let mut forms: BTreeMap<String, Vec<(u32, &str)>> = BTreeMap::new();
+        for (term, &id) in self.ids.iter() {
+            if let Some(form) = lowercase_form(term) {
+                forms.entry(form).or_default().push((id, term));
+            }
+        }
+        let mut keyed: Vec<(Box<str>, String)> = Vec::new();
+        let mut joins: Vec<(u32, u32)> = Vec::new();
+        for (form, mut terms) in forms {
+            terms.sort_unstable_by_key(|&(id, _)| id);
+            let into = match self.ids.get(form.as_str()) {
+                Some(&held) => held,
+                None => {
+                    refuse_term(&form)?;
+                    let (lowest, term) = terms[0];
+                    keyed.push((Box::from(term), form));
+                    lowest
+                }
+            };
+            joins.extend(
+                terms
+                    .iter()
+                    .filter(|&&(id, _)| id != into)
+                    .map(|&(id, _)| (id, into)),
+            );
+        }
+        for (term, form) in keyed {
+            let id = self
+                .ids
+                .remove(&*term)
+                .expect("the dictionary holds each term this call read from it");
+            self.ids.insert(form.into_boxed_str(), id);
+        }
+        joins.sort_unstable();
+        Ok(joins)
     }
 
     /// Every term in id order.
@@ -201,7 +259,7 @@ impl TermDictionary {
             )));
         }
         let mut dictionary = TermDictionary {
-            ids: HashMap::with_capacity(count),
+            ids: SizedMap::with_capacity(count),
         };
         for id in 0..count {
             let len = u32_of(take(4)?) as usize;
@@ -250,6 +308,64 @@ pub(crate) mod tests {
         assert_eq!(d.len(), 2);
         assert_eq!(d.terms(), ["fox", "the"]);
         assert!(d.heap_bytes() >= 6);
+    }
+
+    /// The dictionary is priced at the table its map holds and the bytes of
+    /// its terms. Interned one at a time, 1,792 terms fill a table of 2,048
+    /// buckets, each of an entry and one control byte, and the 16 control
+    /// bytes past the last bucket.
+    #[test]
+    fn the_dictionary_is_priced_at_its_table_and_its_terms() {
+        let mut d = TermDictionary::new();
+        let mut text = 0usize;
+        for k in 0..1_792usize {
+            let term = format!("t{k}");
+            text += term.len();
+            d.intern(&term).unwrap();
+        }
+        let entry = std::mem::size_of::<(Box<str>, u32)>();
+        assert_eq!(d.heap_bytes(), 2_048 * (entry + 1) + 16 + text);
+    }
+
+    /// A term the built-in tokenizer hands over in another form takes that
+    /// form under its own id where the dictionary holds the form under none.
+    /// Otherwise it joins the form's id, or the lowest id among the terms of
+    /// its form, and keeps its own id and its term. A second call keys
+    /// nothing and returns the same joins, and the bytes give the ids back.
+    #[test]
+    fn each_term_takes_the_form_the_tokenizer_hands_over() {
+        let mut d = TermDictionary::new();
+        for term in ["ǅx", "alpha", "ǆx", "ǅz", "ǅǆ", "ǆǅ"] {
+            d.intern(term).unwrap();
+        }
+        assert_eq!(d.lower_terms().unwrap(), [(0, 2), (5, 4)]);
+        let lowered = ["ǅx", "alpha", "ǆx", "ǆz", "ǆǆ", "ǆǅ"];
+        assert_eq!(d.terms(), lowered);
+        assert_eq!((d.id_of("ǅz"), d.id_of("ǅǆ")), (None, None));
+        assert_eq!(d.next_id().unwrap(), 6);
+        assert_eq!(d.lower_terms().unwrap(), [(0, 2), (5, 4)]);
+        assert_eq!(d.terms(), lowered);
+        let back = TermDictionary::decode(&d.encode(), "terms").unwrap();
+        assert_eq!(back.terms(), lowered);
+    }
+
+    /// A form longer than the dictionary holds refuses the call, and nothing
+    /// changes, not even the form within the ceiling that sorts before it.
+    #[test]
+    fn a_form_past_the_ceiling_refuses_the_call_and_changes_nothing() {
+        let mut d = TermDictionary::new();
+        for term in ["ǅx", "ǅǆ"] {
+            d.intern(term).unwrap();
+        }
+        let _lowered = Lowered::to(3);
+        assert!(matches!(
+            d.lower_terms(),
+            Err(Error::TermTooLong {
+                bytes: 4,
+                ceiling: 3
+            })
+        ));
+        assert_eq!(d.terms(), ["ǅx", "ǅǆ"]);
     }
 
     /// The bytes read back to the same ids, and every damage is refused.
@@ -381,7 +497,7 @@ pub(crate) mod tests {
                 .unwrap();
         }
         let good = d.encode();
-        let mut rng = frame_fuzz::Rng(0x5eed_7e47_e000_0138);
+        let mut rng = frame_fuzz::Rng(0x3817_4f26_61d2_3dae);
         let cases = std::env::var("ZEUSDB_FUZZ_CASES")
             .ok()
             .and_then(|v| v.parse().ok())

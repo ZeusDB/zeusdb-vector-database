@@ -944,6 +944,10 @@ pub enum Note {
     /// the bound on a sparse value allows, which makes the collection read
     /// only and which `read_only` names with its file and the bound.
     ReadOnlyBound,
+    /// The name of the sparse space, which leads outside the directory
+    /// where the load would have written it, and which makes the collection
+    /// read only.
+    ReadOnlySpaceName(String),
 }
 
 /// What a repair set aside.
@@ -1047,10 +1051,10 @@ pub struct Recovery {
     pub read_only: Option<String>,
     /// What the load records about the directory beyond these counts, in
     /// the order it met each: the values it replaced, then the features, the
-    /// generation or the value past the bound that make the collection read
-    /// only. Read through [`Recovery::replaced`],
-    /// [`Recovery::read_only_features`], [`Recovery::read_only_generation`]
-    /// and [`Recovery::read_only_bound`].
+    /// generation, the value past the bound or the sparse space's name that
+    /// make the collection read only. Read through [`Recovery::replaced`],
+    /// [`Recovery::read_only_features`], [`Recovery::read_only_generation`],
+    /// [`Recovery::read_only_bound`] and [`Recovery::read_only_space_name`].
     pub notes: Vec<Note>,
     /// What a repair set aside, where the load was asked to repair and the
     /// journal was damaged.
@@ -1098,7 +1102,8 @@ impl Recovery {
     }
 
     /// The features that make the collection read only, in name order, and
-    /// none where the medium, the generation or a value past the bound did.
+    /// none where the medium, the generation, a value past the bound or the
+    /// sparse space's name did.
     pub fn read_only_features(&self) -> Vec<&str> {
         self.notes
             .iter()
@@ -1125,6 +1130,16 @@ impl Recovery {
         self.notes
             .iter()
             .any(|note| matches!(note, Note::ReadOnlyBound))
+    }
+
+    /// The name of the sparse space that makes the collection read only,
+    /// where that name leads outside the directory and the load would have
+    /// written it.
+    pub fn read_only_space_name(&self) -> Option<&str> {
+        self.notes.iter().find_map(|note| match note {
+            Note::ReadOnlySpaceName(name) => Some(name.as_str()),
+            _ => None,
+        })
     }
 
     /// Say what happened, once, at the level each part of it earns.
@@ -1218,8 +1233,8 @@ impl Recovery {
                 directory = directory,
                 from = from.as_str(),
                 "The directory was written again at format 5.0.0 with a journal of segments, and \
-                 its journal of format version 1 was replayed into it; releases before 0.14.0 do \
-                 not open it now"
+                 its journal of format version 1 was replayed into it; a build that reads only \
+                 formats below 5.0.0 does not open it"
             );
         } else if self.checkpoint_taken == Some(CheckpointTaken::Abort) {
             info!(target: LOG_TARGET, operation = "recover_checkpoint",
@@ -1268,6 +1283,20 @@ impl Recovery {
                 "The directory was opened read only, since it holds a value past its bound; \
                  nothing on the medium changed, and every change, checkpoint and save is \
                  refused"
+            );
+            return;
+        }
+        if let Some(space) = self.read_only_space_name() {
+            warn!(target: LOG_TARGET, operation = "load_read_only",
+                directory = directory,
+                space = space,
+                reason = reason.as_str(),
+                format_version = self.format_version.as_str(),
+                replayed = self.replayed,
+                "The directory was opened read only, since its sparse space's name leads \
+                 outside it and the load would have written it; its journal was replayed in \
+                 memory, nothing on the medium changed, and every change, checkpoint, save, \
+                 journal and backup is refused"
             );
             return;
         }
@@ -1351,6 +1380,14 @@ impl Recovery {
                 directory, reason, self.format_version, replayed
             ));
         }
+        if self.read_only_space_name().is_some() {
+            return Some(format!(
+                "The directory {} was opened read only. {} It stays at format {}, and {} \
+                 records of its journal were replayed in memory. Every change, checkpoint, \
+                 save, journal and backup is refused in the words above.",
+                directory, reason, self.format_version, self.replayed
+            ));
+        }
         if !self.read_only_features().is_empty() {
             let replayed = if self.journaled {
                 format!(
@@ -1379,9 +1416,9 @@ impl Recovery {
     /// What a caller who loaded the directory with a repair is told where
     /// the repair cut the journal, being the warning the binding raises.
     /// Where the index opened read only, for the largest generation, a value
-    /// past a bound, a `read_only` feature or a medium that refused the
-    /// repair's first write, it names that cause as well, and nothing was set
-    /// aside.
+    /// past a bound, a sparse space's name that leads outside the directory,
+    /// a `read_only` feature or a medium that refused the repair's first
+    /// write, it names that cause as well, and nothing was set aside.
     pub fn repair_warning(&self, directory: &str) -> Option<String> {
         let repair = self.repair.as_ref()?;
         let damage = self.damage.as_ref()?;
@@ -1432,6 +1469,12 @@ impl Recovery {
                     reason
                 )
             }
+            (None, Some(reason)) if self.read_only_space_name().is_some() => format!(
+                "{found} {kept} {verb} left out of the replay. The directory was opened read \
+                 only. {} Nothing on the medium changed, and every change, checkpoint, save, \
+                 journal and backup is refused.",
+                reason
+            ),
             (None, Some(reason)) if !self.read_only_features().is_empty() => format!(
                 "{found} {kept} {verb} left out of the replay. The directory was opened read \
                  only, since {}. Nothing on the medium changed, and every change, save, \

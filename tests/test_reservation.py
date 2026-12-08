@@ -65,7 +65,7 @@ def test_empty_index_at_a_large_declared_size_stays_under_the_bound(m):
 # ------------------------------------------------------------
 # Test 2: A declared size at the bound does not abort the process
 # ------------------------------------------------------------
-def test_declared_size_that_previously_aborted_the_process():
+def test_a_declared_size_at_the_bound_does_not_abort_the_process():
     """expected_size 100,000,000 must not kill the interpreter.
 
     A reservation whose allocation failed would abort the process, with no

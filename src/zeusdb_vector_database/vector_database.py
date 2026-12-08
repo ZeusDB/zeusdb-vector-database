@@ -471,8 +471,7 @@ class VectorDatabase:
                 "There is no default because dim has to equal the width your embedding "
                 "model produces, and an index built at any other width rejects every "
                 "vector you add to it. Read it off one embedding with len(vector), or "
-                "pass the width your model documents, for example dim=1536 for OpenAI "
-                "text-embedding-3-small or dim=768 for most sentence-transformers models."
+                "pass the width your model documents."
             )
 
         # Centralize dim early to ensure consistency
@@ -860,7 +859,8 @@ class VectorDatabase:
                 "reported, under rerank_default_fetch with rerank_requested_fetch and "
                 "rerank_fetch_capped beside it. What the mode buys is accuracy. It "
                 "rescores candidates against true vectors, it is the only mode where "
-                "get_records() returns what you inserted, and it is the only route to "
+                "get_records() returns the raw vector it stored rather than a "
+                "reconstruction, and it is the only route to "
                 "'quantized_only' without re-adding every record. Use 'quantized_only' "
                 "where memory is the constraint, and an unquantized index with "
                 "ef_search raised where accuracy is. get_stats() reports what your own "
@@ -981,11 +981,10 @@ class VectorDatabase:
             raise ValueError(
                 "storage_mode='quantized_with_raw' is not available under type 'int8'. The "
                 "mode exists to rerank a page against the raw vectors it keeps, and a scalar "
-                "quantized graph sits between 0.006 and 0.018 of recall at 10 below a raw "
-                "graph on the three corpora it was measured on at 100,000 records, so a raw "
-                "vector kept beside every row would cost four bytes a value to recover less "
-                "than that. Use 'quantized_only', or a raw index with ef_search raised where "
-                "the last hundredth of recall matters."
+                "quantized graph ranks close to a raw graph, so a raw vector kept beside "
+                "every row would cost four bytes a value to recover the little recall the "
+                "codes lose. Use 'quantized_only', or a raw index with ef_search raised "
+                "where that recall matters."
             )
         if storage_mode != 'quantized_only':
             raise ValueError(
@@ -1013,7 +1012,7 @@ class VectorDatabase:
                 f"expected_size if the estimate is low, lower training_size, or "
                 f"drop quantization_config.",
                 UserWarning,
-                stacklevel=3
+                stacklevel=4
             )
 
         config.setdefault('max_training_vectors', None)

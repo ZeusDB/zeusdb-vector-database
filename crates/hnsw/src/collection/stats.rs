@@ -964,6 +964,7 @@ impl Collection {
         let quantizer = self.dense().pq.as_ref().map(|pq| {
             (
                 pq.is_trained(),
+                pq.codebook_memory_bytes(),
                 (pq.sdc_memory_bytes(), pq.centroid_norm_memory_bytes()),
             )
         });
@@ -974,18 +975,22 @@ impl Collection {
     /// [`Collection::try_len`].
     pub fn try_quantization_report(&self) -> Option<Option<QuantizationReport>> {
         let quantizer = match self.dense().pq.as_ref() {
-            Some(pq) => Some((pq.try_is_trained()?, pq.try_table_bytes()?)),
+            Some(pq) => Some((
+                pq.try_is_trained()?,
+                pq.try_codebook_memory_bytes()?,
+                pq.try_table_bytes()?,
+            )),
             None => None,
         };
         Some(self.quantization_report_from(quantizer))
     }
 
     /// The report, from what the product quantizer's locks hold where the
-    /// space has one: whether it is fitted, and the bytes of its symmetric
-    /// distance table and of its centroid norm table.
+    /// space has one: whether it is fitted, and the bytes of its codebook,
+    /// of its symmetric distance table and of its centroid norm table.
     fn quantization_report_from(
         &self,
-        quantizer: Option<(bool, (usize, usize))>,
+        quantizer: Option<(bool, usize, (usize, usize))>,
     ) -> Option<QuantizationReport> {
         let config = self.dense().quantization_config.as_ref()?;
         if config.is_int8() {
@@ -1009,8 +1014,9 @@ impl Collection {
             });
         }
         let quantizer = self.dense().pq.as_ref().zip(quantizer).map(
-            |(pq, (is_trained, (sdc_bytes, norm_bytes)))| {
-                let (memory_mb, total_centroids) = pq.get_memory_stats();
+            |(pq, (is_trained, codebook_bytes, (sdc_bytes, norm_bytes)))| {
+                let memory_mb = codebook_bytes as f64 / (1024.0 * 1024.0);
+                let total_centroids = pq.subvectors() * pq.num_centroids();
 
                 let original_bytes = pq.dim() * 4; // f32
                 let compressed_bytes = pq.subvectors(); // u8 per subvector
@@ -1251,7 +1257,7 @@ mod tests {
     /// freed for reuse, and is a smaller table.
     #[test]
     fn a_removal_leaves_the_codes_table_priced_at_the_buckets_it_holds() {
-        let vectors = zeusdb_vector_core::test_support::clustered(1_792, 16, 0x0022_6d01);
+        let vectors = zeusdb_vector_core::test_support::clustered(1_792, 16, 0x7acb_bc7b);
         // 2,048 buckets of an id and its code, a control byte a bucket, and
         // the sixteen control bytes past the last bucket.
         let table = 2_048 * (std::mem::size_of::<(String, Vec<u8>)>() + 1) + 16;

@@ -59,7 +59,7 @@ use crate::conversion::{
 use crate::durability::parse_durability;
 use crate::PyEngineError;
 use input::{Parsed, SparseInput};
-use numpy::{PyArray1, PyArray2, PyArrayMethods, PyUntypedArray, PyUntypedArrayMethods};
+use numpy::{PyArray1, PyArrayMethods, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 use query::{page_to_python, plan_to_python};
@@ -874,52 +874,39 @@ impl HNSWIndex {
             // reads out of the array's buffer, and read it one Python float at a
             // time.
             //
-            // `cast` is a type check rather than a conversion attempt, so it
-            // cannot claim an input that is not an array of that dtype, and it is
-            // safe above `extract` in a way `extract` is not above it. `add`
-            // dispatches this way at every arm as well.
+            // `Rows::of` is a type check rather than a conversion attempt, so it
+            // cannot claim an input that is not a two dimensional array of
+            // `float32` or `float64`, and it is safe above `extract` in a way
+            // `extract` is not above it. `add` reads a batch through it as well.
             //
-            // The `f64` arm sits between them. NumPy's default dtype is `f64`, so
-            // `np.random.rand(32, 1536)` is the common shape rather than an unusual
-            // one, and without an arm of its own it falls to `extract` and is read
-            // one Python float at a time. The conversion is the same rounding
+            // It takes `float64` as well as `float32`. NumPy's default dtype is
+            // `f64`, so `np.random.rand(32, 1536)` is the common shape rather than
+            // an unusual one, and read through `extract` it would be read one
+            // Python float at a time. The narrowing is the same rounding
             // `extract::<f32>` performs per element, so the values are identical.
-            let queries = if let Ok(np_array) = vector.cast::<PyArray2<f32>>() {
+            // It takes either byte order, reading a copy in the machine's order
+            // of an array in the other, so such a batch is refused and read as
+            // one in the machine's order is.
+            let queries = if let Some(rows) = input::Rows::of(&vector)? {
                 // Format: NumPy 2-D array (N, dims), read by rows, in place
-                // where it is C-ordered and aligned; see `input::c_ordered`.
-                let readonly = input::c_ordered(np_array)?.readonly();
-                let shape = readonly.shape();
+                // where it is C-ordered, aligned and in the machine's byte
+                // order; see `input::Rows`.
+                Self::validate_batch_array_shape(rows.shape(), dim)?;
 
-                Self::validate_batch_array_shape(shape, dim)?;
-
-                let flat = readonly.as_slice()?;
-                let batch: Vec<Vec<f32>> = flat.chunks(dim).map(|chunk| chunk.to_vec()).collect();
-                debug!(
-                    operation = "batch_search_numpy",
-                    batch_size = batch.len(),
-                    "Starting NumPy batch search"
-                );
-                Queries::Batch(batch)
-            } else if let Ok(np_array) = vector.cast::<PyArray2<f64>>() {
-                // Format: NumPy 2-D array of f64, read by rows and narrowed in
-                // one pass.
-                let readonly = input::c_ordered(np_array)?.readonly();
-                let shape = readonly.shape();
-
-                Self::validate_batch_array_shape(shape, dim)?;
-
-                let flat = readonly.as_slice()?;
-                #[expect(clippy::cast_possible_truncation, reason = "a value narrowed to the f32 the index stores, not an offset, a count, an index or an id")]
-                let batch: Vec<Vec<f32>> = flat
-                    .chunks(dim)
-                    .map(|chunk| chunk.iter().map(|&value| value as f32).collect())
-                    .collect();
-                debug!(
-                    operation = "batch_search_numpy",
-                    batch_size = batch.len(),
-                    dtype = "f64",
-                    "Starting NumPy batch search"
-                );
+                let batch: Vec<Vec<f32>> = rows.flat(dim)?.chunks(dim).map(<[f32]>::to_vec).collect();
+                match rows {
+                    input::Rows::F32(_) => debug!(
+                        operation = "batch_search_numpy",
+                        batch_size = batch.len(),
+                        "Starting NumPy batch search"
+                    ),
+                    input::Rows::F64(_) => debug!(
+                        operation = "batch_search_numpy",
+                        batch_size = batch.len(),
+                        dtype = "f64",
+                        "Starting NumPy batch search"
+                    ),
+                }
                 Queries::Batch(batch)
             } else if let Some(refused) = input::unreal_query(&vector) {
                 // An array of a dtype that does not hold real numbers, as the
@@ -1021,6 +1008,12 @@ impl HNSWIndex {
                 })
             })
             .map_err(|error| input::with_given(error, &vector))?;
+            // The hits of every page, counted before the pages become Python
+            // objects.
+            let results_count: usize = match &pages {
+                Pages::One(hits) => hits.len(),
+                Pages::Batch(batches) => batches.iter().map(QueryHits::len).sum(),
+            };
             let result: Py<PyAny> = match pages {
                 Pages::One(hits) => PyList::new(py, hits_to_python(hits, py)?)?.into(),
                 Pages::Batch(batches) => {
@@ -1029,13 +1022,6 @@ impl HNSWIndex {
             };
 
             let duration_ms = start_time.elapsed().as_millis();
-            let results_count = {
-                let any = result.bind(py);
-                match any.cast::<PyList>() {
-                    Ok(list) => list.len(),
-                    Err(_) => 0,
-                }
-            };
 
             debug!(
                 operation = "search_complete",

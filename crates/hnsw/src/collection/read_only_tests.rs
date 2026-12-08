@@ -230,7 +230,7 @@ fn a_journal_of_segments_with_a_torn_tail_and_a_torn_roll_opens_read_only() {
 /// open on such a medium as on any other: nothing ties their collection to
 /// the directory, so it is not read only.
 #[test]
-fn a_checkpoint_alone_and_an_unjournaled_directory_open_as_they_always_have() {
+fn a_checkpoint_alone_and_an_unjournaled_directory_open_as_on_any_other_medium() {
     for name in FIXTURES {
         let temp = TempDir::new("read-only-tests");
         let path = copy_fixture(name, &temp.0);
@@ -381,6 +381,9 @@ impl Storage for Fails {
             FailAt::CreateJournal(kind) => Err(failure(kind)),
             _ => self.inner.create_journal(),
         }
+    }
+    fn remove_empty_journal(&self) -> io::Result<()> {
+        self.inner.remove_empty_journal()
     }
     fn journal_dir(&self) -> Box<dyn JournalDir> {
         match self.at {
@@ -768,4 +771,64 @@ fn a_fixture_left_aside_under_real_read_only_permissions_opens_where_it_stands()
     assert!(!report.restored_from_aside);
     holds_fixture(&collection, FIXTURES[2]).unwrap();
     assert_eq!(after, before);
+}
+
+/// The withdrawal after a refused append returns as it is every refusal of
+/// a sink that takes no record, under each of its five causes, and leaves no
+/// fault, so a later removal meets the sink's own refusal and not a fault's
+/// words.
+#[test]
+fn a_sink_that_takes_no_record_leaves_no_fault_whatever_its_cause() {
+    use super::OperationSink;
+    use crate::journal::{PastBound, ReadOnlyCause, ReadOnlySink};
+    use zeusdb_vector_core::OperationKind;
+
+    let causes = [
+        (
+            "medium",
+            ReadOnlyCause::Medium("the medium refuses writes".to_string()),
+        ),
+        (
+            "features",
+            ReadOnlyCause::Features(vec!["unknown".to_string()]),
+        ),
+        ("generation", ReadOnlyCause::Generation(u64::MAX)),
+        (
+            "bound",
+            ReadOnlyCause::Bound(PastBound {
+                file: "vectors.bin".to_string(),
+                detail: "a value".to_string(),
+                allowed: "2^62".to_string(),
+            }),
+        ),
+        (
+            "space name",
+            ReadOnlyCause::SpaceName("../outside".to_string()),
+        ),
+    ];
+    for (label, cause) in causes {
+        let declaration = Declaration::validate(4, "l2", 4, 50, 100, vec![]).unwrap();
+        let collection = Collection::build(declaration, None);
+        let added = collection.add_records(vec![record(0, 4)], vec![], false);
+        assert_eq!(added.total_errors, 0, "{label}");
+        let mut sink = ReadOnlySink::new(PathBuf::from("held.zdb"), cause, 0);
+        let refusal = sink.append(OperationKind::Insert, &[]).unwrap_err();
+        let words = refusal.to_string();
+        assert!(collection.attach_sink(Box::new(sink)).is_none(), "{label}");
+        assert_eq!(
+            collection.withdraw_records(refusal).to_string(),
+            words,
+            "{label}"
+        );
+        assert!(
+            collection.sink_fault().is_none(),
+            "{label}: the refusal left a fault"
+        );
+        let removed = collection.remove_points(&["new0".to_string()]);
+        assert_eq!(
+            removed.map_err(|error| error.to_string()),
+            Err(words),
+            "{label}"
+        );
+    }
 }

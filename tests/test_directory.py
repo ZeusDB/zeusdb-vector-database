@@ -126,6 +126,23 @@ def test_metadata_is_compact_and_names_the_records_holding_a_field(tmp_path):
     assert loaded.get_records(["r1"])[0]["metadata"] == {}
 
 
+def test_a_metadata_integer_past_the_signed_range_comes_back_as_that_integer(tmp_path):
+    """An integer from 2**63 to 2**64 - 1 that metadata.json holds comes
+    back from a load as that integer."""
+    index = build(20)
+    path = tmp_path / "wide-integer.zdb"
+    index.save(str(path))
+    held = json.loads((path / "metadata.json").read_text(encoding="utf-8"))
+    held["r0"]["i"] = 2 ** 63
+    held["r10"]["i"] = 2 ** 64 - 1
+    (path / "metadata.json").write_bytes(json.dumps(held, separators=(",", ":")).encode("utf-8"))
+    repair_manifest(path, "metadata.json")
+    loaded = VectorDatabase().load(str(path))
+    found = {r["id"]: r["metadata"]["i"] for r in loaded.get_records(["r0", "r10"])}
+    assert found == {"r0": 2 ** 63, "r10": 2 ** 64 - 1}
+    assert all(type(value) is int for value in found.values())
+
+
 def test_quantization_json_carries_no_derived_fields(tmp_path):
     """quantization.json carries no memory_stats and no pq_config, and the
     manifest no compression_info. A file holding the two is read with both

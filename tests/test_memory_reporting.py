@@ -26,7 +26,7 @@ def _corpus(records, dim, seed):
     return (points / np.linalg.norm(points, axis=1, keepdims=True)).astype(np.float32)
 
 
-def _build(records, dim, storage_mode=None, seed=20260810, training_size=1000):
+def _build(records, dim, storage_mode=None, seed=32832748, training_size=1000):
     data = _corpus(records, dim, seed)
     ids = [f"m_{i}" for i in range(records)]
     config = None
@@ -296,7 +296,7 @@ def test_a_record_pays_for_the_metadata_it_carries_and_no_table_for_it():
     count and the configuration.
     """
     records, dim = 6000, 32
-    data = _corpus(records, dim, 20260904)
+    data = _corpus(records, dim, 57348177)
     ids = [f"m_{i}" for i in range(records)]
     metas = [{"category": f"c{i % 20}", "year": 1990 + i % 30} for i in range(records)]
 
@@ -323,7 +323,7 @@ def test_metadata_json_names_the_records_holding_a_field(tmp_path):
     import json
 
     records, dim = 200, 8
-    data = _corpus(records, dim, 20260905)
+    data = _corpus(records, dim, 53108452)
     ids = [f"m_{i}" for i in range(records)]
     metas = [{"category": f"c{i % 5}"} if i % 2 else {} for i in range(records)]
     index = VectorDatabase().create("hnsw", dim=dim, expected_size=records)
@@ -413,7 +413,7 @@ def test_the_raw_vector_key_prices_the_block_and_not_the_payload():
 
     # An understated one, where the block has doubled past the declaration and
     # carries what the last doubling left.
-    data = _corpus(records, dim, 20260810)
+    data = _corpus(records, dim, 32832748)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
         short = VectorDatabase().create("hnsw", dim=dim, expected_size=500)
@@ -436,7 +436,7 @@ def test_the_reserved_figure_is_what_a_shrink_returns():
     no slack once it has run.
     """
     records, dim = 6000, 64
-    data = _corpus(records, dim, 20260810)
+    data = _corpus(records, dim, 32832748)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
         index = VectorDatabase().create("hnsw", dim=dim, expected_size=500)
@@ -513,12 +513,14 @@ def test_the_raw_store_a_training_rebuild_opens_is_sized_for_the_declaration():
     reserved for the declared size, so the block is the payload where the
     declaration covers the records. Left at the record count present at
     training, which is the training sample, it would double its way up and end
-    holding up to twice the vectors it has.
+    holding up to twice the vectors it has. The record count is not a power of
+    two times the sample, so a store that doubled from the sample would hold
+    4,000 rows for 3,000 vectors.
 
     The unquantized arm is the control. Its store is reserved at creation and
     is exact here.
     """
-    records, dim, training = 4000, 64, 1000
+    records, dim, training = 3000, 64, 1000
     payload_mb = records * dim * 4 / (1024 * 1024)
 
     raw, _ = _build(records, dim, None)

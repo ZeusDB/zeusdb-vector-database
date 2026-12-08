@@ -219,7 +219,7 @@ fn filled(quantization: Option<StorageMode>, n: usize) -> Collection {
     let quantization =
         quantization.map(|mode| declaration.quantization(4, 4, 1000, None, mode).unwrap());
     let collection = Collection::build(declaration, quantization);
-    let vectors = clustered(n, dim, 0x0018_2001);
+    let vectors = clustered(n, dim, 0x7927_df11);
     let records: Vec<ParsedRecord> = vectors
         .iter()
         .enumerate()
@@ -741,7 +741,7 @@ fn no_mutation_of_a_framed_artefact_panics_its_reader() {
     let rows = framed(FrameKind::Int8Rows, 4, &rows_payload);
     let counter = 8;
     let increasing = |held: &[usize]| held.windows(2).all(|pair| pair[0] < pair[1]);
-    let mut rng = frame_fuzz::Rng(0x5eed_0182_f4a3_0001);
+    let mut rng = frame_fuzz::Rng(0x5970_99ae_326f_07b6);
     let cases = framed_cases();
     let mut reached = [0usize; 6];
     for _ in 0..cases {
@@ -1409,7 +1409,7 @@ fn an_old_mappings_whose_two_maps_disagree_is_refused() {
 #[test]
 fn a_directory_written_before_format_4_opens_with_everything_it_held() {
     let temp = TempDir::new();
-    let vectors = clustered(8, 8, 0x0018_2002);
+    let vectors = clustered(8, 8, 0x22a5_33e8);
     for (label, mode, version) in [
         ("raw", None, "1.1.0"),
         ("qraw", Some(StorageMode::QuantizedWithRaw), "2.0.0"),
@@ -1464,7 +1464,7 @@ fn a_load_files_records_in_internal_id_order_from_either_layout() {
         .map(|i| format!("r{i}\u{e9}"))
         .collect();
     assert!(collection.remove_points(&gone).unwrap().is_empty());
-    let vectors = clustered(60, 8, 0x0018_2003);
+    let vectors = clustered(60, 8, 0x4d53_9910);
     let overwrites: Vec<ParsedRecord> = (0..60)
         .map(|i| record(&format!("r{}\u{e9}", 593 - 8 * i), &vectors[i], "z", -1))
         .collect();
@@ -2185,7 +2185,7 @@ fn a_counter_past_the_last_id_is_held_to_it_below_format_4_and_refused_from_it()
             let message = refused(loaded);
             assert!(
                 message.contains(&format!(
-                    "config.json: id_counter is {past}, and an internal id is a graph node index"
+                    "config.json: id_counter is {past}, and an internal id is held to a u32"
                 )),
                 "{version}: {message}"
             );
@@ -2456,7 +2456,7 @@ fn the_old_stores_are_held_to_the_mappings_as_the_framed_ones_are() {
     only.save(path.to_str().unwrap()).unwrap();
     as_old(&path, "1.0.0");
     assert!(!path.join("vectors.bin").exists());
-    let vectors = clustered(1050, 8, 0x0018_2001);
+    let vectors = clustered(1050, 8, 0x7927_df11);
     let training: Vec<(String, Vec<f32>)> = (0..1000)
         .map(|i| (format!("r{i}\u{e9}"), vectors[i].clone()))
         .collect();
@@ -2530,7 +2530,7 @@ fn a_load_sizes_the_metadata_entries_once_whatever_order_the_file_names_them_in(
         let declaration =
             Declaration::validate(8, "l2", 6, 60, expected_size, vec!["cat".to_string()]).unwrap();
         let collection = Collection::build(declaration, None);
-        let vectors = clustered(records, 8, 0x0018_2004);
+        let vectors = clustered(records, 8, 0x39f5_5b0f);
         let batch: Vec<ParsedRecord> = vectors
             .iter()
             .enumerate()

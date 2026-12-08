@@ -144,6 +144,37 @@ idx.add({'vectors': vals})
     assert list(tmp_path.iterdir()) == []
 
 # ------------------------------------------------------------
+# The hits a search counts
+# ------------------------------------------------------------
+_SEARCH_COUNTS = r"""
+import numpy as np
+import zeusdb_vector_database as zdb
+v = zdb.VectorDatabase()
+idx = v.create('hnsw', dim=4)
+vals = np.arange(24, dtype='float32').reshape(6, 4)
+idx.add({'vectors': vals.tolist(), 'ids': [f'r{i}' for i in range(6)]})
+idx.search(vals[:3], top_k=2)
+idx.search(vals[0], top_k=4)
+"""
+
+
+def test_search_complete_counts_the_hits_of_every_page(tmp_path):
+    """results_count of a search_complete record is the hits of every page
+    of a batch, and the hits of the one page of a single query."""
+    log_file = tmp_path / "zeus.log"
+    _run_script_with_logging_env(
+        _SEARCH_COUNTS,
+        ZEUSDB_LOG_LEVEL="debug",
+        ZEUSDB_LOG_FORMAT="json",
+        ZEUSDB_LOG_TARGET="file",
+        ZEUSDB_LOG_FILE=str(log_file),
+    )
+    entries = _json_lines(log_file.read_text(encoding="utf-8", errors="ignore"))
+    counts = [entry["fields"]["results_count"] for entry in entries
+              if entry["fields"].get("operation") == "search_complete"]
+    assert counts == [6, 4]
+
+# ------------------------------------------------------------
 # The environment matrix
 # ------------------------------------------------------------
 # _auto_configure_logging() is guarded by a module level _logging_configured
@@ -1273,6 +1304,40 @@ def test_the_python_layer_writes_its_json_records_where_warnings_are_errors(tmp_
     [record] = [entry for entry in _json_lines(err) if entry.get("logger") == "zeusdb.vector"]
     assert record["message"] == "a record"
     assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z", record["timestamp"])
+
+
+_JSON_RECORD_FIELDS = r"""
+import asyncio
+import logging
+import zeusdb_vector_database
+logger = logging.getLogger("zeusdb.vector")
+logger.warning("plain")
+logger.warning("with a field", extra={"operation": "probe"})
+
+
+async def main():
+    logger.warning("in a task")
+
+
+asyncio.run(main())
+print("logged")
+"""
+
+
+def test_a_json_record_carries_the_fields_a_call_adds_and_no_other_attribute(tmp_path):
+    """A JSON record of the Python layer holds its own keys and the fields a
+    call adds through extra, and no other attribute of the log record, such
+    as taskName, which every record holds from Python 3.12, a record logged
+    inside a task among them."""
+    code, out, err = _import_in(_JSON_RECORD_FIELDS, tmp_path, ENVIRONMENT="development",
+                                ZEUSDB_LOG_LEVEL="info", ZEUSDB_LOG_FORMAT="json",
+                                ZEUSDB_LOG_CONSOLE="true")
+    assert code == 0 and out.strip() == "logged", err[-2000:]
+    records = [entry for entry in _json_lines(err) if entry.get("logger") == "zeusdb.vector"]
+    assert [record["message"] for record in records] == ["plain", "with a field", "in a task"]
+    own = {"level", "logger", "message", "module", "function", "line", "timestamp",
+           "timestamp_epoch"}
+    assert [set(record) for record in records] == [own, own | {"operation"}, own], records
 
 
 # ------------------------------------------------------------

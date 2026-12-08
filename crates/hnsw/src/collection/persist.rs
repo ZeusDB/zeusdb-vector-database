@@ -156,7 +156,7 @@ fn refuse_journaled_target(storage: &dyn Storage, path: &str) -> Result<(), Erro
     })
 }
 use zeusdb_vector_sparse::{PostingsIndex, Weighting};
-use zeusdb_vector_text::{TermDictionary, Tokenizer};
+use zeusdb_vector_text::{TermDictionary, Tokenizer, TokenizerConfig};
 
 /// The target every record this file emits carries. See the parent module.
 const LOG_TARGET: &str = "zeusdb_vector_database::hnsw_index::persist";
@@ -1214,7 +1214,7 @@ impl Collection {
         if !in_place {
             let sink = self.detach_sink_locked();
             if created {
-                let _ = std::fs::remove_dir(storage.journal_path());
+                let _ = storage.remove_empty_journal();
             }
             drop(sink);
         }
@@ -1265,6 +1265,38 @@ impl Collection {
         if let Some(text) = self.sparse().and_then(|space| space.text.as_ref()) {
             *text.dictionary.write().unwrap() = dictionary;
         }
+    }
+
+    /// Read each term of a text space under the built-in tokenizer as the
+    /// term that tokenizer hands over for it, once a load has read the
+    /// checkpoint and replayed any journal and before it writes anything.
+    /// The dictionary keys each term by its form and names the joins the
+    /// postings follow; see [`TermDictionary::lower_terms`] and
+    /// [`PostingsIndex::join_dimension`].
+    ///
+    /// Each record of a journal names the ids the terms held when it was
+    /// written, so the joins wait for the replay. Every step is a function
+    /// of the dictionary and the postings the replay left, so two loads of
+    /// one checkpoint and journal hold the same collection, and a record the
+    /// journal takes after such a load names ids each of them holds. A space
+    /// under a caller's tokenizer is left as it is. Under the index's guard
+    /// and then the dictionary's. For persistence loading only.
+    pub(crate) fn lower_saved_terms(&self) -> Result<(), Error> {
+        let Some(space) = self.sparse() else {
+            return Ok(());
+        };
+        let Some(text) = space.text.as_ref() else {
+            return Ok(());
+        };
+        if text.tokenizer.config() != TokenizerConfig::Simple {
+            return Ok(());
+        }
+        let mut index = space.index.write().unwrap();
+        let mut dictionary = text.dictionary.write().unwrap();
+        for (from, into) in dictionary.lower_terms()? {
+            index.join_dimension(from, into);
+        }
+        Ok(())
     }
 
     /// Restore the graph the save wrote, instead of rebuilding it

@@ -625,7 +625,7 @@ mod tests {
     fn no_mutation_of_a_valid_artefact_panics_the_reader() {
         let index = filled();
         let good = encode(&index);
-        let mut rng = frame_fuzz::Rng(0x5eed_5b45_e000_0138);
+        let mut rng = frame_fuzz::Rng(0x2f6e_9c30_ee91_a8fa);
         let cases = std::env::var("ZEUSDB_FUZZ_CASES")
             .ok()
             .and_then(|v| v.parse().ok())

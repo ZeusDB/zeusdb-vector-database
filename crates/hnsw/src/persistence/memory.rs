@@ -239,6 +239,10 @@ impl Storage for MemStorage {
         Err(Self::unsupported("journal"))
     }
 
+    fn remove_empty_journal(&self) -> io::Result<()> {
+        Err(Self::unsupported("journal"))
+    }
+
     fn journal_dir(&self) -> Box<dyn JournalDir> {
         Box::new(NoJournal {
             path: self.journal.clone(),

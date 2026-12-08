@@ -1068,9 +1068,7 @@ impl fmt::Display for Error {
                  buffer, so sizing that buffer from the declared width is the \
                  first allocation this index makes. That allocation is not \
                  fallible: above this bound the process aborts rather than \
-                 raising. One vector at the ceiling is {} bytes, an order of \
-                 magnitude above the widest embedding any published model \
-                 produces.",
+                 raising. One vector at the ceiling is {} bytes.",
                 source,
                 max,
                 dim,
@@ -1090,8 +1088,8 @@ impl fmt::Display for Error {
                  on the first add() and the process aborts rather than raising. The \
                  ceiling is eight times the neighbour budget at the largest m, being \
                  2 * 256, so the default's margin over that budget is available at \
-                 every m the index allows, and a build at the ceiling runs about \
-                 thirteen times longer than one at the default.",
+                 every m the index allows, and the time a build takes grows with the \
+                 width.",
                 source, max, value
             ),
             ExpectedSizeZero { source, value } => write!(
@@ -1108,17 +1106,10 @@ impl fmt::Display for Error {
             MBelowMinimum { source, m } => write!(
                 f,
                 "{}m must be at least 2, got {}. Layer assignment samples from a \
- scale of 1 / \
-                 ln(m), which is infinity at m 1, so every point \
- overflows the layer cap and \
-                 is redispatched uniformly across all \
- 16 layers instead of following the \
-                 exponential distribution the \
- graph depends on. Measured on 3,000 records of \
-                 32 dimensions, \
- recall at 10 was 0.0220 at m 1 against 0.6880 at m 2 and \
-                 1.0000 \
- at m 16.",
+                 scale of 1 / ln(m), which is infinity at m 1, so every point \
+                 overflows the layer cap and is redispatched uniformly across all 16 \
+                 layers instead of following the exponential distribution the graph \
+                 depends on.",
                 source, m
             ),
             MTooLarge { source, m } => write!(
@@ -1167,11 +1158,10 @@ impl fmt::Display for Error {
             Int8KeepsNoRaw => f.write_str(
                 "storage_mode='quantized_with_raw' is not available under type 'int8'. The mode \
                  exists to rerank a page against the raw vectors it keeps, and a scalar \
-                 quantized graph sits between 0.006 and 0.018 of recall at 10 below a raw \
-                 graph on the three corpora it was measured on at 100,000 records, so a raw \
-                 vector kept beside every row would cost four bytes a value to recover less \
-                 than that. Use 'quantized_only', or a raw index with ef_search raised where \
-                 the last hundredth of recall matters.",
+                 quantized graph ranks close to a raw graph, so a raw vector kept beside \
+                 every row would cost four bytes a value to recover the little recall the \
+                 codes lose. Use 'quantized_only', or a raw index with ef_search raised \
+                 where that recall matters.",
             ),
             InvalidStorageMode(message) => f.write_str(message),
             SubvectorsZero => f.write_str("subvectors must be a positive integer, got 0"),
@@ -1322,8 +1312,7 @@ impl fmt::Display for Error {
                  through the default ef_search of twice top_k, and the graph sizes two \
                  candidate heaps from that width, 8 bytes a slot, before it visits a \
                  node. That allocation is not fallible: a top_k of 2^40 asks for 16 TB \
-                 and the process aborts rather than raising. The ceiling is four times \
-                 the largest page any comparable engine serves.",
+                 and the process aborts rather than raising.",
                 max, top_k
             ),
             EfSearchTooLarge { max, ef_search } => write!(
@@ -1452,7 +1441,8 @@ impl fmt::Display for Error {
             ),
             RecordAlreadyHeld { id } => write!(
                 f,
-                "Record {} is already held by this space. A record is removed before it is added again, and an internal id is never reused.",
+                "Position {} is already held by this space. A record is filed at a \
+                 position no record holds.",
                 id
             ),
             RecordNotHeld { id } => write!(f, "Record {} is not held by this space", id),
@@ -1986,9 +1976,9 @@ impl fmt::Display for Error {
             }
             IdCounterTooLarge { file, id_counter } => write!(
                 f,
-                "{}: id_counter is {}, and an internal id is a graph node index, \
-                 which is a u32. No index could have issued that many, so this file \
-                 does not describe an index this build can rebuild.",
+                "{}: id_counter is {}, and an internal id is held to a u32. No index \
+                 could have issued that many, so this file does not describe an index \
+                 this build can rebuild.",
                 file, id_counter
             ),
             VectorsNotFinite { offenders, total } => {
@@ -2065,11 +2055,8 @@ impl fmt::Display for Error {
             ),
             CodebookAllZero => f.write_str(
                 "pq_centroids.bin holds an all-zero codebook, so every PQ code in this \
-                 directory decodes to the zero vector. This is what a save performed by \
-                 zeusdb-vector-database 0.3.0 through 0.4.1 writes over a directory it has \
-                 just loaded, because those versions never read the codebook back. Restore \
-                 the directory from a copy taken before that save; the records cannot be \
-                 recovered from this one.",
+                 directory decodes to the zero vector, and the records cannot be recovered \
+                 from it. Restore the directory from a copy that holds its codebook.",
             ),
             CentroidsMissing => f.write_str(
                 "quantization.json reports a trained codebook but pq_centroids.bin is \
@@ -2368,8 +2355,8 @@ impl fmt::Display for Error {
             ),
             RecordRemoved { id } => write!(
                 f,
-                "Record {} was removed from this space and cannot be added again. An internal \
-                 id is never reused.",
+                "Position {} holds a record removed from this space, whose postings stay \
+                 until a compaction or a close-up drops them, so no record is filed there.",
                 id
             ),
             ArgumentNegative { name, value } => {

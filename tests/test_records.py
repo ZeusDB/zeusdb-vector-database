@@ -140,7 +140,7 @@ def test_remove_point_removes_from_search_results():
 
     # A local Generator keeps the draws reproducible without touching the
     # global numpy random state.
-    rng = np.random.default_rng(20260802)
+    rng = np.random.default_rng(66683529)
     count = 200
     vectors = rng.random((count, 16)).astype(np.float32)
     ids = [f"doc_{i}" for i in range(count)]
@@ -261,7 +261,7 @@ def _order_index(n=60):
     """An index whose records each name their fields in a rotated order, so
     no one order is the order the store first saw the names in."""
     index = VectorDatabase().create("hnsw", dim=4, expected_size=n)
-    rng = np.random.default_rng(222)
+    rng = np.random.default_rng(451)
     vectors = rng.random((n, 4), dtype=np.float32)
     records = []
     for i in range(n):
@@ -375,7 +375,7 @@ def test_a_float_in_metadata_comes_back_bit_for_bit_after_a_replay_and_a_load(tm
     """Every float a record's metadata holds is read back as the float
     written, from the journal by a replay and from metadata.json by a load,
     over floats across twenty-eight decades."""
-    rng = np.random.default_rng(230)
+    rng = np.random.default_rng(998)
     values = [float(x) for x in rng.random(2000) * 10.0 ** rng.integers(-6, 22, 2000)]
     ids = [f"f{i}" for i in range(len(values))]
     index = VectorDatabase().create("hnsw", dim=2, expected_size=5000)

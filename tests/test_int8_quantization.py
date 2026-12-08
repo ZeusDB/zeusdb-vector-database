@@ -23,7 +23,7 @@ TRAINING = 1000
 N = 1300
 
 
-def _vectors(n=N, dim=DIM, seed=157):
+def _vectors(n=N, dim=DIM, seed=315):
     rng = np.random.default_rng(seed)
     centres = rng.standard_normal((12, dim)) * 3.0
     return (centres[rng.integers(0, 12, n)] + rng.standard_normal((n, dim))).astype(np.float32)
@@ -43,7 +43,7 @@ def _create(space="l2", **kwargs):
                           expected_size=2000, quantization_config=_config(**kwargs))
 
 
-def _trained(space="l2", n=N, seed=157):
+def _trained(space="l2", n=N, seed=315):
     index = _create(space)
     data = _vectors(n, seed=seed)
     result = index.add({"ids": [f"r{i}" for i in range(n)], "vectors": data})

@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **The refusals of `dim`, `m`, `ef_construction` and `top_k` past their bounds, of a product quantized `dot` or `l1` space, of `quantized_with_raw` under `int8` and of an all-zero codebook, the warning of a filter on a field the index did not declare and the refusal of `create()` without `dim` state the rule each one enforces in shorter words.**
+
 ### Fixed
 
 - **An unrecognised or empty `ZEUSDB_LOG_TARGET` sends the engine's records to the default target in the format `ZEUSDB_LOG_FORMAT` names**, and the Python layer warns of a value it does not recognise where it writes its own warnings.
@@ -54,6 +58,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A directory an earlier release saved under a space name that leads outside it opens and reads as before.** Every save, checkpoint, `journal_to()` and `backup()` of it is refused before it writes anything, and a load that would write it opens it read only.
 
 - **`search()`, `query()`, `explain()` and `add()` refuse an array of a dtype other than an integer or floating one as a vector or as sparse weights, before they read any of its values**, where they read a complex array by its real parts, with NumPy's `ComplexWarning` for each value, and a boolean array, or an object array of numbers, as numbers. `search()` and a dense arm raise `TypeError`, a sparse arm raises `ValueError`, and `add()` names the record in `errors`. A NumPy complex number given as an item of a list, a tuple or another sequence read as a vector or as sparse weights, as the `k` of a fusion, or as a value of a sparse declaration of `create()`, such as BM25's `k1` and `b`, is refused as a Python `complex` is refused there, where it was read by its real part.
+
+- **`get_stats()` prices the sparse space's table from a dimension to its list and the text dictionary's table at the buckets each holds, and a product quantized codebook with the headers of its vectors**, so `sparse_memory_mb`, `dictionary_memory_mb`, `codebook_memory_mb` and `total_memory_mb` read what those structures ask for, where each read less, and so does `memory_mb` in `get_quantization_info()`.
+
+- **The built-in tokenizer lowercases a term holding a titlecase letter, such as `ǅ`, and no uppercase letter**, as it lowercases every other term. A load reads such a term that a saved text space holds as its lowercase form, so a query for it finds those records in any case.
+
+- **A load that opens an index read only because its sparse space's name leads outside the directory says so**, and says that every change, checkpoint, save, journal and backup is refused, where its warning said that the process could not write the directory and that a save into another directory would copy it.
+
+- **A load that rebuilds a 5.0.0 directory's graph from the rows its dump holds names the dump as the file a vector past the bound sits in**, where it named `vectors.bin`, which such a directory does not hold.
+
+- **`clear()` keeps the training complete on an index whose quantizer is fitted and whose graph does not score against its codes**, where it collected training ids again until the next `clear()`.
+
+- **The warning that an `int8` index's declared size never reaches its `training_size` names the caller's `create()` line**, where it named a line inside the package.
+
+- **A JSON record of the Python layer carries the fields a call adds and no other attribute of the log record**, where from Python 3.12 every record carried `taskName`.
+
+- **`search()` reads a two dimensional `float32` or `float64` batch in the byte order that is not the machine's from its buffer**, and refuses one of the wrong width in the words it gives one in the machine's byte order.
+
+- **A metadata integer from 2^63 to 2^64 - 1 that a `metadata.json` holds comes back from a load as that integer**, where it came back as the nearest float.
+
+- **The `search_complete` record counts the hits of every page of a batch in `results_count`**, where it counted the pages.
 
 ### Internal
 

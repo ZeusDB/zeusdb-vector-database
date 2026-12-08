@@ -321,7 +321,7 @@ def test_pq_different_configurations():
 
     # A local Generator keeps the draws reproducible without touching the global
     # numpy random state, so this test cannot perturb any other test.
-    rng = np.random.default_rng(20260801)
+    rng = np.random.default_rng(74893217)
 
     for config in configs:
         quantization_config = {
@@ -679,7 +679,7 @@ def test_storage_mode_configuration():
     # Add identical training data to both indexes.
     # A local Generator keeps the draws reproducible without touching the global
     # numpy random state, so this test cannot perturb any other test.
-    rng = np.random.default_rng(20260801)
+    rng = np.random.default_rng(74893217)
 
     training_data = []
     for i in range(1200):  # More than training_size
@@ -732,10 +732,12 @@ def test_storage_mode_configuration():
 
     # The two fixed costs, reported here as well as on get_quantization_info so
     # that one call answers the memory question. The codebook is 2^bits
-    # centroids of dim float32 and the centroid distance table is the strict
-    # upper triangle of a k by k symmetric matrix per subvector, being
-    # subvectors * k * (k - 1) / 2 float32. Neither depends on the record count.
-    expected_codebook_mb = (2 ** 8) * 256 * 4 / (1024 * 1024)
+    # centroids of dim float32, with the 24 byte header of each subvector's
+    # list of centroids and of each centroid's values, and the centroid
+    # distance table is the strict upper triangle of a k by k symmetric matrix
+    # per subvector, being subvectors * k * (k - 1) / 2 float32. Neither
+    # depends on the record count.
+    expected_codebook_mb = ((2 ** 8) * 256 * 4 + 8 * 24 + 8 * (2 ** 8) * 24) / (1024 * 1024)
     expected_sdc_mb = 8 * (2 ** 8) * (2 ** 8 - 1) // 2 * 4 / (1024 * 1024)
     for stats in (stats1, stats2):
         assert float(stats["codebook_memory_mb"]) == pytest.approx(expected_codebook_mb,
@@ -745,7 +747,7 @@ def test_storage_mode_configuration():
 
     # The codes are 128x smaller than the vectors. quantized_only holds codes
     # alone once trained, so on vectors and codes the gap between the modes is
-    # close to that ratio. Both modes pay the same 1.25 MB of fixed cost, which
+    # close to that ratio. Both modes pay the same 1.29 MB of fixed cost, which
     # at this record count is larger than everything the records themselves
     # hold.
     assert stats1["quantization_compression_ratio"] == "128.0x"
@@ -940,7 +942,7 @@ def _overwrite_pq_config(storage_mode):
     }
 
 
-def _make_trained_pq_index(storage_mode, seed=20260802):
+def _make_trained_pq_index(storage_mode, seed=66683529):
     """Build a PQ index whose training has actually completed."""
     vdb = VectorDatabase()
     if storage_mode == "quantized_with_raw":
@@ -1143,7 +1145,7 @@ def test_pq_storage_mode_transition_completes_training():
     index = vdb.create("hnsw", dim=PQ_DIM,
                        quantization_config=_overwrite_pq_config("quantized_only"),
                        expected_size=2000)
-    rng = np.random.default_rng(20260802)
+    rng = np.random.default_rng(66683529)
 
     # Phase 1, empty and collecting.
     assert index.get_storage_mode() == "raw_collecting_for_training"
@@ -1249,7 +1251,7 @@ def saved_pq_index(tmp_path_factory):
     so a loaded index reconstructs every record from its stored codes.
     """
     index = _make_trained_pq_index("quantized_only")
-    rng = np.random.default_rng(20260802)
+    rng = np.random.default_rng(66683529)
     vectors = rng.random((PQ_TOTAL, PQ_DIM)).astype(np.float32)
 
     ids = [f"train_{i}" for i in range(PQ_TOTAL)]
@@ -1390,7 +1392,7 @@ def quantized_graph(request):
     cost of two k-means runs. Both build the graph over codes, so both are
     asserted.
     """
-    all_vectors = _graph_vectors(GRAPH_TOTAL + GRAPH_QUERIES, GRAPH_DIM, 20260804)
+    all_vectors = _graph_vectors(GRAPH_TOTAL + GRAPH_QUERIES, GRAPH_DIM, 82098060)
     data = all_vectors[:GRAPH_TOTAL]
     queries = all_vectors[GRAPH_TOTAL:]
     ids = [f"g_{i}" for i in range(GRAPH_TOTAL)]
@@ -1584,7 +1586,7 @@ RERANK_TOTAL = 1500
 RERANK_QUERIES = 50
 
 
-def _rerank_fixture(mode, seed=20260804):
+def _rerank_fixture(mode, seed=82098060):
     everything = _graph_vectors(RERANK_TOTAL + RERANK_QUERIES, RERANK_DIM, seed)
     data = everything[:RERANK_TOTAL]
     queries = everything[RERANK_TOTAL:]
@@ -1847,7 +1849,7 @@ def test_rerank_leaves_the_raw_path_alone():
     It is accepted rather than rejected so that one call site can serve both
     kinds of index, and it must not change the page, the scores or the order.
     """
-    rng = np.random.default_rng(20260804)
+    rng = np.random.default_rng(82098060)
     data = rng.standard_normal((300, RERANK_DIM)).astype(np.float32)
     index = VectorDatabase().create("hnsw", dim=RERANK_DIM, expected_size=300)
     assert index.add({"ids": [f"p_{i}" for i in range(300)],
@@ -1913,7 +1915,7 @@ def test_sdc_table_is_triangular_at_the_default_configuration():
     The bound is stated as an absolute figure rather than as a ratio, so it
     fails against the square layout by a factor of two whatever else changes.
     """
-    data = _graph_vectors(1200, 64, 20260807)
+    data = _graph_vectors(1200, 64, 76166636)
     config = {"type": "pq", "subvectors": 8, "bits": 8, "training_size": 1000}
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -2040,7 +2042,7 @@ def test_default_quantized_only_saves_memory_at_the_default_expected_size():
     assert int(index.get_stats()["expected_size"]) == 10000
 
     records = 10000
-    rng = np.random.default_rng(20260807)
+    rng = np.random.default_rng(76166636)
     assert index.add({
         "ids": [f"v_{i}" for i in range(records)],
         "embeddings": rng.random((records, 64), dtype=np.float32),
@@ -2088,7 +2090,7 @@ def test_every_record_retrievable_after_training():
     # store empty, so the pages below pin the reconstruction fallback in both
     # batch paths: a batch of three runs sequentially and a batch of eight fans
     # out in parallel.
-    rng = np.random.default_rng(20260807)
+    rng = np.random.default_rng(76166636)
     single = index.search(rng.random(PQ_DIM).astype(np.float32).tolist(),
                           top_k=5, return_vector=True)
     assert len(single) == 5
@@ -2288,7 +2290,7 @@ def test_rerank_default_scales_with_the_live_record_count():
 
     # Fifty centres at sigma 1.0. A tighter cluster than this makes the code
     # ordering easy and hides the effect.
-    rng = np.random.default_rng(20260807)
+    rng = np.random.default_rng(76166636)
     centres = rng.standard_normal((50, dim))
     points = centres[rng.integers(0, 50, second)] + rng.standard_normal((second, dim))
     data = (points / np.linalg.norm(points, axis=1, keepdims=True)).astype(np.float32)
@@ -2347,7 +2349,7 @@ def test_index_saved_at_the_old_subvectors_default_loads_and_searches(tmp_path):
     value this build would derive, which at dim 768 is 24.
     """
     dim, count = 768, 1200
-    rng = np.random.default_rng(20260807)
+    rng = np.random.default_rng(76166636)
     # Clustered rather than uniform, so the top five are separated by more than
     # the float noise. On uniform data the fifth and sixth neighbours sit close
     # enough that a loaded index whose graph is rebuilt from the codes in its
@@ -2427,7 +2429,7 @@ def test_training_progress_halves_agree_in_every_state(storage_mode):
         index = vdb.create("hnsw", dim=PQ_DIM,
                            quantization_config=_overwrite_pq_config(storage_mode),
                            expected_size=2000)
-    rng = np.random.default_rng(20260820)
+    rng = np.random.default_rng(92586883)
 
     # Untrained and empty.
     check(index, 0)

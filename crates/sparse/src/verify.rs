@@ -684,11 +684,11 @@ fn the_text_regime_weighted_by_term_frequency_matches_brute_force() {
     assert!(pages > 6_000);
 }
 
-/// The `splade` structure under the term frequency weighting, which takes
+/// The `learned` structure under the term frequency weighting, which takes
 /// whole numbers alone, so over the regime that rounds its weights up.
 #[test]
-fn the_splade_counts_regime_weighted_by_term_frequency_matches_brute_force() {
-    let (pages, differ) = verify_bm25("splade-counts", 1_000, 30);
+fn the_learned_counts_regime_weighted_by_term_frequency_matches_brute_force() {
+    let (pages, differ) = verify_bm25("learned-counts", 1_000, 30);
     assert_eq!(
         differ, 0,
         "{differ} of {pages} pages differ from brute force"
@@ -715,8 +715,8 @@ fn the_text_regime_matches_brute_force() {
 }
 
 #[test]
-fn the_splade_regime_matches_brute_force() {
-    let (pages, differ) = verify("splade", 1_500, 40);
+fn the_learned_regime_matches_brute_force() {
+    let (pages, differ) = verify("learned", 1_500, 40);
     assert_eq!(
         differ, 0,
         "{differ} of {pages} pages differ from brute force"
@@ -736,8 +736,8 @@ fn the_text_regime_matches_brute_force_at_scale() {
 
 #[test]
 #[ignore]
-fn the_splade_regime_matches_brute_force_at_scale() {
-    let (pages, differ) = verify("splade", 20_000, 200);
-    eprintln!("splade at scale: {pages} pages, {differ} differ");
+fn the_learned_regime_matches_brute_force_at_scale() {
+    let (pages, differ) = verify("learned", 20_000, 200);
+    eprintln!("learned at scale: {pages} pages, {differ} differ");
     assert_eq!(differ, 0);
 }

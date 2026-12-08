@@ -967,6 +967,9 @@ impl Storage for FaultyStorage {
     fn create_journal(&self) -> io::Result<()> {
         self.inner.create_journal()
     }
+    fn remove_empty_journal(&self) -> io::Result<()> {
+        self.inner.remove_empty_journal()
+    }
     fn journal_dir(&self) -> Box<dyn JournalDir> {
         Box::new(FaultyDir {
             inner: self.inner.journal_dir(),
@@ -1135,6 +1138,9 @@ impl Storage for RefusingStorage {
         self.inner.journal_exists()
     }
     fn create_journal(&self) -> io::Result<()> {
+        Err(self.refusal())
+    }
+    fn remove_empty_journal(&self) -> io::Result<()> {
         Err(self.refusal())
     }
     fn journal_dir(&self) -> Box<dyn JournalDir> {

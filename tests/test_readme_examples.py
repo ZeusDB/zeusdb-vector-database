@@ -24,7 +24,7 @@ import pytest
 README = Path(__file__).resolve().parent.parent / "README.md"
 
 SKIP_MARKER = "<!-- zeusdb:skip -->"
-OUTPUT_LEADS = ("*Output*", "*Results Output:*", "*Output, with the progress lines omitted*")
+OUTPUT_LEADS = ("*Output*", "*Results Output:*")
 
 
 class Block:

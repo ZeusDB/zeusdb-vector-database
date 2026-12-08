@@ -249,7 +249,7 @@ fn a_covered_version_1_journal_goes_and_a_foreign_one_stays() {
 /// them: each folder holds its directory, the file at journal format version
 /// 1 and its expected records, and no load has written to it.
 #[test]
-fn the_fixtures_are_as_the_releases_wrote_them() {
+fn the_fixtures_are_untouched() {
     for name in FIXTURES {
         let folder = super::journal_support::fixture_folder(name);
         let directory = folder.join("journaled.zdb");

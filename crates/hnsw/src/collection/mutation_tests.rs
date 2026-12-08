@@ -740,3 +740,39 @@ fn training_is_stamped_with_the_stamp_it_is_handed() {
     assert_eq!(handed.storage_mode(), "quantized_active");
     assert_eq!(handed.len(), 1000);
 }
+
+/// A clear keeps the training of a quantizer that is fitted while the graph
+/// does not score against its codes, which is the state a training whose
+/// rebuild fails leaves, since the codebook is installed before the rebuild
+/// runs. The threshold stays reached, so no record added after the clear is
+/// collected for a training that does not run again, and the report needs
+/// none.
+#[test]
+fn a_clear_keeps_the_training_of_a_fitted_quantizer_over_a_raw_graph() {
+    let declaration = Declaration::validate(8, "l2", 8, 50, 2000, vec![]).unwrap();
+    let config = declaration
+        .quantization(4, 4, 1000, None, StorageMode::QuantizedOnly)
+        .unwrap();
+    let collection = Collection::build(declaration, Some(config));
+    let records = training_records();
+    let sample: Vec<Vec<f32>> = records.iter().map(|record| record.vector.clone()).collect();
+    let pq = collection.dense().pq.clone().unwrap();
+    pq.install(pq.fit(&sample).unwrap()).unwrap();
+    let added = collection.add_records(records, vec![], false);
+    assert_eq!(added.total_errors, 0, "{:?}", added.errors);
+    assert!(collection.can_use_quantization() && !collection.is_quantized());
+    assert_eq!(collection.stats()["training_vectors_needed"], "0");
+
+    collection.clear().unwrap();
+    let added = collection.add_records(
+        training_records().into_iter().take(10).collect(),
+        vec![],
+        false,
+    );
+    assert_eq!(added.total_errors, 0, "{:?}", added.errors);
+    let stats = collection.stats();
+    assert_eq!(stats["training_threshold_reached"], "true");
+    assert_eq!(stats["training_vectors_needed"], "0");
+    assert_eq!(stats["training_progress"], "1000/1000 (100.0%)");
+    assert!(collection.training_ids.read().unwrap().is_empty());
+}

@@ -495,11 +495,12 @@ where
 {
     let mut stream = open_points::<T>(dir, name, expected)?;
     let nb_point = stream.nb_point;
+    let dimension = stream.dimension;
     let layer_counts = stream.layer_counts.clone();
     let record_of = std::mem::take(&mut stream.record_of);
     let (graph, store) = MutableGraph::from_points(
         &layer_counts,
-        stream.dimension,
+        dimension,
         stream.entry,
         stream.m,
         stream.ef_construction,
@@ -510,6 +511,23 @@ where
     )
     .map_err(|e| format!("the graph dump could not be rebuilt: {}", e))?;
     stream.finish()?;
+    if let Some((node, value)) = T::first_non_finite_row(store.values(), dimension) {
+        return Err(format!(
+            "its vectors hold {} in the row of node {}, internal id {}",
+            value,
+            node,
+            graph.origin_ids()[node]
+        ));
+    }
+    if let Some((node, value)) = T::first_non_finite_norm(store.values(), dimension, expected.kind)
+    {
+        return Err(format!(
+            "its vectors hold {} as the inverse norm of node {}, internal id {}",
+            value,
+            node,
+            graph.origin_ids()[node]
+        ));
+    }
 
     let restored = graph.nb_points();
     if restored != nb_point {
@@ -1563,7 +1581,7 @@ mod tests {
     }
 
     #[test]
-    fn a_save_clears_the_files_an_earlier_release_left() {
+    fn a_save_removes_the_graph_files_no_reader_reads() {
         let dir = tempfile::tempdir().unwrap();
         for legacy in LEGACY_DUMP_FILENAMES {
             std::fs::write(dir.path().join(legacy), vec![7u8; 4096]).unwrap();
@@ -1596,7 +1614,7 @@ mod tests {
     }
 
     #[test]
-    fn a_dump_in_the_vendored_format_is_not_recognised() {
+    fn a_file_of_another_graph_format_is_not_recognized() {
         // 0x002a_6779 is what the first file of `LEGACY_DUMP_FILENAMES` opens
         // with. No reader reads that format, by design, so the only thing that
         // has to hold is that it is rejected cleanly.
@@ -3098,6 +3116,112 @@ mod tests {
         assert_eq!(
             std::fs::read(dir.path().join(DUMP_FILENAME)).unwrap(),
             std::fs::read(again.path().join(DUMP_FILENAME)).unwrap()
+        );
+    }
+
+    /// A sealed dump whose rows hold a value no record holds, being a NaN in
+    /// a raw row and an infinite inverse norm in a scalar cosine row, is
+    /// refused by the reader and by the reference in the same words once its
+    /// checksum holds.
+    #[test]
+    fn a_sealed_dump_holding_a_value_that_is_not_finite_is_refused_by_both() {
+        use crate::distance::{Int8Dist, Int8Metric};
+        use crate::int8::Int8Codec;
+        use std::sync::Arc;
+
+        // The value at `at` of the rows that end at the trailer, set to
+        // `value`, with the payload checksum sealed again.
+        let forge = |path: &std::path::Path, rows_bytes: usize, at: usize, value: f32| {
+            let mut blob = std::fs::read(path).unwrap();
+            let end = blob.len() - TRAILER_BYTES;
+            let place = end - rows_bytes + at;
+            blob[place..place + 4].copy_from_slice(&value.to_le_bytes());
+            let sum = checksum_of(&blob[HEADER_BYTES..end]);
+            blob[end..end + 8].copy_from_slice(&sum.to_le_bytes());
+            std::fs::write(path, &blob).unwrap();
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let (built, built_store) = sample_graph(40, 6, 8);
+        write_dump(
+            &built.dump_view(&built_store),
+            GraphKind::Cosine,
+            &FsDir::new(dir.path()),
+            DUMP_FILENAME,
+        )
+        .unwrap();
+        let expected = expected_for(&built, 6, 40);
+        forge(
+            &dir.path().join(DUMP_FILENAME),
+            40 * 6 * 4,
+            (7 * 6 + 2) * 4,
+            f32::NAN,
+        );
+        let reason = refused_by_both(dir.path(), &expected);
+        assert!(
+            reason.starts_with("its vectors hold NaN in the row of node 7, internal id "),
+            "{reason}"
+        );
+
+        let dim = 8;
+        let units: Vec<Vec<f32>> = (0..40usize)
+            .map(|i| {
+                let v: Vec<f32> = (0..dim)
+                    .map(|j| ((i * 7 + j * 3) % 11) as f32 - 4.5)
+                    .collect();
+                let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+                v.iter().map(|x| x / norm).collect()
+            })
+            .collect();
+        let codec = Arc::new(Int8Codec::fit(dim, &units).unwrap());
+        let dist = || Int8Dist::new(codec.clone(), Int8Metric::Cosine);
+        let rows: Vec<Vec<i8>> = units.iter().map(|v| dist().encode(v).unwrap()).collect();
+        let width = rows[0].len();
+        let scale = crate::graph::levels::LevelGenerator::default_scale(4);
+        let mut levels = crate::graph::levels::LevelGenerator::new(scale, NB_LAYER_MAX as usize);
+        let (mut graph, mut store) = MutableGraph::new(width, 4, 48, scale, 40, dist()).unwrap();
+        for (id, row) in rows.iter().enumerate() {
+            graph.insert(&mut store, row, id, &mut levels);
+        }
+        let scalar = tempfile::tempdir().unwrap();
+        write_dump(
+            &graph.dump_view(&store),
+            GraphKind::CosineInt8,
+            &FsDir::new(scalar.path()),
+            DUMP_FILENAME,
+        )
+        .unwrap();
+        let expected = Expected {
+            kind: GraphKind::CosineInt8,
+            dimension: width,
+            m: 4,
+            ef_construction: 48,
+            min_nodes: 40,
+            max_origin_id: 39,
+            version: 1,
+        };
+        forge(
+            &scalar.path().join(DUMP_FILENAME),
+            40 * width,
+            5 * width + width - 4,
+            f32::INFINITY,
+        );
+        let reason = refused(read_dump::<i8, Int8Dist>(
+            &FsDir::new(scalar.path()),
+            DUMP_FILENAME,
+            &expected,
+            dist(),
+        ));
+        let reference = refused(read_dump_reference::<i8, Int8Dist>(
+            &FsDir::new(scalar.path()),
+            DUMP_FILENAME,
+            &expected,
+            dist(),
+        ));
+        assert_eq!(reason, reference);
+        assert!(
+            reason.starts_with("its vectors hold inf as the inverse norm of node 5, internal id "),
+            "{reason}"
         );
     }
 }

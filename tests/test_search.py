@@ -8,8 +8,8 @@ import struct
 import warnings
 
 import numpy as np
-from helpers import (NOT_REAL, NUMPY_COMPLEX, artefact_digest, as_python_complex_is, layouts,
-                     not_real, refusal, vector_layouts)
+from helpers import (NOT_REAL, NUMPY_COMPLEX, artefact_digest, as_python_complex_is,
+                     in_the_other_byte_order, layouts, not_real, refusal, vector_layouts)
 from zeusdb_vector_database import VectorDatabase
 
 # ------------------------------------------------------------
@@ -1056,7 +1056,7 @@ def test_a_hand_assembled_l1_directory_claiming_quantization_is_refused(tmp_path
     A directory holding the pair reaches this too, whatever wrote it, and the
     message names the remedy rather than only the refusal.
     """
-    rng = np.random.default_rng(1105)
+    rng = np.random.default_rng(9557)
     corpus = rng.normal(size=(60, 16)).astype(np.float32)
     index = VectorDatabase().create("hnsw", dim=16, space="l1", expected_size=100)
     index.add({"ids": [f"d{i}" for i in range(len(corpus))],
@@ -1250,7 +1250,7 @@ def test_a_search_through_removed_records_returns_the_live_records_nearest_the_q
     is the one the exact scan gives under a filter admitting exactly the
     live records, ids and scores both. A batch and a query's dense arm
     return the same pages."""
-    rng = np.random.default_rng(223)
+    rng = np.random.default_rng(497)
     centres = rng.standard_normal((50, 8)).astype(np.float32)
     noise = rng.standard_normal((1000, 8)).astype(np.float32)
     vectors = (centres[np.arange(1000) % 50] + np.float32(0.15) * noise).astype(np.float32)
@@ -1338,7 +1338,7 @@ def test_a_cosine_query_past_the_bound_is_normalized_and_searched():
     overflow a float32 is normalized to unit length and finds the records the
     same query scaled down finds, in the same order."""
     index = VectorDatabase().create("hnsw", dim=4, space="cosine", expected_size=20)
-    rng = np.random.default_rng(2249)
+    rng = np.random.default_rng(6463)
     vectors = rng.standard_normal((16, 4)).astype(np.float32)
     assert index.add({"ids": [f"r{i}" for i in range(16)], "embeddings": vectors}).is_success()
     direction = vectors[5] / np.linalg.norm(vectors[5])
@@ -1383,6 +1383,22 @@ def test_a_query_batch_is_read_by_rows_whatever_its_layout(dtype):
         pages = index.search(batch, top_k=1)
         assert [page[0]["id"] for page in pages] == ["a", "b", "c"], name
         assert [page[0]["score"] for page in pages] == [0.0, 0.0, 0.0], name
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_a_batch_of_the_wrong_width_is_refused_alike_in_either_byte_order(dtype):
+    """search() refuses a two dimensional batch whose rows are not the
+    index's width in the same words whatever its byte order, and reads one
+    of the right width in either byte order to the same pages."""
+    rows = np.arange(12, dtype=np.float32).reshape(3, 4) + 1
+    index = VectorDatabase().create("hnsw", dim=4, space="l2", expected_size=10)
+    assert index.add({"ids": ["a", "b", "c"], "embeddings": rows}).is_success()
+    narrow = np.ascontiguousarray(rows[:, :3]).astype(dtype)
+    native = refusal(lambda: index.search(narrow, top_k=1))
+    assert native == (ValueError, "Search vector dimension mismatch: expected 4, got 3")
+    assert refusal(lambda: index.search(in_the_other_byte_order(narrow), top_k=1)) == native
+    batch = rows.astype(dtype)
+    assert index.search(in_the_other_byte_order(batch), top_k=2) == index.search(batch, top_k=2)
 
 
 # ------------------------------------------------------------

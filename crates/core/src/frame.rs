@@ -699,7 +699,7 @@ mod tests {
             16,
             &payload,
         );
-        let mut rng = fuzz::Rng(0x5eed_f4a3_e000_0138);
+        let mut rng = fuzz::Rng(0x2f91_21dd_bd85_24ad);
         let cases = 3_000;
         let mut verified = 0usize;
         let mut mutated_payloads = 0usize;

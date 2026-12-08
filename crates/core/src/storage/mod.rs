@@ -165,6 +165,12 @@ pub trait Storage {
     /// present. Any entry that is not a segment is left where it is.
     fn create_journal(&self) -> io::Result<()>;
 
+    /// Remove the journal's directory where it holds no entry, which a call
+    /// that created it and was undone before anything named it does. A
+    /// directory that holds an entry stays, and the system's refusal is
+    /// returned.
+    fn remove_empty_journal(&self) -> io::Result<()>;
+
     /// The journal's directory of segments, owned, for a writer to keep.
     fn journal_dir(&self) -> Box<dyn JournalDir>;
 

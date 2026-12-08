@@ -9,9 +9,16 @@
 //! vector, whose sum overflows or falls below the smallest normal `f32`, is
 //! normalized in `f64` to unit length.
 
-use zeusdb_vector_core::{norm_f64, Error, Screen};
+use std::path::Path;
 
-use super::{Collection, Declaration, ParsedRecord};
+use zeusdb_vector_core::{
+    checksum_of, norm_f64, Error, Screen, SparseVector, SEGMENT_HEADER_BYTES,
+};
+use zeusdb_vector_sparse::SparseConfig;
+
+use super::journal_support::TempDir;
+use super::{Collection, Declaration, ParsedRecord, SparseHalf};
+use crate::journal::{journal_path, Durability};
 
 const DIM: usize = 4;
 
@@ -149,4 +156,128 @@ fn a_vector_past_the_bound_is_refused_naming_its_norm() {
     let cosine = collection("cosine");
     assert_eq!(cosine.screen_vector(&past), Screen::Admitted);
     cosine.validate_query(past).unwrap();
+}
+
+/// A record past the bound on a vector's norm, and one past the bound on a
+/// sparse value, held by the journal alone, opens the directory read only
+/// once the journal is replayed. The load names the journal as the file the
+/// value came from, and refuses every change and checkpoint in the same
+/// words. The engine's own add takes the vector into a journaled collection.
+/// It refuses the sparse value, so that record is added with a value within
+/// the bound, which is then set past it in the journal and the record's
+/// checksum sealed again, as a hand edit leaves it.
+/// Set the one value `held` that the journal beside `directory` holds to
+/// `past`, and seal the record that holds it again. A record is its
+/// sequence, its payload's length and its kind in 16 bytes, then the
+/// payload, then a checksum over the 16 bytes and the payload.
+fn set_past_the_bound_in_the_journal(directory: &Path, held: f32, past: f32) {
+    let journal = journal_path(directory).unwrap();
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(&journal).unwrap() {
+        let file = entry.unwrap().path();
+        let data = std::fs::read(&file).unwrap();
+        let places: Vec<usize> = data
+            .windows(4)
+            .enumerate()
+            .filter(|(_, bytes)| *bytes == held.to_le_bytes())
+            .map(|(at, _)| at)
+            .collect();
+        if !places.is_empty() {
+            found.push((file, data, places));
+        }
+    }
+    assert_eq!(found.len(), 1, "one segment holds the value");
+    let (file, mut data, places) = found.pop().unwrap();
+    assert_eq!(places.len(), 1, "the segment holds the value once");
+    let at = places[0];
+    data[at..at + 4].copy_from_slice(&past.to_le_bytes());
+    let mut start = SEGMENT_HEADER_BYTES;
+    let end = loop {
+        let length = u32::from_le_bytes(data[start + 8..start + 12].try_into().unwrap());
+        let end = start + 16 + length as usize;
+        if start < at && at < end {
+            break end;
+        }
+        start = end + 8;
+    };
+    let sum = checksum_of(&data[start..end]);
+    data[end..end + 8].copy_from_slice(&sum.to_le_bytes());
+    std::fs::write(&file, &data).unwrap();
+}
+
+#[test]
+fn a_replayed_record_past_a_bound_opens_the_directory_read_only_naming_the_journal() {
+    let temp = TempDir::new("bound-tests");
+    for sparse in [false, true] {
+        let mut declaration = Declaration::validate(DIM, "l2", 8, 40, 100, Vec::new()).unwrap();
+        if sparse {
+            declaration = declaration
+                .with_sparse("terms", SparseConfig::default())
+                .unwrap();
+        }
+        let collection = Collection::build(declaration, None);
+        let record = |id: &str, vector: Vec<f32>, value: f32| ParsedRecord {
+            id: id.to_string(),
+            vector,
+            sparse: sparse.then(|| {
+                SparseHalf::Vector(SparseVector {
+                    dims: vec![1],
+                    values: vec![value],
+                })
+            }),
+            metadata: Default::default(),
+        };
+        let within: Vec<ParsedRecord> = (0..8u8)
+            .map(|i| record(&format!("r{i}"), vec![f32::from(i), 1.0, -1.0, 0.5], 1.0))
+            .collect();
+        let added = collection.add_records(within, Vec::new(), false);
+        assert_eq!(added.total_errors, 0, "{sparse}: {:?}", added.errors);
+        let path = temp.at(if sparse { "sparse.zdb" } else { "dense.zdb" });
+        let path = path.to_str().unwrap();
+        collection.journal_to(path, Durability::PerCall).unwrap();
+        let past = if sparse {
+            record("past", vec![0.5, 0.5, 0.5, 0.5], 1234.5)
+        } else {
+            record("past", vec![0.0, 0.0, -PAST_BOUND, 0.0], 1.0)
+        };
+        let added = collection.add_records(vec![past], Vec::new(), false);
+        assert_eq!(added.total_errors, 0, "{sparse}: {:?}", added.errors);
+        drop(collection);
+        if sparse {
+            set_past_the_bound_in_the_journal(Path::new(path), 1234.5, 2e12);
+        }
+
+        let (loaded, recovery) = Collection::recover(path, None, Durability::PerCall).unwrap();
+        let journal = journal_path(Path::new(path)).unwrap();
+        let journal = journal.file_name().unwrap().to_string_lossy().into_owned();
+        let held = if sparse {
+            format!("the sparse value {:e} at index 0 of 'past'", 2e12f32)
+        } else {
+            format!(
+                "the vector of 'past', whose Euclidean norm is {:e}",
+                f64::from(PAST_BOUND)
+            )
+        };
+        let reason = recovery
+            .read_only
+            .unwrap_or_else(|| panic!("{sparse}: the load opens read only"));
+        assert!(
+            reason.starts_with(&format!("{journal} holds {held}, past 2^")),
+            "{sparse}: {reason}"
+        );
+        assert_eq!(recovery.replayed, 1, "{sparse}");
+        let refused = loaded.add_records(
+            vec![record("more", vec![1.0, 1.0, 1.0, 1.0], 1.0)],
+            Vec::new(),
+            false,
+        );
+        assert_eq!(refused.total_errors, 1, "{sparse}");
+        assert!(
+            refused.errors[0].contains(&reason),
+            "{sparse}: {:?}",
+            refused.errors
+        );
+        let checkpoint = loaded.checkpoint().unwrap_err().to_string();
+        assert!(checkpoint.contains(&reason), "{sparse}: {checkpoint}");
+    }
 }

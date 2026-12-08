@@ -431,7 +431,7 @@ fn wide_lists_per(m: usize) -> usize {
     clippy::cast_possible_truncation,
     reason = "a span from f64, a cast that saturates, held below LAYERS by the min on its line"
 )]
-fn expected_span(m: usize, expected_size: usize) -> usize {
+pub(super) fn expected_span(m: usize, expected_size: usize) -> usize {
     if expected_size < 2 || m < 2 {
         return 0;
     }
@@ -1867,9 +1867,9 @@ where
             Slab::Base => {
                 assert!(
                     len < self.base_cap(),
-                    "a layer zero list already holds its {} slots, which the vendored \
-                     reverse update cannot reach because it shrinks whenever it exceeds \
-                     the threshold",
+                    "a layer zero list already holds its {} slots, which the reverse \
+                     update cannot reach because it shrinks whenever it exceeds the \
+                     threshold",
                     self.base_cap()
                 );
                 self.base_targets[at + len] = target;
@@ -1893,8 +1893,8 @@ where
                 let cap = self.upper_cap_full();
                 assert!(
                     len < cap,
-                    "a list at layer {} already holds its {} slots, which the vendored reverse \
-                     update cannot reach because it shrinks whenever it exceeds the threshold",
+                    "a list at layer {} already holds its {} slots, which the reverse update \
+                     cannot reach because it shrinks whenever it exceeds the threshold",
                     layer,
                     cap
                 );

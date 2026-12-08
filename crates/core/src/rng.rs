@@ -136,9 +136,21 @@ mod tests {
             }
         }
 
-        // FNV-1a over the expansion of every installed seed in order, written
-        // out here so the value does not depend on a hasher the standard
-        // library may change.
+        // The first one written out and compared first, so a failure of the
+        // expansion says what changed rather than only that something did.
+        assert_eq!(
+            Expansion::seed_from_u64(INSTALLED_SEEDS[0]).0,
+            [
+                0xd4, 0x08, 0x93, 0xce, 0xf0, 0x2f, 0x68, 0xe7, 0x61, 0xef, 0x1f, 0x0c, 0x26, 0x12,
+                0x33, 0x54, 0x4b, 0x68, 0xb8, 0x32, 0xa9, 0x40, 0xb4, 0x61, 0xf4, 0x3d, 0x02, 0x80,
+                0x5a, 0x63, 0xb7, 0x3b,
+            ],
+            "the default level seed expands differently"
+        );
+
+        // Then FNV-1a over the expansion of every installed seed in order,
+        // written out here so the value does not depend on a hasher the
+        // standard library may change.
         let mut hash = 0xcbf2_9ce4_8422_2325u64;
         for &seed in INSTALLED_SEEDS {
             for byte in Expansion::seed_from_u64(seed).0 {
@@ -151,18 +163,6 @@ mod tests {
             hash, 0xb8a5_75cd_0562_a9ef,
             "rand_core's seed_from_u64 expansion moved, so every seeded stream \
              in the crate moved with it"
-        );
-
-        // And the first one written out, so a failure above says what changed
-        // rather than only that something did.
-        assert_eq!(
-            Expansion::seed_from_u64(INSTALLED_SEEDS[0]).0,
-            [
-                0xd4, 0x08, 0x93, 0xce, 0xf0, 0x2f, 0x68, 0xe7, 0x61, 0xef, 0x1f, 0x0c, 0x26, 0x12,
-                0x33, 0x54, 0x4b, 0x68, 0xb8, 0x32, 0xa9, 0x40, 0xb4, 0x61, 0xf4, 0x3d, 0x02, 0x80,
-                0x5a, 0x63, 0xb7, 0x3b,
-            ],
-            "the default level seed expands differently"
         );
     }
 }

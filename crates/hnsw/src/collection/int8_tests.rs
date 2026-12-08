@@ -206,7 +206,7 @@ fn the_scalar_declaration_is_held_to_its_rules() {
     ));
     let message = Error::Int8KeepsNoRaw.to_string();
     assert!(message.contains("quantized_with_raw"), "{message}");
-    assert!(message.contains("0.006 and 0.018"), "{message}");
+    assert!(message.contains("ranks close to a raw graph"), "{message}");
 
     for space in ["cosine", "l2", "l1", "dot"] {
         let d = declaration(8, space);
@@ -242,7 +242,7 @@ fn the_scalar_declaration_is_held_to_its_rules() {
 /// counted.
 #[test]
 fn training_fits_the_scales_from_the_sample_and_rebuilds_over_rows() {
-    let vectors = clustered(1300, 16, 0x0157_0001);
+    let vectors = clustered(1300, 16, 0x1f1e_eb8f);
     let d = declaration(16, "l2");
     let c = Collection::build(d.clone(), Some(scalar(&d, 1000)));
 
@@ -317,7 +317,7 @@ fn training_fits_the_scales_from_the_sample_and_rebuilds_over_rows() {
 /// past the sample's range saturates rather than being refused.
 #[test]
 fn a_capped_sample_fits_fewer_records_and_a_value_past_the_range_is_clipped() {
-    let vectors = clustered(1200, 8, 0x0157_0002);
+    let vectors = clustered(1200, 8, 0x62d3_a66a);
     let d = declaration(8, "l2");
     let q = d
         .scalar_quantization(
@@ -358,7 +358,7 @@ fn a_capped_sample_fits_fewer_records_and_a_value_past_the_range_is_clipped() {
 /// so a filtered page agrees with the traversal bit for bit.
 #[test]
 fn a_scalar_l2_page_is_on_the_raw_scale_and_the_scan_agrees_with_the_traversal() {
-    let vectors: Vec<Vec<f32>> = clustered(1500, 12, 0x0157_0003)
+    let vectors: Vec<Vec<f32>> = clustered(1500, 12, 0x71af_41fa)
         .into_iter()
         .map(|v| v.into_iter().map(|x| x * 3.0).collect())
         .collect();
@@ -435,7 +435,7 @@ fn a_scalar_l2_page_is_on_the_raw_scale_and_the_scan_agrees_with_the_traversal()
 /// unit length, and the scan agrees with the traversal bit for bit.
 #[test]
 fn a_scalar_cosine_page_is_scored_at_unit_length() {
-    let vectors = clustered(1300, 16, 0x0157_0004);
+    let vectors = clustered(1300, 16, 0x1eb3_8bc0);
     let int8 = build("cosine", &vectors, 1000);
     let cosine = raw_distance_fn("cosine");
     for q in 0..20 {
@@ -468,7 +468,7 @@ fn a_scalar_cosine_page_is_scored_at_unit_length() {
 /// is decided among near ties the decoding error can reorder.
 #[test]
 fn dot_and_l1_scalar_indexes_search_like_their_raw_counterparts() {
-    let vectors = clustered(1500, 16, 0x0157_0005);
+    let vectors = clustered(1500, 16, 0x2b96_d105);
     for space in ["dot", "l1"] {
         let raw = build_raw(space, &vectors);
         let int8 = build(space, &vectors, 1000);
@@ -514,7 +514,7 @@ fn dot_and_l1_scalar_indexes_search_like_their_raw_counterparts() {
 /// the index searchable over rows.
 #[test]
 fn every_mutation_keeps_the_codec_and_the_rows() {
-    let vectors = clustered(1300, 16, 0x0157_0006);
+    let vectors = clustered(1300, 16, 0x520e_bb9c);
     let c = build("l2", &vectors, 1000);
     let scales: Vec<u32> = c
         .int8_codec()
@@ -588,7 +588,7 @@ fn every_mutation_keeps_the_codec_and_the_rows() {
 /// after it is loaded.
 #[test]
 fn a_scalar_directory_round_trips_with_its_scales() {
-    let vectors = clustered(1300, 16, 0x0157_0007);
+    let vectors = clustered(1300, 16, 0x7813_a205);
     let c = build("cosine", &vectors, 1000);
     let dir = TempDir::new();
     let path = dir.sub("scalar.zdb");
@@ -718,7 +718,7 @@ fn a_scalar_directory_round_trips_with_its_scales() {
 /// manifest records is refused, since its rows are the only copy.
 #[test]
 fn the_rows_rebuild_the_graph_when_the_topology_is_refused() {
-    let vectors = clustered(1300, 16, 0x0157_0008);
+    let vectors = clustered(1300, 16, 0x7b2a_3d38);
     let c = build("l2", &vectors, 1000);
     let dir = TempDir::new();
     let path = dir.sub("scalar.zdb");
@@ -778,7 +778,7 @@ fn the_rows_rebuild_the_graph_when_the_topology_is_refused() {
 /// manifest records each edit as a hand would.
 #[test]
 fn every_scales_and_rows_bound_is_refused_by_name() {
-    let vectors = clustered(1200, 16, 0x0157_0009);
+    let vectors = clustered(1200, 16, 0x5136_64f4);
     let c = build("l2", &vectors, 1000);
     let dir = TempDir::new();
     let source = dir.sub("scalar.zdb");
@@ -816,6 +816,22 @@ fn every_scales_and_rows_bound_is_refused_by_name() {
         let mut bytes = std::fs::read(&file).unwrap();
         f(&mut bytes);
         std::fs::write(&file, bytes).unwrap();
+    };
+    // The length the file `name` now has, recorded in the manifest with
+    // the directory's size, as a hand that cut the file would record it. A
+    // framed artefact's digest is its frame's own, so the length is all the
+    // manifest records of it.
+    let record_length = |target: &Path, name: &str| {
+        let bytes = std::fs::metadata(target.join(name)).unwrap().len();
+        let manifest_path = target.join("manifest.json");
+        let mut manifest = read_json(&manifest_path);
+        assert!(
+            manifest["file_digests"][name]["checksum"].is_null(),
+            "{name}"
+        );
+        manifest["file_digests"][name]["bytes"] = json!(bytes);
+        resized(&mut manifest);
+        write_json(&manifest_path, &manifest);
     };
     let drop_artefact = |target: &Path, name: &str| {
         std::fs::remove_file(target.join(name)).unwrap();
@@ -875,9 +891,13 @@ fn every_scales_and_rows_bound_is_refused_by_name() {
             b.truncate(b.len() - 4);
             frame_fuzz::repair_header(b);
             frame_fuzz::repair_trailer(b);
-        })
+        });
+        record_length(t, scales);
     });
-    assert!(m.contains(scales), "{m}");
+    assert!(
+        m.contains(scales) && m.contains("holds 60 payload bytes and 16 scales take 64"),
+        "{m}"
+    );
     let m = refused(&|t| drop_artefact(t, scales));
     assert!(m.contains(scales) && m.contains("missing"), "{m}");
 
@@ -938,7 +958,7 @@ fn every_scales_and_rows_bound_is_refused_by_name() {
 /// major is refused.
 #[test]
 fn the_version_rule_holds_for_a_scalar_directory() {
-    let vectors = clustered(1100, 8, 0x0157_000a);
+    let vectors = clustered(1100, 8, 0x34f9_5acf);
     let dir = TempDir::new();
 
     let dense = build("l2", &vectors, 1000);
@@ -1024,7 +1044,7 @@ fn the_version_rule_holds_for_a_scalar_directory() {
 #[test]
 fn a_dimension_of_tiny_values_trains_to_a_directory_that_loads() {
     let dir = TempDir::new();
-    let mut vectors = clustered(1000, 8, 0x0219_b003);
+    let mut vectors = clustered(1000, 8, 0x7ea8_7818);
     for vector in &mut vectors {
         vector[0] = f32::from_bits(1);
     }

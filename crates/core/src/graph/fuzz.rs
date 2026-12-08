@@ -70,7 +70,7 @@ use std::sync::{Arc, Once};
 // ============================================================================
 
 /// The generator's seed, which is the whole of this harness's state.
-const SEED: u64 = 0x5eed_0099_d00d_face;
+const SEED: u64 = 0x632a_1088_b428_2e39;
 
 /// Cases each property test runs, per corpus entry, unless
 /// `ZEUSDB_FUZZ_CASES` sets another number.
@@ -1159,7 +1159,7 @@ fn every_version_1_mutation_reads_as_the_points_read_it() {
 /// may be empty, so the check is not made over one outcome alone.
 fn reads_as_the_points(layout: &Layout) {
     let budget = budget(REFERENCE_CASES_PER_ENTRY);
-    let mut rng = Rng(SEED ^ 0x0188_0188);
+    let mut rng = Rng(SEED ^ 0x69a9_4d31);
     let mut differing: Vec<String> = Vec::new();
     let mut loaded = 0usize;
     let mut refused = 0usize;

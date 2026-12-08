@@ -5,9 +5,9 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, trace};
 use zeusdb_vector_core::{
-    magnitude_bits, Admit, Bitmap, Budget, CorpusStats, Cost, Dir, Error, Hits, Inventory, Ledger,
-    Persist, Position, Prepared, RecordId, Restore, Selectivity, Sparse, SparseRef, SparseVector,
-    VectorIndex, SPARSE_BOUND,
+    magnitude_bits, table_buckets, table_bytes_of, Admit, Bitmap, Budget, CorpusStats, Cost, Dir,
+    Error, Hits, Inventory, Ledger, Persist, Position, Prepared, RecordId, Restore, Selectivity,
+    Sparse, SparseRef, SparseVector, VectorIndex, SPARSE_BOUND,
 };
 
 use crate::calibrate::UnitCosts;
@@ -504,10 +504,11 @@ impl PostingsIndex {
         self.dead_records
     }
 
-    /// Whether the forward arena holds the span of a record the index no
-    /// longer holds live, which only [`PostingsIndex::compact`] rewrites it
-    /// without. A removal leaves its record's span there, and so does a
-    /// close-up, which drops the dead records' postings and keeps their spans.
+    /// Whether the forward arena holds a nonzero no live record owns, which
+    /// only [`PostingsIndex::compact`] rewrites it without. A removal leaves
+    /// its record's span there, a close-up drops the dead records' postings
+    /// and keeps their spans, and [`PostingsIndex::join_dimension`] leaves
+    /// the place a record that held both dimensions gave up.
     pub fn holds_removed_spans(&self) -> bool {
         self.fwd_dims.len() > self.live_nnz
     }
@@ -596,9 +597,11 @@ impl PostingsIndex {
             .map(|l| l.postings.capacity() * std::mem::size_of::<Posting>())
             .sum();
         let lists_headers = self.lists.capacity() * std::mem::size_of::<PostingList>();
-        // A std HashMap<u32, u32> stores (K, V) pairs plus one control byte
-        // per bucket, at a load factor of 7/8.
-        let map = self.slots_by_dim.capacity() * (std::mem::size_of::<(u32, u32)>() + 1);
+        // The map from a dimension to its list takes inserts alone and is
+        // sized again only by `compact`, so its capacity gives the buckets
+        // its table holds, which are priced with their control bytes and the
+        // control tail. See `zeusdb_vector_core::table`.
+        let map = table_bytes_of::<u32, u32>(table_buckets(self.slots_by_dim.capacity()));
         let forward = self.fwd_dims.capacity() * 4 + self.fwd_values.capacity() * 4;
         let records = self.records.capacity() * std::mem::size_of::<Slot>();
         let lengths = self.lengths.capacity() * 4;
@@ -758,6 +761,124 @@ impl PostingsIndex {
             "Compacted the sparse index"
         );
         self.calibrate();
+    }
+
+    /// Join the postings of the dimension `from` to those of `into`, record
+    /// by record, so each record that held `from` holds `into` with the
+    /// value it held at `from`, added to the value it held at `into` where it
+    /// held both. `from` keeps its list, with no posting on it.
+    ///
+    /// What a load does to a text space whose dictionary holds two terms the
+    /// built-in tokenizer hands over as one, so the space holds what that
+    /// tokenizer builds from the same texts. The joined list keeps its key
+    /// order and counts its dead postings, and a record's length, being the
+    /// sum of its values, does not change. Each live record's span is
+    /// rewritten in place in dimension order, and one that held both
+    /// dimensions gives up the last place of its span, which no record then
+    /// owns until [`PostingsIndex::compact`] rewrites the arena. A removed
+    /// record's span is read by nothing again and is left as it is. Nothing
+    /// changes where `from` is `into` or holds no posting.
+    pub fn join_dimension(&mut self, from: u32, into: u32) {
+        if from == into {
+            return;
+        }
+        let Some(&from_slot) = self.slots_by_dim.get(&from) else {
+            return;
+        };
+        let moved = std::mem::take(&mut self.lists[from_slot as usize]);
+        if moved.postings.is_empty() {
+            return;
+        }
+        let into_slot = match self.slots_by_dim.get(&into) {
+            Some(&slot) => slot as usize,
+            None => {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "a new list's slot, below 2^32, since each list holds a distinct u32 dimension"
+                )]
+                let slot = self.lists.len() as u32;
+                self.lists.push(PostingList::default());
+                self.slots_by_dim.insert(into, slot);
+                slot as usize
+            }
+        };
+        let held = std::mem::take(&mut self.lists[into_slot]);
+        let mut postings = Vec::with_capacity(held.postings.len() + moved.postings.len());
+        let (mut a, mut b) = (0usize, 0usize);
+        let (mut both, mut both_dead) = (0usize, 0u32);
+        while a < held.postings.len() && b < moved.postings.len() {
+            let (h, m) = (held.postings[a], moved.postings[b]);
+            match h.key.cmp(&m.key) {
+                std::cmp::Ordering::Less => {
+                    postings.push(h);
+                    a += 1;
+                }
+                std::cmp::Ordering::Greater => {
+                    postings.push(m);
+                    b += 1;
+                }
+                std::cmp::Ordering::Equal => {
+                    postings.push(Posting {
+                        key: h.key,
+                        weight: h.weight + m.weight,
+                    });
+                    both += 1;
+                    both_dead += u32::from(self.dead.contains(h.key as usize));
+                    a += 1;
+                    b += 1;
+                }
+            }
+        }
+        postings.extend_from_slice(&held.postings[a..]);
+        postings.extend_from_slice(&moved.postings[b..]);
+        self.lists[into_slot] = PostingList {
+            postings,
+            dead: held.dead + moved.dead - both_dead,
+        };
+        self.postings_total -= both;
+        self.dead_postings -= both_dead as usize;
+        for posting in &moved.postings {
+            let at = posting.key as usize;
+            if !self.dead.contains(at) {
+                self.join_in_span(at, from, into);
+            }
+        }
+    }
+
+    /// Rewrite the span of the live record at `at`, which holds `from`, to
+    /// hold `into` in its place in dimension order, adding the two values
+    /// where the span holds both, which shortens it by one.
+    fn join_in_span(&mut self, at: usize, from: u32, into: u32) {
+        let slot = self.records[at];
+        let (s, e) = (slot.start as usize, (slot.start + slot.len) as usize);
+        let dims = &mut self.fwd_dims[s..e];
+        let values = &mut self.fwd_values[s..e];
+        let i = dims
+            .binary_search(&from)
+            .expect("a live record on a dimension's list holds that dimension in its span");
+        match dims.binary_search(&into) {
+            Ok(k) => {
+                values[k] += values[i];
+                dims.copy_within(i + 1.., i);
+                values.copy_within(i + 1.., i);
+                self.records[at].len -= 1;
+                self.live_nnz -= 1;
+            }
+            Err(k) if k > i => {
+                let value = values[i];
+                dims.copy_within(i + 1..k, i);
+                values.copy_within(i + 1..k, i);
+                dims[k - 1] = into;
+                values[k - 1] = value;
+            }
+            Err(k) => {
+                let value = values[i];
+                dims.copy_within(k..i, k + 1);
+                values.copy_within(k..i, k + 1);
+                dims[k] = into;
+                values[k] = value;
+            }
+        }
     }
 
     /// Move every record the collection holds to the front, keeping their
@@ -960,6 +1081,60 @@ impl PostingsIndex {
             (
                 "counts",
                 0,
+                format!(
+                    "{:?}",
+                    (
+                        self.slot_count,
+                        self.dead_records,
+                        self.live,
+                        self.live_nnz,
+                        self.live_length.to_bits(),
+                        self.postings_total,
+                        self.dead_postings
+                    )
+                ),
+            ),
+        ]
+    }
+
+    /// What the index holds, whatever the capacities, the order of the lists
+    /// and the places in the arena, for a test that holds two indexes to the
+    /// same postings and records. Each dimension's list as its dead count
+    /// and its postings, in increasing dimension, each live record's vector
+    /// by position, the lengths and the counts. Absent from every build that
+    /// is not a test.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn contents(&self) -> Vec<(&'static str, String)> {
+        // A dimension, its list's dead count and its postings.
+        type List = (u32, u32, Vec<(u32, u32)>);
+        let mut lists: Vec<List> = self
+            .slots_by_dim
+            .iter()
+            .map(|(&dim, &slot)| {
+                let list = &self.lists[slot as usize];
+                let postings = list
+                    .postings
+                    .iter()
+                    .map(|posting| (posting.key, posting.weight.to_bits()))
+                    .collect();
+                (dim, list.dead, postings)
+            })
+            .collect();
+        lists.sort_unstable_by_key(|&(dim, _, _)| dim);
+        let records: Vec<(usize, Vec<u32>, Vec<u32>)> = (0..self.records.len())
+            .filter_map(|at| {
+                let vector = self.forward(self.slot_of(Position::from_slot(at))?);
+                let values = vector.values.iter().map(|value| value.to_bits()).collect();
+                Some((at, vector.dims.to_vec(), values))
+            })
+            .collect();
+        let lengths: Vec<u32> = self.lengths.iter().map(|length| length.to_bits()).collect();
+        vec![
+            ("lists", format!("{lists:?}")),
+            ("records", format!("{records:?}")),
+            ("lengths", format!("{lengths:?}")),
+            (
+                "counts",
                 format!(
                     "{:?}",
                     (
@@ -1303,6 +1478,135 @@ pub(crate) mod tests {
         SparseVector {
             dims: dims.to_vec(),
             values: values.to_vec(),
+        }
+    }
+
+    /// The map from a dimension to its list is priced at the table it
+    /// holds. Inserted one at a time, 1,792 dimensions fill a table of
+    /// 2,048 buckets, each of eight bytes of key and value and one control
+    /// byte, and the 16 control bytes past the last bucket.
+    #[test]
+    fn the_map_from_a_dimension_to_its_list_is_priced_at_its_table() {
+        let none = zeusdb_vector_core::Prepared::none;
+        let mut index = PostingsIndex::new(SparseConfig::default());
+        for k in 0..1_792u32 {
+            index
+                .insert(
+                    Position(k),
+                    RecordId(k),
+                    sparse(&[k], &[1.0]).as_ref(),
+                    none(),
+                )
+                .unwrap();
+        }
+        assert_eq!(index.distinct_dims(), 1_792);
+        assert_eq!(index.heap_bytes().map, 2_048 * (8 + 1) + 16);
+    }
+
+    /// A join moves each live record's value from one dimension to another
+    /// in dimension order, adding the two where a record holds both, under
+    /// every policy. The lists stay sorted with their counts in step, a
+    /// removed record's posting stays dead on the joined list, the lengths do
+    /// not change, and a search finds what the joined vectors give. A join
+    /// to a dimension no list holds makes its list. A compaction then
+    /// rewrites the arena without the place a record that held both gave up.
+    #[test]
+    fn a_join_moves_each_value_to_the_dimension_that_takes_it() {
+        let none = zeusdb_vector_core::Prepared::none;
+        // Each record's vector before the joins of 5 into 3 and of 10 into
+        // 12, and after them.
+        type BeforeAndAfter = (
+            &'static [u32],
+            &'static [f32],
+            &'static [u32],
+            &'static [f32],
+        );
+        let records: [BeforeAndAfter; 9] = [
+            (&[1, 5], &[1.0, 2.0], &[1, 3], &[1.0, 2.0]),
+            (&[3, 5, 9], &[4.0, 1.0, 1.0], &[3, 9], &[5.0, 1.0]),
+            (&[3, 7], &[2.0, 1.0], &[3, 7], &[2.0, 1.0]),
+            (&[5, 6], &[3.0, 1.0], &[3, 6], &[3.0, 1.0]),
+            (&[0, 5], &[1.0, 1.0], &[0, 3], &[1.0, 1.0]),
+            (&[3, 5], &[1.0, 1.0], &[3], &[2.0]),
+            (&[5, 8], &[2.0, 2.0], &[3, 8], &[2.0, 2.0]),
+            (&[4, 5], &[1.0, 3.0], &[3, 4], &[3.0, 1.0]),
+            (&[10, 11], &[1.0, 2.0], &[11, 12], &[2.0, 1.0]),
+        ];
+        let removed = [5u32, 6];
+        for unlink in [Unlink::Strand, Unlink::Lazy, Unlink::Eager] {
+            let mut index = PostingsIndex::new(SparseConfig {
+                unlink,
+                ..SparseConfig::default()
+            });
+            for (at, (dims, values, _, _)) in (0u32..).zip(records) {
+                let v = sparse(dims, values);
+                index
+                    .insert(Position(at), RecordId(at), v.as_ref(), none())
+                    .unwrap();
+            }
+            for at in removed {
+                index.remove(Position(at)).unwrap();
+            }
+            let lengths: Vec<Option<f32>> =
+                (0..9).map(|at| index.length_of(Position(at))).collect();
+            index.join_dimension(5, 3);
+            index.join_dimension(10, 12);
+            index.join_dimension(5, 3);
+            index.join_dimension(40, 3);
+            index.join_dimension(3, 3);
+            assert!(index.keys_agree(), "{unlink:?}");
+            assert_eq!(
+                index.postings_total,
+                index.lists.iter().map(|l| l.postings.len()).sum::<usize>(),
+                "{unlink:?}"
+            );
+            let live = || {
+                (0u32..)
+                    .zip(records)
+                    .filter(|(at, _)| !removed.contains(at))
+            };
+            for (at, (_, _, dims, values)) in live() {
+                let held = index.vector(Position(at)).unwrap();
+                assert_eq!((held.dims, held.values), (dims, values), "{unlink:?} {at}");
+            }
+            let nnz: usize = live().map(|(_, (_, _, dims, _))| dims.len()).sum();
+            assert_eq!(index.live_nnz, nnz, "{unlink:?}");
+            let after: Vec<Option<f32>> = (0..9).map(|at| index.length_of(Position(at))).collect();
+            assert_eq!(after, lengths, "{unlink:?}");
+            assert_eq!((index.df(3), index.df(5)), (6, 0), "{unlink:?}");
+            assert_eq!((index.df(12), index.df(10)), (1, 0), "{unlink:?}");
+            for dim in [3, 5, 12] {
+                let found = index
+                    .search(
+                        sparse(&[dim], &[1.0]).as_ref(),
+                        10,
+                        &Candidates::All,
+                        &Budget::default(),
+                    )
+                    .unwrap();
+                let mut page: Vec<(u32, f32)> = found
+                    .items
+                    .iter()
+                    .map(|hit| (hit.position.0, hit.score))
+                    .collect();
+                page.sort_by_key(|&(at, _)| at);
+                let expected: Vec<(u32, f32)> = live()
+                    .filter_map(|(at, (_, _, dims, values))| {
+                        let k = dims.iter().position(|&d| d == dim)?;
+                        Some((at, values[k]))
+                    })
+                    .collect();
+                assert_eq!(page, expected, "{unlink:?} dimension {dim}");
+            }
+            assert!(index.holds_removed_spans(), "{unlink:?}");
+            index.compact();
+            assert!(index.keys_agree(), "{unlink:?}: compacted");
+            assert!(!index.holds_removed_spans(), "{unlink:?}: compacted");
+            assert_eq!(index.forward_len(), nnz, "{unlink:?}: compacted");
+            for (at, (_, _, dims, values)) in live() {
+                let held = index.vector(Position(at)).unwrap();
+                assert_eq!((held.dims, held.values), (dims, values), "{unlink:?} {at}");
+            }
         }
     }
 

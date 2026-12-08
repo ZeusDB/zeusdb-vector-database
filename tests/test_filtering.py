@@ -546,7 +546,7 @@ FILTER_CORPUS = 6000
 FILTER_DIM = 8
 
 
-def _filter_corpus(size=FILTER_CORPUS, dim=FILTER_DIM, seed=20260818):
+def _filter_corpus(size=FILTER_CORPUS, dim=FILTER_DIM, seed=28881233):
     """A corpus whose metadata makes any selectivity exactly expressible.
 
     ``s2``, ``s10``, ``s100`` and ``s1000`` are ``y`` on one record in two,
@@ -1116,7 +1116,7 @@ def test_a_disjunction_crosses_the_scan_threshold_neither_branch_crosses():
     assert [hit["id"] for hit in page] == _exact_page(vectors, matching, query, 10)
 
 
-def test_every_filter_valid_before_composition_selects_the_same_records(operator_index):
+def test_every_flat_filter_selects_its_fixed_records(operator_index):
     """The regression set for the flat language, held against fixed answers.
 
     Every shape below is a flat filter, using none of `$and`, `$or` and
@@ -1126,7 +1126,7 @@ def test_every_filter_valid_before_composition_selects_the_same_records(operator
     """
     index = operator_index
 
-    legacy = [
+    flat = [
         ({}, ["r01", "r02", "r03", "r04"]),
         ({"name": "Alpha.pdf"}, ["r01"]),
         ({"count": 10}, ["r01", "r04"]),
@@ -1158,7 +1158,7 @@ def test_every_filter_valid_before_composition_selects_the_same_records(operator
         ({"name": {"endswith": ".pdf"}, "flag": True}, ["r01", "r03"]),
         ({"count": {"gte": 10}, "ratio": {"lt": 3.0}, "flag": True}, ["r01"]),
     ]
-    for filter, expected in legacy:
+    for filter, expected in flat:
         assert filtered_ids(index, filter) == expected, filter
         assert index.count(filter) == len(expected), filter
 

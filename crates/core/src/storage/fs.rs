@@ -503,6 +503,12 @@ impl Storage for FsStorage {
         sync_directory(folder_of(&self.journal))
     }
 
+    /// The system's removal of a directory, which refuses one that holds an
+    /// entry.
+    fn remove_empty_journal(&self) -> io::Result<()> {
+        fs::remove_dir(&self.journal)
+    }
+
     fn journal_dir(&self) -> Box<dyn JournalDir> {
         Box::new(FsJournalDir {
             path: self.journal.clone(),
@@ -1527,6 +1533,24 @@ mod tests {
             entries(storage.journal_path()),
             vec!["notes.txt", "quarantine"]
         );
+    }
+
+    /// The journal's directory is removed where it holds no entry, and
+    /// stays, with the system's refusal returned, where it holds one.
+    #[test]
+    fn the_journal_directory_is_removed_only_where_it_holds_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = FsStorage::at(&tmp.path().join("index.zdb")).unwrap();
+        storage.create_journal().unwrap();
+        let file = storage.journal_dir().create_segment(1).unwrap();
+        drop(file);
+        assert!(storage.remove_empty_journal().is_err());
+        assert!(storage.journal_exists());
+        assert_eq!(storage.journal_dir().segments().unwrap(), vec![1]);
+        storage.journal_dir().remove_segment(1).unwrap();
+        storage.remove_empty_journal().unwrap();
+        assert!(!storage.journal_exists());
+        assert_eq!(entries(tmp.path()), Vec::<String>::new());
     }
 
     /// The version 1 journal is one file beside the directory, read whole

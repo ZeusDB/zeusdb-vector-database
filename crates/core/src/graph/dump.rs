@@ -854,14 +854,14 @@ fn remove_legacy_dumps(dir: &dyn Dir, name: &str) {
                     target: LOG_TARGET,
                     operation = "save_hnsw_graph",
                     removed = legacy,
-                    "Removed a graph dump written by an earlier release"
+                    "Removed a graph file of a format this build does not read"
                 ),
                 Err(e) => warn!(
                     target: LOG_TARGET,
                     operation = "save_hnsw_graph",
                     file = legacy,
                     error = %e,
-                    "Could not remove a graph dump written by an earlier release"
+                    "Could not remove a graph file of a format this build does not read"
                 ),
             }
         }
