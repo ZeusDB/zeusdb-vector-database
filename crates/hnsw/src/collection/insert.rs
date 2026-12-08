@@ -87,9 +87,9 @@ pub(super) enum InsertError {
     /// is not a rejected record
     Training(String),
 
-    /// An error from one of the three insert paths, with the id it belongs to.
-    /// Counted against `total_errors` once formatted, as
-    /// `Vector <id>: <class>: <message>`
+    /// An error from a record's admission or from one of the three insert
+    /// paths, with the id it belongs to. Counted against `total_errors` once
+    /// formatted, as `Vector <id>: <class>: <message>`
     Vector { id: String, err: Error },
 }
 /// The write guards a removal holds, taken in the order `Collection` declares.
@@ -1017,7 +1017,7 @@ impl Collection {
     /// routine reads them, and each block's place in memory before the
     /// close-up is held to its place after it.
     #[cfg(test)]
-    pub(super) fn close_up_both_copies(
+    pub(super) fn close_up_and_copy_every_part(
         &self,
         replacement: Option<VectorGraph>,
         timed: Option<(f64, f64)>,
@@ -1379,8 +1379,8 @@ impl Collection {
             had_raw_vector = had_raw_vector,
             had_pq_codes = had_pq_codes,
             storage_mode = storage_mode,
-            note = "hnsw_graph_entries_remain_unreachable",
-            "Vector completely removed from index (HNSW graph entries become unreachable)"
+            note = "graph_node_stranded",
+            "Record removed; its graph node is stranded until a compaction or a rebuild"
         );
         true
     }
@@ -1541,7 +1541,7 @@ impl Collection {
         let missing = self.remove_points_internal(writers, &doomed);
         debug_assert!(
             missing.is_empty(),
-            "every id came from the metadata store under the mutation guard, so none of them can have been absent by the time it was removed"
+            "every id came from the id store under the mutation guard, so none of them can have been absent by the time it was removed"
         );
         Ok(total - missing.len())
     }
@@ -1607,8 +1607,10 @@ impl Collection {
         // leaves its span in the forward arena even after the lazy rewrite
         // has taken its postings out of every list, so the test is whether
         // any record is dead rather than whether any posting is. A close-up
-        // drops the dead records' postings and keeps their spans, so the
-        // test is also whether the arena holds a span no live record owns.
+        // drops the dead records' postings and keeps their spans, and a load
+        // that joins two of a text space's terms leaves the place a record
+        // holding both gave up, so the test is also whether the arena holds
+        // a nonzero no live record owns.
         // The figure `compact` reports is the graph's.
         if let Some(space) = self.sparse() {
             let stranded = {
@@ -1639,7 +1641,7 @@ impl Collection {
             debug!(target: LOG_TARGET, operation = "compact",
                 graph_nodes = nodes_before,
                 live_records = live_count,
-                "No stranded nodes, compact is a no-op"
+                "No graph node is stranded, so the graph is not rebuilt"
             );
             return Ok(0);
         }
@@ -3226,14 +3228,17 @@ impl Collection {
         Ok(self.clear_with(replacement))
     }
 
-    /// The fresh structures a clear installs, and whether the graph it
-    /// replaces scores against codes. Built before any write guard is taken,
+    /// The fresh structures a clear installs, whether the graph it replaces
+    /// scores against codes, and whether the quantizer is fitted, which the
+    /// mutation guard the caller holds keeps as it is through the clear.
+    /// Built before any write guard is taken,
     /// so every allocation happens outside the write guards, as `compact`
     /// arranges it for its graph. The stores reserve for the declared size,
     /// under their caps. The code map holds the buckets the old one's table
     /// holds, and the training list the capacity the old one holds.
     fn replacement_for_clear(&self) -> Result<ClearReplacement, Error> {
         let (quantized, index) = self.fresh_index_for_clear()?;
+        let fitted = self.can_use_quantization();
         let names = self.columns.read().unwrap().declared().to_vec();
         let codes = self.dense().pq_codes.read().unwrap().table_capacity();
         let training = self.training_ids.read().unwrap().capacity();
@@ -3248,6 +3253,7 @@ impl Collection {
         });
         Ok(ClearReplacement {
             quantized,
+            fitted,
             ids: IdStore::new(self.expected_size()),
             index,
             pq_codes: SizedMap::with_capacity(codes),
@@ -3334,6 +3340,7 @@ impl Collection {
     fn clear_with(&self, replacement: ClearReplacement) -> (usize, Cleared) {
         let ClearReplacement {
             quantized,
+            fitted,
             ids: fresh_ids,
             index: fresh_index,
             pq_codes: fresh_codes,
@@ -3407,8 +3414,9 @@ impl Collection {
 
         // An index still collecting for training starts collecting again,
         // since what it had collected is gone. A trained one is left alone,
-        // because the flag records that training happened and it did.
-        if !quantized {
+        // because the flag records that training happened and it did,
+        // whether or not its graph scores against the codes.
+        if !fitted {
             self.training_threshold_reached
                 .store(false, std::sync::atomic::Ordering::SeqCst);
         }
@@ -3428,10 +3436,12 @@ impl Collection {
 }
 
 /// The fresh structures a clear trades in, built by
-/// `Collection::replacement_for_clear` before any write guard is taken, and
-/// whether the graph they replace scores against codes.
+/// `Collection::replacement_for_clear` before any write guard is taken,
+/// whether the graph they replace scores against codes, and whether the
+/// quantizer is fitted.
 struct ClearReplacement {
     quantized: bool,
+    fitted: bool,
     ids: IdStore,
     index: DenseIndex,
     pq_codes: SizedMap<String, Vec<u8>>,

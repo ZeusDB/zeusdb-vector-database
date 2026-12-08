@@ -319,7 +319,6 @@ impl Snapshot {
         names.push(DUMP_FILENAME.to_string());
         names.push("pq_centroids.bin".to_string());
         names.push("int8_scales.zdbint8".to_string());
-        names.push("int8_rows.zdbint8".to_string());
         let artefacts = names
             .into_iter()
             .filter_map(|name| {
@@ -505,7 +504,7 @@ impl Run {
 /// levels the records carry are the ones the graph installed at.
 #[test]
 fn the_seam_hands_records_over_in_the_order_the_mutations_ran() {
-    let vectors = clustered(20, 4, 0x0014_7b01);
+    let vectors = clustered(20, 4, 0x22f0_c165);
     let declaration = Declaration::validate(4, "l2", 4, 50, 100, vec!["cat".to_string()])
         .unwrap()
         .with_text(
@@ -640,7 +639,7 @@ fn the_seam_hands_records_over_in_the_order_the_mutations_ran() {
     // Training inside a batch: the insert that fills the set ends its
     // segment, the training's record follows it, and the rest of the batch
     // follows that, each segment committed on its own.
-    let vectors = clustered(1005, 8, 0x0014_7b02);
+    let vectors = clustered(1005, 8, 0x59fb_fd8a);
     let declaration = Declaration::validate(8, "l2", 4, 50, 2000, vec![]).unwrap();
     let quantization = declaration
         .quantization(2, 2, 1000, None, StorageMode::QuantizedWithRaw)
@@ -702,7 +701,7 @@ impl WithId for ParsedRecord {
 /// issued issued, as a withdrawn call does, and the fault with them.
 #[test]
 fn a_sink_that_refuses_leaves_the_collection_as_it_was() {
-    let vectors = clustered(6, 4, 0x0014_7b03);
+    let vectors = clustered(6, 4, 0x36a5_95d9);
     let declaration = Declaration::validate(4, "l2", 4, 50, 100, vec!["cat".to_string()])
         .unwrap()
         .with_text("text", SparseConfig::default(), Arc::new(SimpleTokenizer))
@@ -804,7 +803,7 @@ fn a_sink_that_refuses_leaves_the_collection_as_it_was() {
 /// without the attempt.
 #[test]
 fn an_oversized_record_is_refused_before_the_counter_moves() {
-    let vectors = clustered(40, 4, 0x0014_7b04);
+    let vectors = clustered(40, 4, 0x2b85_a96b);
     let build = || {
         Collection::build(
             Declaration::validate(4, "l2", 4, 50, 100, vec![]).unwrap(),
@@ -865,7 +864,7 @@ fn an_oversized_record_is_refused_before_the_counter_moves() {
 /// sink's words rather than the ceiling's.
 #[test]
 fn the_last_internal_id_is_refused_before_the_sink_is_reached() {
-    let vectors = clustered(40, 4, 0x0018_0a01);
+    let vectors = clustered(40, 4, 0x4e80_bcce);
     let declaration = || {
         Declaration::validate(4, "l2", 4, 50, 100, vec!["cat".to_string()])
             .unwrap()
@@ -989,7 +988,7 @@ fn refusals_collection(pq: bool) -> Collection {
 /// id issued, the level drawn and, with a sink, the record committed.
 #[test]
 fn a_record_refused_for_its_id_or_its_width_moves_nothing() {
-    let vectors = clustered(1_100, 4, 0x0208_b001);
+    let vectors = clustered(1_100, 4, 0x2b4d_2535);
     let queries = Queries {
         dense: vectors[3].clone(),
         text: None,
@@ -1158,7 +1157,7 @@ fn rebuilt_full(arena: &str, held: usize, needed: usize) -> String {
 /// reaches the collection, artefact for artefact, under the same ceiling.
 #[test]
 fn a_call_too_large_to_place_at_once_goes_in_across_smaller_calls() {
-    let vectors = clustered(300, 4, 0x0221_d001);
+    let vectors = clustered(300, 4, 0x3cc7_780b);
     let queries = Queries {
         dense: vectors[7].clone(),
         text: None,
@@ -1224,7 +1223,7 @@ fn a_call_too_large_to_place_at_once_goes_in_across_smaller_calls() {
 /// record then goes in.
 #[test]
 fn a_record_a_full_graph_has_no_room_for_moves_nothing_until_a_compaction() {
-    let vectors = clustered(40, 4, 0x0221_d002);
+    let vectors = clustered(40, 4, 0x1e46_e1be);
     let run = Run::new(refusals_collection(false));
     add(
         &run.original,
@@ -1266,7 +1265,7 @@ fn a_record_a_full_graph_has_no_room_for_moves_nothing_until_a_compaction() {
 /// record before the compaction ran, was refused at the same record.
 #[test]
 fn a_compaction_the_room_refuses_changes_nothing() {
-    let vectors = clustered(1_100, 4, 0x0221_d003);
+    let vectors = clustered(1_100, 4, 0x3c23_ec5b);
     let queries = Queries {
         dense: vectors[33].clone(),
         text: None,
@@ -1313,7 +1312,7 @@ fn a_compaction_the_room_refuses_changes_nothing() {
 /// and the ceiling is set at what that graph holds.
 #[test]
 fn a_rebuild_the_room_refuses_keeps_the_graph_and_its_configuration() {
-    let vectors = clustered(300, 4, 0x0221_d004);
+    let vectors = clustered(300, 4, 0x1e91_6db4);
     let queries = Queries {
         dense: vectors[5].clone(),
         text: None,
@@ -1369,7 +1368,7 @@ fn a_rebuild_the_room_refuses_keeps_the_graph_and_its_configuration() {
 /// in at the ceilings the layout sets.
 #[test]
 fn a_quantized_rebuild_the_room_refuses_changes_nothing() {
-    let vectors = clustered(1_100, 4, 0x0221_d005);
+    let vectors = clustered(1_100, 4, 0x704d_db63);
     let queries = Queries {
         dense: vectors[44].clone(),
         text: None,
@@ -1421,7 +1420,7 @@ fn a_quantized_rebuild_the_room_refuses_changes_nothing() {
 /// collection is as it was.
 #[test]
 fn a_replayed_insert_is_held_to_the_room() {
-    let vectors = clustered(40, 4, 0x0221_d005);
+    let vectors = clustered(40, 4, 0x704d_db63);
     let mut run = Run::new(refusals_collection(false));
     add(
         &run.original,
@@ -1475,7 +1474,7 @@ impl Drop for ForwardLowered {
 /// ceiling, before its id is issued.
 #[test]
 fn a_sparse_half_past_the_forward_ceiling_is_refused_naming_the_space() {
-    let vectors = clustered(40, 4, 0x0221_d006);
+    let vectors = clustered(40, 4, 0x3c93_d9b0);
     let sparse = |i: usize| {
         let dims: Vec<u32> = (0..4).map(|j| (i * 4 + j) as u32).collect();
         SparseHalf::Vector(SparseVector {
@@ -1545,7 +1544,7 @@ fn a_sparse_half_past_the_forward_ceiling_is_refused_naming_the_space() {
 /// handed to the sink, and the records around it go in.
 #[test]
 fn a_term_past_the_ceiling_is_refused_before_it_is_interned() {
-    let vectors = clustered(10, 8, 0x0221_d007);
+    let vectors = clustered(10, 8, 0x780d_b4e1);
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(SimpleTokenizer);
     let declaration = Declaration::validate(8, "l2", 8, 60, 50, vec!["cat".to_string()])
         .unwrap()
@@ -1637,7 +1636,7 @@ fn overwrite_collection(sparse: bool) -> Collection {
 /// replaced, removed and, with a sink, recorded as removed.
 #[test]
 fn an_overwrite_keeps_the_record_its_refused_replacement_names() {
-    let vectors = clustered(40, 4, 0x0208_b002);
+    let vectors = clustered(40, 4, 0x19f4_fe03);
     let queries = Queries {
         dense: vectors[3].clone(),
         text: None,
@@ -1779,7 +1778,7 @@ fn an_overwrite_keeps_the_record_its_refused_replacement_names() {
 /// record.
 #[test]
 fn an_add_without_overwrite_refuses_a_held_id_and_keeps_its_record() {
-    let vectors = clustered(30, 4, 0x0208_b003);
+    let vectors = clustered(30, 4, 0x2931_b03a);
     let mut run = Run::new(overwrite_collection(false));
     add(
         &run.original,
@@ -2098,7 +2097,7 @@ fn apply_refuses_a_record_that_does_not_belong_to_the_collection() {
 /// rebuild to another degree, and a clear.
 #[test]
 fn replay_reproduces_a_raw_collection_kind_for_kind() {
-    let vectors = unit(clustered(400, 8, 0x0014_7b10));
+    let vectors = unit(clustered(400, 8, 0x1ae1_341d));
     let declaration =
         Declaration::validate(8, "cosine", 8, 60, 500, vec!["cat".to_string()]).unwrap();
     let mut run = Run::new(Collection::build(declaration, None));
@@ -2196,8 +2195,8 @@ fn replay_reproduces_a_raw_collection_kind_for_kind() {
 #[test]
 fn replay_reproduces_training_inside_a_batch() {
     for (mode, seed) in [
-        (StorageMode::QuantizedWithRaw, 0x0014_7b20_u64),
-        (StorageMode::QuantizedOnly, 0x0014_7b21_u64),
+        (StorageMode::QuantizedWithRaw, 0x6c86_bd77_u64),
+        (StorageMode::QuantizedOnly, 0x7b8e_53be_u64),
     ] {
         let vectors = clustered(1400, 16, seed);
         let declaration = Declaration::validate(16, "l2", 8, 60, 2000, vec![]).unwrap();
@@ -2257,7 +2256,7 @@ fn replay_reproduces_training_inside_a_batch() {
 /// record carries, and the rows are a function of the codec and the records.
 #[test]
 fn replay_reproduces_scalar_training_inside_a_batch() {
-    let vectors = clustered(1400, 16, 0x0015_7b20);
+    let vectors = clustered(1400, 16, 0x4e50_3c50);
     let declaration = Declaration::validate(16, "cosine", 8, 60, 2000, vec![]).unwrap();
     let quantization = declaration
         .scalar_quantization("per_dimension", 1000, None, StorageMode::QuantizedOnly)
@@ -2331,7 +2330,7 @@ fn replay_reproduces_scalar_training_inside_a_batch() {
 /// untrained, and the record as written installs once.
 #[test]
 fn a_training_record_is_held_to_the_collection() {
-    let vectors = clustered(1000, 8, 0x0219_b002);
+    let vectors = clustered(1000, 8, 0x70ff_d29d);
     let declaration = Declaration::validate(8, "l2", 8, 60, 2000, vec![]).unwrap();
     let quantization = declaration
         .quantization(2, 4, 1000, None, StorageMode::QuantizedOnly)
@@ -2448,7 +2447,7 @@ fn a_training_record_is_held_to_the_collection() {
 /// codebook.
 #[test]
 fn replay_reproduces_a_quantized_collection_from_a_checkpoint_after_training() {
-    let vectors = clustered(1400, 16, 0x0014_7b30);
+    let vectors = clustered(1400, 16, 0x5b73_e58e);
     let declaration = Declaration::validate(16, "l2", 8, 60, 2000, vec![]).unwrap();
     let quantization = declaration
         .quantization(4, 4, 1000, None, StorageMode::QuantizedOnly)
@@ -2495,7 +2494,7 @@ fn replay_reproduces_a_quantized_collection_from_a_checkpoint_after_training() {
 /// the postings and the dictionary come back byte for byte.
 #[test]
 fn replay_reproduces_a_text_collection_with_its_dictionary() {
-    let vectors = clustered(400, 8, 0x0014_7b40);
+    let vectors = clustered(400, 8, 0x725b_88be);
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(SimpleTokenizer);
     let declaration = Declaration::validate(8, "l2", 8, 60, 500, vec!["cat".to_string()])
         .unwrap()
@@ -2591,7 +2590,7 @@ fn replay_reproduces_a_text_collection_with_its_dictionary() {
 /// is what the caller gave and the weighting's rules are held on replay.
 #[test]
 fn replay_reproduces_a_sparse_collection() {
-    let vectors = clustered(200, 8, 0x0014_7b50);
+    let vectors = clustered(200, 8, 0x35e7_d2f7);
     let declaration = Declaration::validate(8, "l2", 8, 60, 300, vec!["cat".to_string()])
         .unwrap()
         .with_sparse(

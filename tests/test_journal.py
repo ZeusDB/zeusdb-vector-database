@@ -73,7 +73,7 @@ def journal_size(path):
 # ------------------------------------------------------------
 # The journal is opt-in
 # ------------------------------------------------------------
-def test_a_directory_saved_without_a_journal_is_the_directory_it_always_was(tmp_path):
+def test_a_save_without_a_journal_writes_nothing_of_one(tmp_path):
     """create() and save() write no journal, no journal record in the
     manifest, no journal among the features it lists, and nothing about a
     journal in the stats or the info line. The lock file a save takes sits

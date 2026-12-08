@@ -575,7 +575,7 @@ def test_any_and_all_reject_a_non_array_target():
     assert index.count({"tags": {"all": "x"}}) == 0
 
 
-def test_the_new_operators_are_validated_like_the_others():
+def test_the_array_operators_are_validated_like_the_others():
     index = tagged()
     for op in ("nin", "any", "all"):
         assert index.count({"tags": {op: ["x"]}}) >= 0
@@ -583,7 +583,7 @@ def test_the_new_operators_are_validated_like_the_others():
         index.count({"tags": {"nin_typo": ["x"]}})
 
 
-def test_text_match_still_raises_and_contains_is_what_it_wants():
+def test_text_match_raises_and_contains_matches_a_substring():
     # An adapter maps a text match onto "text_match", which this engine does
     # not implement. `contains` is the substring operator it is asking for.
     index = build(2, metadatas=[{"body": "hello world"}, {"body": "goodbye"}])

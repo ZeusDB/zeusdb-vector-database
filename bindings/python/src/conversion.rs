@@ -570,8 +570,9 @@ pub(crate) fn value_map_to_python(
 
 /// One `Value` as a Python object.
 ///
-/// A number that is neither an `i64` nor an `f64` comes back as its decimal
-/// string.
+/// An integer comes back as that integer, read as an `i64` and, past it,
+/// as a `u64`, before any number is read as an `f64`. A number that is
+/// none of the three comes back as its decimal string.
 pub(crate) fn value_to_python_object(value: &Value, py: Python<'_>) -> PyResult<Py<PyAny>> {
     let py_obj = match value {
         Value::Null => py.None(),
@@ -579,6 +580,8 @@ pub(crate) fn value_to_python_object(value: &Value, py: Python<'_>) -> PyResult<
         Value::Number(n) => {
             if let Some(i) = n.as_i64() {
                 i.into_pyobject(py)?.to_owned().unbind().into_any()
+            } else if let Some(u) = n.as_u64() {
+                u.into_pyobject(py)?.to_owned().unbind().into_any()
             } else if let Some(f) = n.as_f64() {
                 f.into_pyobject(py)?.to_owned().unbind().into_any()
             } else {

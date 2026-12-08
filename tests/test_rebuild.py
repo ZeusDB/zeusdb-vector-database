@@ -28,7 +28,7 @@ from zeusdb_vector_database import VectorDatabase
 
 DIM = 32
 SIZE = 3000
-SEED = 20260821
+SEED = 89487436
 
 CATS = ["alpha", "beta", "gamma", "delta", "epsilon"]
 

@@ -2004,7 +2004,7 @@ fn positions_follow_every_write_on_a_scalar_quantized_collection() {
 /// ones the live collection issued.
 #[test]
 fn positions_follow_every_write_on_a_raw_collection_with_a_text_space() {
-    run(Kind::Raw, "cosine", true, BM25, 0x5eed_0224_0006, steps());
+    run(Kind::Raw, "cosine", true, BM25, 0x1533_a2b3_7652, steps());
 }
 
 #[test]
@@ -2014,14 +2014,14 @@ fn positions_follow_every_write_on_a_scalar_quantized_collection_under_dot() {
         "dot",
         false,
         Weighting::Dot,
-        0x5eed_0224_0007,
+        0x7b7f_9bb8_29b8,
         steps(),
     );
 }
 
 #[test]
 fn positions_follow_every_write_on_a_raw_collection_under_l1() {
-    run(Kind::Raw, "l1", false, BM25, 0x5eed_0224_0008, steps());
+    run(Kind::Raw, "l1", false, BM25, 0x3576_bb7b_5337, steps());
 }
 
 // ============================================================================
@@ -2874,7 +2874,7 @@ fn a_replay_closes_up_at_the_points_the_live_collection_did() {
         let live_at = live.ids().slot_of(&name);
         assert_eq!(replayed_at, live_at, "{name}");
     }
-    let probe = Probe::new(&mut Rng(0x5eed_0205), &bm25, false);
+    let probe = Probe::new(&mut Rng(0x3483_aad2), &bm25, false);
     assert_eq!(pages(&replayed, &probe), pages(&live, &probe));
 }
 
@@ -2916,7 +2916,7 @@ fn positions_after_a_recovery_may_differ_and_nothing_depends_on_them() {
     assert_eq!(live.ids().slot_of("r4100"), Some(0));
     assert_eq!(recovered.ids().slot_of("r4100"), Some(1_100));
     assert_eq!(recovered.internal_ids(), live.internal_ids());
-    let probe = Probe::new(&mut Rng(0x5eed_0206), &bm25, false);
+    let probe = Probe::new(&mut Rng(0x4f9d_f5b1), &bm25, false);
     assert_eq!(pages(&recovered, &probe), pages(&live, &probe));
     assert!(recovered.detach_sink().is_some());
     let (a, b) = (temp.at("live"), temp.at("recovered"));

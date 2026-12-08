@@ -579,9 +579,9 @@ impl Collection {
                 field = %field,
                 "Filter names \"{}\", which this index did not declare in indexed_fields, so \
                  the search walks every record's metadata to find the matches. The answer is \
-                 the same either way; what differs is that the walk costs about 250 \
-                 nanoseconds a record. Add the field to indexed_fields at create() if you \
-                 filter on it. This warning fires once.",
+                 the same either way; what differs is the walk, whose cost grows with the \
+                 record count. Add the field to indexed_fields at create() if you filter on \
+                 it. This warning fires once.",
                 field
             ),
         }
@@ -1158,7 +1158,7 @@ mod tests {
             let collection = Collection::build(declared, Some(quantization));
             // Each vector as the binding hands it over, processed for the
             // space, which is what the index stores.
-            let stored: Vec<Vec<f32>> = clustered(RECORDS, DIM, 0x0226)
+            let stored: Vec<Vec<f32>> = clustered(RECORDS, DIM, 0x1cd5)
                 .into_iter()
                 .map(|vector| collection.process_vector_for_space(vector))
                 .collect();
@@ -1175,7 +1175,7 @@ mod tests {
             let added = collection.add_records(records, vec![], false);
             assert_eq!(added.total_errors, 0, "{metric}: {:?}", added.errors);
             assert!(collection.is_quantized(), "{metric}");
-            let queries: Vec<Vec<f32>> = clustered(20, DIM, 0x2260)
+            let queries: Vec<Vec<f32>> = clustered(20, DIM, 0x60a3)
                 .into_iter()
                 .map(|query| collection.process_vector_for_space(query))
                 .collect();

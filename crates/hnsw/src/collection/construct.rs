@@ -38,9 +38,7 @@ const LOG_TARGET: &str = "zeusdb_vector_database::hnsw_index::construct";
 /// bound, which is what makes the two doors refuse the same values.
 ///
 /// The ceiling is derived rather than measured. One vector at this width is
-/// 262,144 bytes, and the widest embedding any published model produces is an
-/// order of magnitude below it, so the bound refuses nothing an embedding model
-/// can generate. What it costs at the ceiling is that width per record: a
+/// 262,144 bytes. What it costs at the ceiling is that width per record: a
 /// thousand records at 65,536 values is 262 MB, which is an allocation the
 /// process can refuse rather than one it dies on.
 pub(crate) const MAX_DIM: usize = 65_536;
@@ -296,8 +294,8 @@ pub(crate) fn validate_space_supports_quantization(space: &str, source: &str) ->
     // The opening sentence and the closing offer are shared, because the reason
     // is one reason and the way out of it is the same way out.
     let reason = match space {
-        "dot" => "the codebook those tables are computed from is fitted by squared L2 and cannot rank by the inner product. Measured by brute force over its own reconstructions at the shipped defaults, recall at 10 against an exact inner product ranking never exceeded 0.37 and sat at least 0.35 below an unquantized dot index on every corpus and every stored length spread measured, so the index would return the wrong records. Use space='cosine' with normalised vectors where only direction should count, which quantizes correctly and ranks identically to an inner product on normalised input",
-        "l1" => "Manhattan distance does not order the same way. L1 tables are buildable, since L1 is separable across subvectors, and were measured over that codebook and over a k-medians codebook fitted to absolute error. By brute force over their own reconstructions at 100,000 records on three corpora, recall at 10 against an exact L1 ranking sat 0.03 to 0.08 below what quantized l2 reaches against exact L2 on the same records and code length, and at the default subvectors below the squared L2 ordering it would replace, so the index would return the wrong records. Use space='l2', which the same codebook quantizes correctly, if squared distance suits your data",
+        "dot" => "the codebook those tables are computed from is fitted by squared L2 and cannot rank by the inner product, so the index would return the wrong records. Use space='cosine' with normalized vectors where only direction should count, which quantizes correctly and ranks identically to an inner product on normalized input",
+        "l1" => "Manhattan distance does not order as those tables do, and tables of L1 distance over that codebook or over one fitted to absolute error rank below the squared L2 ordering they would replace, so the index would return the wrong records. Use space='l2', which the same codebook quantizes correctly, if squared distance suits your data",
         _ => return Ok(()),
     };
     error!(target: LOG_TARGET, operation = "validation",
@@ -313,7 +311,7 @@ pub(crate) fn validate_space_supports_quantization(space: &str, source: &str) ->
     let recovery = if source.is_empty() {
         ""
     } else {
-        " A directory saved with this pair by an earlier release cannot be opened by this build and has to be rebuilt from the vectors it was given."
+        " A directory saved with this pair cannot be opened by this build and has to be rebuilt from the vectors it was given."
     };
     Err(Error::SpaceCannotBeQuantized {
         source: source.to_string(),
@@ -698,7 +696,7 @@ impl Collection {
             target: LOG_TARGET,
             operation = "hnsw_config",
             max_layer = MAX_LAYER,
-            reason = "hnsw-rs compatibility",
+            reason = "the layer count the graph dump records",
             "Using fixed max_layer"
         );
 

@@ -9,6 +9,7 @@ pair, test_quantization_training.py, covers how an index is configured, trained
 and stored.
 """
 
+import json
 import time
 import warnings
 import pytest
@@ -40,7 +41,7 @@ def crossover_pair():
     """
     dim, records, queries = CROSSOVER_DIM, CROSSOVER_RECORDS, 60
 
-    rng = np.random.default_rng(20260807)
+    rng = np.random.default_rng(76166636)
     centres = rng.standard_normal((50, dim))
     points = centres[rng.integers(0, 50, records)] + rng.standard_normal((records, dim))
     data = (points / np.linalg.norm(points, axis=1, keepdims=True)).astype(np.float32)
@@ -140,20 +141,25 @@ def test_default_quantized_search_is_not_slower_below_the_crossover(crossover_pa
 
 
 # ------------------------------------------------------------
-# Tests 119 and 120: recall at 25,000 records under the calibrated fetch
+# Tests 119 and 120: recall at 25,000 records under the corpus term
 # ------------------------------------------------------------
 CORPUS_TERM_DIM = 256
 CORPUS_TERM_RECORDS = 25000
+# The records a fetch of one candidate stands for, which the engine's
+# DEFAULT_RERANK_CORPUS_DIVISOR names.
+CORPUS_TERM_DIVISOR = 50
 
 
 @pytest.fixture(scope="module", params=[50, 200], ids=["coarse", "fine"])
-def corpus_term_index(request):
-    """A quantized index at 25,000 records, whose fetch the calibration sets.
+def corpus_term_index(request, tmp_path_factory):
+    """A quantized index at 25,000 records, whose fetch the corpus term sets.
 
-    Training calibrates the rerank fetch on its own sample and the search
-    scales that measurement to the live record count, so the corpus term,
-    which an index with no calibration takes above 12,500 records at top_k
-    10, does not set the fetch here. The two parameters are two cluster
+    Training calibrates the rerank fetch on its own sample, and an index with
+    a calibration fetches what it measured, so the fixture saves the index,
+    takes the calibration out of its quantization.json, records that file's
+    digest again and loads it. With no calibration the fetch is the largest
+    of the corpus term and the floor, and above 12,500 records at top_k 10
+    the corpus term is the larger. The two parameters are two cluster
     structures over the same record count, because what a fetch has to reach
     is the size of the group the codes cannot separate and on clustered data
     that is the cluster. 50 clusters puts 500 records in one and 200 clusters
@@ -162,7 +168,7 @@ def corpus_term_index(request):
     clusters = request.param
     dim, records, queries = CORPUS_TERM_DIM, CORPUS_TERM_RECORDS, 60
 
-    rng = np.random.default_rng(20260808)
+    rng = np.random.default_rng(94850884)
     centres = rng.standard_normal((clusters, dim))
     points = centres[rng.integers(0, clusters, records)] + rng.standard_normal((records, dim))
     data = (points / np.linalg.norm(points, axis=1, keepdims=True)).astype(np.float32)
@@ -185,13 +191,25 @@ def corpus_term_index(request):
                           "embeddings": data[start:stop]}).is_success()
     assert index.is_quantized()
 
-    return {"index": index, "clusters": clusters,
+    path = tmp_path_factory.mktemp("corpus-term") / f"clusters-{clusters}.zdb"
+    index.save(str(path))
+    settings = json.loads((path / "quantization.json").read_text(encoding="utf-8"))
+    settings["rerank_calibration"] = None
+    (path / "quantization.json").write_bytes(json.dumps(settings, indent=2).encode("utf-8"))
+    repair_manifest(path, "quantization.json")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        loaded = VectorDatabase().load(str(path))
+
+    return {"index": loaded, "clusters": clusters,
             "queries": [data[p] for p in picks], "truth": truth}
 
 
 def test_default_fetch_holds_recall_where_the_corpus_term_governs(corpus_term_index):
-    """The defaults hold recall at 25,000 records.
+    """The defaults hold recall at 25,000 records where the corpus term sets
+    the fetch.
 
+    The index holds no calibration, so its fetch is the corpus term.
     Both cluster structures are covered because the required depth is set by
     the data rather than by the record count. A coarse cluster holds four times
     the records of a fine one, so the coarse parameter is the binding one and
@@ -201,6 +219,9 @@ def test_default_fetch_holds_recall_where_the_corpus_term_governs(corpus_term_in
     recall figure identical across platforms.
     """
     case = corpus_term_index
+    stats = case["index"].get_stats()
+    assert stats["rerank_calibrated"] == "false"
+    assert int(stats["rerank_default_fetch"]) == CORPUS_TERM_RECORDS // CORPUS_TERM_DIVISOR
     hits = 0
     for query, truth in zip(case["queries"], case["truth"]):
         hits += len({h["id"] for h in case["index"].search(query, top_k=10)} & truth)
@@ -228,7 +249,7 @@ def _calibration_vectors(n, dim, seed):
 
 
 def _calibration_index(storage_mode="quantized_with_raw",
-                       records=CALIBRATION_RECORDS, seed=20260808):
+                       records=CALIBRATION_RECORDS, seed=94850884):
     data = _calibration_vectors(records, CALIBRATION_DIM, seed)
     ids = [f"c_{i}" for i in range(records)]
     with warnings.catch_warnings():
@@ -406,7 +427,7 @@ def test_an_explicit_rerank_overrides_the_calibration(calibrated_index):
 
 def test_an_untrained_index_reports_no_calibration():
     """A calibration exists only once training has produced a codebook."""
-    data = _calibration_vectors(500, CALIBRATION_DIM, 20260809)
+    data = _calibration_vectors(500, CALIBRATION_DIM, 36268506)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
         index = VectorDatabase().create(
@@ -585,7 +606,7 @@ def _anisotropic(n, dim, seed):
 @pytest.fixture(scope="module")
 def page_index():
     """One trained quantized_with_raw index over a corpus with page depth."""
-    data = _anisotropic(PAGE_RECORDS, PAGE_DIM, 20260812)
+    data = _anisotropic(PAGE_RECORDS, PAGE_DIM, 73667992)
     ids = [f"p_{i}" for i in range(PAGE_RECORDS)]
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
@@ -632,7 +653,7 @@ def test_the_default_fetch_scales_with_the_requested_page(page_index):
         "on the fetch a page of ten asks for, so the page term bought nothing")
 
 
-def test_recall_at_a_hundred_clears_the_bound_the_old_fetch_missed(page_index):
+def test_recall_at_a_hundred_clears_the_bound_a_fetch_for_ten_misses(page_index):
     """Recall at a page of 100, against a bound the page of ten fetch fails.
 
     A fetch sized for a page of ten, applied at `top_k=100`, pays for a hundred
@@ -756,7 +777,7 @@ def test_the_calibration_holds_recall_on_records_that_arrive_in_order():
     coordinate marginals rather than on the joint distribution.
     """
     records = CALIBRATION_RECORDS
-    rng = np.random.default_rng(20260810)
+    rng = np.random.default_rng(32832748)
     centres = rng.standard_normal((50, CALIBRATION_DIM))
     labels = np.sort(rng.integers(0, 50, records))
     points = centres[labels] + rng.standard_normal((records, CALIBRATION_DIM))
@@ -833,8 +854,9 @@ def test_no_creation_warning_claims_a_saving_for_quantized_with_raw():
 def test_every_creation_warning_names_the_callers_own_line():
     """A UserWarning points at the create() the caller wrote.
 
-    The mode warning is raised inside `_validate_quantization_config` and the
-    four in `_check_memory_usage` a frame deeper still, so each carries the
+    The mode warning is raised inside `_validate_quantization_config`, and the
+    four in `_check_memory_usage` and the one of a scalar index in
+    `_validate_int8_config` a frame deeper still, so each carries the
     stacklevel that reaches the caller's line. A warning attributed to library
     internals tells a caller nothing about which of their calls caused it.
     """
@@ -843,6 +865,8 @@ def test_every_creation_warning_names_the_callers_own_line():
         warnings.simplefilter("always")
         vdb.create("hnsw", dim=64, expected_size=3000,                     # noqa: E501
                    quantization_config={"type": "pq", "training_size": 1000})
+        vdb.create("hnsw", dim=64, expected_size=500,
+                   quantization_config={"type": "int8", "training_size": 1000})
         vdb.create("hnsw", dim=64, expected_size=100,
                    quantization_config={"type": "pq", "training_size": 1000})
         vdb.create("hnsw", dim=1536, expected_size=100_000,
@@ -857,7 +881,7 @@ def test_every_creation_warning_names_the_callers_own_line():
         vdb.create("hnsw", dim=64, m=16, ef_construction=20)
 
     fired = {str(w.message).split(":")[0].split(",")[0]: w for w in caught}
-    assert len(caught) == 6, [str(w.message)[:60] for w in caught]
+    assert len(caught) == 7, [str(w.message)[:60] for w in caught]
     for w in caught:
         assert w.filename == __file__, (
             f"a warning was attributed to {w.filename} rather than to the "
@@ -976,7 +1000,7 @@ def test_different_data_trains_a_different_codebook(tmp_path):
 # The metric a quantized index scores on, and the scale it reports
 # ------------------------------------------------------------
 
-def _pq_corpus(n=3000, dim=32, seed=1105, scale=3.0):
+def _pq_corpus(n=3000, dim=32, seed=9557, scale=3.0):
     rng = np.random.default_rng(seed)
     return (rng.normal(size=(n, dim)).astype(np.float32) * scale)
 
@@ -1105,7 +1129,7 @@ _FLOOR_N, _FLOOR_D, _FLOOR_NQ, _FLOOR_K = 3000, 32, 40, 10
 
 
 def _floor_corpus():
-    rng = np.random.default_rng(1105)
+    rng = np.random.default_rng(9557)
     return rng.normal(size=(_FLOOR_N, _FLOOR_D)).astype(np.float32) * 3.0
 
 
@@ -1359,7 +1383,7 @@ def test_the_exact_scan_scores_a_coded_record_as_the_traversal_scores_it(space):
     corpus = _pq_corpus(n=3000, dim=32)
     metadatas = [{"tag": "every"} for _ in range(len(corpus))]
     index = _pq_index(space, "quantized_only", corpus, metadatas=metadatas)
-    queries = np.random.default_rng(225).normal(size=(20, corpus.shape[1])).astype(np.float32) * 3.0
+    queries = np.random.default_rng(775).normal(size=(20, corpus.shape[1])).astype(np.float32) * 3.0
     compared = 0
     for q, query in enumerate(queries.tolist()):
         traversed = index.search(query, top_k=50, ef_search=400)
@@ -1393,7 +1417,7 @@ def test_a_record_that_keeps_its_raw_vector_takes_one_score_on_every_path(space)
                                   ef_construction=200, expected_size=len(corpus))
     raw.add({"ids": [f"r{i}" for i in range(len(corpus))], "vectors": corpus.tolist(),
              "metadatas": metadatas})
-    queries = np.random.default_rng(226).normal(size=(20, corpus.shape[1])).astype(np.float32) * 3.0
+    queries = np.random.default_rng(921).normal(size=(20, corpus.shape[1])).astype(np.float32) * 3.0
     compared = 0
     for q, query in enumerate(queries.tolist()):
         traversed = index.search(query, top_k=50, ef_search=400, rerank=0)

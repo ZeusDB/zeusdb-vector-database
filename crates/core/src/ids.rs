@@ -380,7 +380,7 @@ impl IdStore {
             .is_none()
         {
             return Err(Error::Engine(format!(
-                "internal id {} is above what the id store can hold",
+                "position {} is above what the id store can hold",
                 slot
             )));
         }

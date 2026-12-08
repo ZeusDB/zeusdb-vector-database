@@ -2846,7 +2846,10 @@ fn a_resumed_writer_creates_the_segment_a_crash_left_missing() {
 }
 
 /// A writer refuses every operation in a process other than the one that
-/// opened it, which is what a child forked from it is.
+/// opened it, which is what a child forked from it is. A withdrawal there
+/// leaves the segment as the opening process wrote it, a call that process
+/// had begun included, and the removal of stale segments is refused and
+/// deletes none.
 #[test]
 fn a_forked_writer_refuses_every_operation() {
     let (_tmp, storage) = journal_storage();
@@ -2868,6 +2871,47 @@ fn a_forked_writer_refuses_every_operation() {
         writer.journal_bytes(),
         SEGMENT_HEADER_BYTES as u64,
         "nothing was written"
+    );
+
+    // A call the opening process had appended to and not committed.
+    writer.pretend_own_process();
+    writer.append(OperationKind::Insert, b"open").unwrap();
+    let written = load(&storage).bytes;
+    writer.pretend_forked();
+    assert_eq!(
+        writer.withdraw(AbortReason::WriteFailed),
+        Withdrawal::Nothing
+    );
+    assert_eq!(
+        load(&storage).bytes,
+        written,
+        "the withdrawal left the segment as the opening process wrote it"
+    );
+
+    // A resumed journal holding a stale segment.
+    let (_tmp, storage) = journal_storage();
+    let mut writer = started(storage.journal_dir());
+    writer.append(OperationKind::Insert, b"r0").unwrap();
+    writer.commit(CommitMode::Sync).unwrap();
+    let reached = writer.sequence_reached();
+    drop(writer);
+    let follows = base(LIVE + 1, reached);
+    let loaded = load(&storage);
+    let contents = loaded
+        .read(&Expected {
+            collection_id: COLLECTION,
+            base: follows,
+        })
+        .unwrap();
+    let mut writer =
+        JournalWriter::resume(storage.journal_dir(), COLLECTION, follows, &contents).unwrap();
+    assert_eq!(load(&storage).numbers, vec![1, reached + 1]);
+    writer.pretend_forked();
+    forked(writer.remove_stale());
+    assert_eq!(
+        load(&storage).numbers,
+        vec![1, reached + 1],
+        "the stale segment stays"
     );
 }
 
@@ -3667,7 +3711,7 @@ fn legacy_oracle(
 fn no_mutation_of_a_valid_legacy_journal_panics_the_reader() {
     let (good, table) = legacy_corpus(12);
     assert_eq!(read_legacy_journal(&good, "t").unwrap().records.len(), 12);
-    let mut rng = Rng(0x5eed_1046_e000_0146);
+    let mut rng = Rng(0x621e_3887_f33b_b8ae);
     let cases = budget(4_000);
     let (mut past_header, mut whole, mut torn, mut corrupt) = (0usize, 0usize, 0usize, 0usize);
     for _ in 0..cases {
@@ -3713,7 +3757,7 @@ fn no_mutation_of_a_valid_legacy_journal_panics_the_reader() {
 #[test]
 fn the_legacy_classification_matches_an_oracle_under_mutation() {
     let (good, table) = legacy_corpus(12);
-    let mut rng = Rng(0x5eed_1046_c000_0146);
+    let mut rng = Rng(0x4ce1_611c_3f9f_de45);
     let cases = budget(4_000);
     let (mut torn, mut corrupt, mut whole) = (0usize, 0usize, 0usize);
     for case in 0..cases {
@@ -4185,7 +4229,7 @@ fn calls_hold(contents: &JournalContents<'_>) {
 #[test]
 fn no_mutation_of_a_journal_of_segments_panics_the_reader() {
     let (built, expected) = segment_corpus();
-    let mut rng = Rng(0x5eed_219a_e000_0002);
+    let mut rng = Rng(0x1c11_39b3_aa3e_886d);
     let cases = budget(4_000);
     let (mut read, mut refused, mut cuts) = (0usize, 0usize, 0usize);
     for _ in 0..cases {
@@ -4338,7 +4382,7 @@ fn the_segment_classification_matches_an_oracle_under_mutation() {
             regions: 0,
         }
     );
-    let mut rng = Rng(0x5eed_219a_c000_0002);
+    let mut rng = Rng(0x2dbd_5489_7b62_4791);
     let cases = budget(4_000);
     let (mut torn, mut corrupt, mut whole, mut regions) = (0usize, 0usize, 0usize, 0usize);
     for case in 0..cases {
@@ -4495,7 +4539,7 @@ fn no_mutation_of_a_journal_of_operations_panics_the_decoder() {
     use crate::operation::Fitted;
     let built = operation_corpus();
     let expected = expected_at(0);
-    let mut rng = Rng(0x5eed_219b_d000_0002);
+    let mut rng = Rng(0x714e_dffd_cb99_60d4);
     let cases = budget(4_000);
     let (mut decoded, mut trained, mut refused) = (0usize, 0usize, 0usize);
     for _ in 0..cases {

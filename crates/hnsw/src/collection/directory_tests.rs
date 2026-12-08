@@ -40,12 +40,12 @@ const RECORDS: usize = 1050;
 /// One corpus: its width, and its vectors, each corpus spread its own way.
 fn corpus(which: usize) -> Vec<Vec<f32>> {
     match which {
-        0 => clustered(RECORDS, 8, 0x0219_c001),
-        1 => clustered(RECORDS, 12, 0x0219_c002)
+        0 => clustered(RECORDS, 8, 0x26c0_02bd),
+        1 => clustered(RECORDS, 12, 0x57e3_48ca)
             .into_iter()
             .map(|v| v.into_iter().map(|x| x * 4.0).collect())
             .collect(),
-        _ => clustered(RECORDS, 16, 0x0219_c003)
+        _ => clustered(RECORDS, 16, 0x7aa2_d26c)
             .into_iter()
             .enumerate()
             .map(|(i, v)| {
@@ -352,7 +352,7 @@ fn refused_on_dump(result: Result<(Collection, crate::Recovery), Error>, label: 
 /// A raw l2 collection of three hundred records, two removed and one
 /// overwritten, saved into `temp`.
 fn raw_source(temp: &TempDir) -> (Collection, std::path::PathBuf) {
-    let vectors = clustered(300, 8, 0x0219_c004);
+    let vectors = clustered(300, 8, 0x304a_7578);
     let collection = collection("l2", Shape::Raw, &vectors);
     let path = temp.at("source.zdb");
     collection.save(path.to_str().unwrap()).unwrap();
@@ -522,6 +522,51 @@ fn a_dump_whose_topology_fails_is_rebuilt_from_its_rows() {
         assert!(!recovery.graph_rebuilt, "{label}");
         assert_eq!(everything(&reopened), expected, "{label}");
     }
+}
+
+/// A raw vector past the bound on a vector's norm, in a directory whose
+/// graph is rebuilt from the rows its dump holds, is named in the dump,
+/// which is the file it was read from, since such a directory holds no
+/// `vectors.bin`. The Rust insert takes such a vector, since the binding is
+/// where a live insert is held to the bound.
+#[test]
+fn a_vector_past_the_bound_in_the_rows_a_rebuild_reads_names_the_dump() {
+    let temp = TempDir::new("directory-tests");
+    let declaration = Declaration::validate(4, "l2", 6, 60, 100, vec![]).unwrap();
+    let collection = Collection::build(declaration, None);
+    let records: Vec<ParsedRecord> = (0..20)
+        .map(|i| ParsedRecord {
+            id: format!("r{i}"),
+            vector: if i == 7 {
+                vec![2f32.powi(63), 0.0, 0.0, 0.0]
+            } else {
+                vec![i as f32, 1.0, 0.5, 0.25]
+            },
+            sparse: None,
+            metadata: HashMap::new(),
+        })
+        .collect();
+    let added = collection.add_records(records, vec![], false);
+    assert_eq!(added.total_errors, 0, "{:?}", added.errors);
+    let path = temp.at("past-the-bound.zdb");
+    collection.save(path.to_str().unwrap()).unwrap();
+    assert!(!path.join("vectors.bin").exists());
+    break_topology(&path);
+    let (_, recovery) = Collection::recover_with(
+        path.to_str().unwrap(),
+        None,
+        JournalPolicy::Replay(Durability::default()),
+    )
+    .unwrap();
+    assert!(recovery.graph_rebuilt);
+    let reason = recovery.read_only.expect("the load opens read only");
+    assert!(
+        reason.starts_with(&format!(
+            "{DUMP_FILENAME} holds the vector of 'r7', whose Euclidean norm is \
+             9.223372036854776e18, past 2^62"
+        )),
+        "{reason}"
+    );
 }
 
 /// A quantized graph whose topology fails is rebuilt from its rows too: the

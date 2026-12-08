@@ -2005,7 +2005,8 @@ impl VectorGraph {
                 Ok(())
             }
             _ => Err(Error::Engine(
-                "Cannot insert PQ codes into raw HNSW index".to_string(),
+                "Cannot insert product quantized codes into a graph that does not hold them"
+                    .to_string(),
             )),
         }
     }

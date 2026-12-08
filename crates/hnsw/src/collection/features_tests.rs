@@ -63,7 +63,7 @@ fn declaration() -> Declaration {
 /// `n` records of clustered vectors, each with the sparse half `sparse`
 /// gives it.
 fn records(n: usize, sparse: impl Fn(usize) -> Option<SparseHalf>) -> Vec<ParsedRecord> {
-    clustered(n, DIM, 0x0018_4001)
+    clustered(n, DIM, 0x5664_25aa)
         .into_iter()
         .enumerate()
         .map(|(i, vector)| ParsedRecord {

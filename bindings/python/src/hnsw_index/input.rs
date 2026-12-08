@@ -255,11 +255,11 @@ fn parallel_list<'py>(dict: &Bound<'py, PyDict>, key: &str) -> Option<Bound<'py,
         .and_then(|item| item.cast::<PyList>().ok().cloned())
 }
 
-/// A two dimensional array of `f32` or of `f64`, as `add` reads one, held
-/// C-ordered, aligned and in the machine's byte order. An `f64` array is
-/// narrowed to `f32` in one pass, as `search` narrows one, and the narrowing
-/// is the rounding `extract::<f32>` applies to each element.
-enum Rows<'py> {
+/// A two dimensional array of `f32` or of `f64`, as `add` and `search` read
+/// one, held C-ordered, aligned and in the machine's byte order. An `f64`
+/// array is narrowed to `f32` in one pass, and the narrowing is the rounding
+/// `extract::<f32>` applies to each element.
+pub(super) enum Rows<'py> {
     F32(PyReadonlyArray2<'py, f32>),
     F64(PyReadonlyArray2<'py, f64>),
 }
@@ -269,7 +269,7 @@ impl<'py> Rows<'py> {
     /// `float32` or `float64` in either byte order: `value` itself where it
     /// is C-ordered, aligned and in the machine's byte order, and NumPy's
     /// copy of it otherwise; see [`in_native_order`] and [`c_ordered`].
-    fn of(value: &Bound<'py, PyAny>) -> PyResult<Option<Rows<'py>>> {
+    pub(super) fn of(value: &Bound<'py, PyAny>) -> PyResult<Option<Rows<'py>>> {
         let Ok(array) = value.cast::<PyUntypedArray>() else {
             return Ok(None);
         };
@@ -286,7 +286,7 @@ impl<'py> Rows<'py> {
         Ok(None)
     }
 
-    fn shape(&self) -> &[usize] {
+    pub(super) fn shape(&self) -> &[usize] {
         match self {
             Rows::F32(array) => array.shape(),
             Rows::F64(array) => array.shape(),
@@ -309,7 +309,7 @@ impl<'py> Rows<'py> {
     /// Every value, row after row, refusing an array whose rows are not
     /// `dim` wide with `BatchArrayShape`. The array is read in place, since
     /// [`Rows::of`] holds it C-ordered and aligned.
-    fn flat(&self, dim: usize) -> Result<Cow<'_, [f32]>, PyEngineError> {
+    pub(super) fn flat(&self, dim: usize) -> Result<Cow<'_, [f32]>, PyEngineError> {
         let shape = self.shape();
         if shape.len() != 2 || shape[1] != dim {
             error!(

@@ -1167,7 +1167,7 @@ fn load_config(dir: &dyn Dir, manifest: &IndexManifest, major: u32) -> Result<In
     // From that format a release refuses an id before issuing it, so a
     // counter past `u32::MAX` was written by no release, and it is refused.
     if major < ID_CEILING_FORMAT_MAJOR && config.id_counter > MAX_INTERNAL_ID {
-        debug!(target: LOG_TARGET, "config.json records id_counter {}, past the last internal id a collection issues, which a release before 0.12.0 left; held to {}",
+        debug!(target: LOG_TARGET, "config.json records id_counter {}, past the last internal id a collection issues, which a directory below format 4.0.0 can hold; held to {}",
             config.id_counter, MAX_INTERNAL_ID
         );
         config.id_counter = MAX_INTERNAL_ID;
@@ -1427,7 +1427,7 @@ fn framed_ids(bytes: &[u8], config: &IndexConfig) -> Result<MappedIds, Error> {
 }
 
 /// Refuse an internal id past the last one a collection issues, which no
-/// save writes, in the words `IdStore::insert` gives a position past it.
+/// save writes, naming the internal id.
 pub(crate) fn refuse_past_last_id(internal_id: usize) -> Result<(), Error> {
     if internal_id > MAX_INTERNAL_ID {
         return Err(Error::Engine(format!(
@@ -2756,7 +2756,23 @@ fn save_spaces(index: &Collection, dir: &dyn Dir, ledger: &mut SaveLedger) -> Re
 // RECONSTRUCTION FUNCTIONS
 // ============================================================================
 
+/// Where a load took its graph from, which names the file the raw vectors a
+/// graph holds were read from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GraphSource {
+    /// The graph dump, read whole.
+    Dump,
+    /// The rows the graph dump holds, the graph built again over them.
+    DumpRows,
+    /// The stores beside the dump, being `vectors.bin`, `pq_codes.bin` and
+    /// the scalar rows, the graph built again over them.
+    Stores,
+}
+
 /// Reconstruct Collection using Simple Reconstruction
+///
+/// Returns the collection, whether its graph was built again over records
+/// the directory holds, and where its graph came from.
 #[allow(clippy::too_many_arguments)]
 fn reconstruct_index_simple(
     dir: &dyn Dir,
@@ -2770,7 +2786,7 @@ fn reconstruct_index_simple(
     quantization: Option<QuantizationArtefacts>,
     sparse: Option<SparseDeclaration>,
     dump_bytes: Option<u64>,
-) -> Result<(Collection, bool), Error> {
+) -> Result<(Collection, bool, GraphSource), Error> {
     debug!(target: LOG_TARGET, "Creating empty index with loaded configuration...");
 
     // Step 1: Create empty index with loaded config
@@ -2841,7 +2857,7 @@ fn reconstruct_index_simple(
     // Each arm also says where the records came from, which the count check
     // of step 6 names if the count is not the one config.json records.
     let version = if major >= DUMP_V2_FORMAT_MAJOR { 2 } else { 1 };
-    let (graph_rebuilt, source) = match index.restore_graph_from_dump(
+    let (graph_source, source) = match index.restore_graph_from_dump(
         dir,
         config.id_counter,
         dump_bytes,
@@ -2861,7 +2877,7 @@ fn reconstruct_index_simple(
             } else {
                 "Every record came from the graph dump.".to_string()
             };
-            (false, source)
+            (GraphSource::Dump, source)
         }
         DumpOutcome::Rows {
             rows,
@@ -2886,7 +2902,7 @@ fn reconstruct_index_simple(
                 "The graph was rebuilt from the {} rows the graph dump holds, because {}.",
                 inserted, reason
             );
-            (true, source)
+            (GraphSource::DumpRows, source)
         }
         DumpOutcome::Rebuild(reason) => {
             debug!(target: LOG_TARGET, "Rebuilding the HNSW graph, because {}", reason);
@@ -2944,13 +2960,13 @@ fn reconstruct_index_simple(
                     stores.join(" and ")
                 )
             };
-            (true, source)
+            (GraphSource::Stores, source)
         }
     };
     // An empty directory holds no dump to read, since a save of an empty
     // index writes none, so the rebuild that runs over no records is the
     // ordinary path rather than a graph that could not be read.
-    let graph_rebuilt = graph_rebuilt && index.vector_count() > 0;
+    let graph_rebuilt = graph_source != GraphSource::Dump && index.vector_count() > 0;
 
     // At 5.x the codes map of a product quantized graph is every live
     // record's codes, read off the graph's own store, which the dump's rows
@@ -3036,7 +3052,7 @@ fn reconstruct_index_simple(
     );
 
     debug!(target: LOG_TARGET, "Reconstruction completed!");
-    Ok((index, graph_rebuilt))
+    Ok((index, graph_rebuilt, graph_source))
 }
 
 /// Hold the rows artefact to the mappings in both directions.
@@ -3640,9 +3656,17 @@ fn load_locked(
         major,
         identity,
         graph_rebuilt,
+        graph_source,
         read_only_features,
         replaced,
     } = read_checkpoint(dir, tokenizer.clone(), &loaded_at)?;
+    // A load that replays no journal reads the saved terms as the built-in
+    // tokenizer hands them over here. One that replays reads them once the
+    // replay has run, since each record names the ids the terms held when
+    // it was written. See `Collection::lower_saved_terms`.
+    if manifest.journal.is_none() || matches!(policy, JournalPolicy::CheckpointOnly) {
+        restored_index.lower_saved_terms()?;
+    }
 
     // Phase 3: The journal beside the directory, where the manifest names
     // one. A directory whose manifest names none returns below without
@@ -3662,7 +3686,7 @@ fn load_locked(
         .as_ref()
         .and_then(|record| record.sequence)
         .filter(|_| major >= SEGMENTED_FORMAT_MAJOR);
-    let raw_file = raw_vectors_file(&restored_index, graph_rebuilt);
+    let raw_file = raw_vectors_file(&restored_index, graph_source);
     // The first value past what the bound on a vector's norm or on a sparse
     // value allows, for a load that replays no journal. See
     // `Collection::first_past_bound`.
@@ -3809,6 +3833,9 @@ struct Checkpoint {
     major: u32,
     identity: Option<crate::Identity>,
     graph_rebuilt: bool,
+    /// Where the graph came from, which names the file its raw vectors were
+    /// read from.
+    graph_source: GraphSource,
     /// The features the directory holds that this build does not know and
     /// its manifest marks `read_only`, in name order, which make the load
     /// read only.
@@ -4039,7 +4066,7 @@ fn read_checkpoint(
 
     // Phase 2: Create empty index and restore state
     debug!(target: LOG_TARGET, "Phase 2: Creating empty index and restoring state...");
-    let (mut restored_index, graph_rebuilt) = reconstruct_index_simple(
+    let (mut restored_index, graph_rebuilt, graph_source) = reconstruct_index_simple(
         dir,
         &manifest,
         major,
@@ -4090,6 +4117,7 @@ fn read_checkpoint(
         major,
         identity,
         graph_rebuilt,
+        graph_source,
         read_only_features: reading.read_only,
         replaced: replaced.into_iter().collect(),
     })
@@ -4532,6 +4560,9 @@ impl Opened<'_> {
             replay_live(&index, &contents.records[..kept], &numbers, &files)
                 .map_err(|(_, unapplied)| unapplied.error)?;
         }
+        // Once every record is replayed and before anything is written. See
+        // `Collection::lower_saved_terms`.
+        index.lower_saved_terms()?;
         let records = &contents.records[..kept];
         recovery.replayed = records
             .iter()
@@ -4860,6 +4891,9 @@ impl Opened<'_> {
             replay_legacy_records(&index, &contents.records[..kept], checkpoint, &file)
                 .map_err(|(_, unapplied)| unapplied.error)?;
         }
+        // Once every record is replayed and before anything is written. See
+        // `Collection::lower_saved_terms`.
+        index.lower_saved_terms()?;
         let records = &contents.records[..kept];
         recovery.skipped = records.iter().filter(|r| r.sequence <= checkpoint).count();
         recovery.replayed = records.len() - recovery.skipped;
@@ -5278,10 +5312,11 @@ fn segment_file<'a>(numbers: &[u64], files: &'a [String], sequence: u64) -> &'a 
 }
 
 /// The file a loaded collection's raw vectors were read from: `vectors.bin`
-/// where the load built the graph again from it or the graph keeps a raw
-/// vector beside each code, and the graph dump otherwise.
-fn raw_vectors_file(index: &Collection, graph_rebuilt: bool) -> &'static str {
-    if graph_rebuilt || index.writes_raw_vectors() {
+/// where the load built the graph again from the stores beside the dump or
+/// the graph keeps a raw vector beside each code, and the graph dump
+/// otherwise, its rows included.
+fn raw_vectors_file(index: &Collection, graph_source: GraphSource) -> &'static str {
+    if graph_source == GraphSource::Stores || index.writes_raw_vectors() {
         "vectors.bin"
     } else {
         GRAPH_DUMP_FILENAME
@@ -5322,7 +5357,10 @@ fn read_only(
             recovery.notes.push(Note::ReadOnlyGeneration(*generation))
         }
         ReadOnlyCause::Bound(_) => recovery.notes.push(Note::ReadOnlyBound),
-        ReadOnlyCause::Medium(_) | ReadOnlyCause::SpaceName(_) => {}
+        ReadOnlyCause::SpaceName(name) => {
+            recovery.notes.push(Note::ReadOnlySpaceName(name.clone()))
+        }
+        ReadOnlyCause::Medium(_) => {}
     }
     index.attach_sink(Box::new(ReadOnlySink::new(
         std::path::PathBuf::from(path),

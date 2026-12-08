@@ -37,7 +37,7 @@ from zeusdb_vector_database import VectorDatabase
 # is the whole of a failure's reproduction. Every sequence draws from
 # `MODEL_SEED ^ (sequence * 0x9E3779B9) ^ hash_name(name)`, `name` being the
 # configuration's.
-MODEL_SEED = 0x5EED_0100_C0DE_1CAF
+MODEL_SEED = 0x2654_36CC_9CC4_5050
 
 # Sequences per configuration, and steps per sequence.
 #

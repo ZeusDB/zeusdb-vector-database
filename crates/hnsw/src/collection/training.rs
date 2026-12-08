@@ -1042,7 +1042,7 @@ mod tests {
             let collection = Collection::build(declared, Some(quantization));
             // Each vector as the binding hands it over, processed for the
             // space, which is what the index stores and trains on.
-            let stored: Vec<Vec<f32>> = clustered(RECORDS, DIM, 0x0226)
+            let stored: Vec<Vec<f32>> = clustered(RECORDS, DIM, 0x1cd5)
                 .into_iter()
                 .map(|vector| collection.process_vector_for_space(vector))
                 .collect();

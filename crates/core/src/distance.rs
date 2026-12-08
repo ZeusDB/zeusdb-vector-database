@@ -1867,7 +1867,7 @@ mod tests {
     /// and what the measurements use on the other two.
     #[test]
     fn kernels_agree_with_the_f64_reference() {
-        let mut r = rng(20260805);
+        let mut r = rng(32228031);
         let mut worst = [0.0f64; 4];
 
         for dim in DIMS {
@@ -2787,6 +2787,9 @@ mod tests {
     #[test]
     #[ignore = "timing harness, run with --ignored --nocapture on a release build"]
     fn throughput_baseline_against_avx() {
+        if !avx_or_skip("dispatch throughput") {
+            return;
+        }
         use std::hint::black_box;
         use std::time::Instant;
 
@@ -2893,6 +2896,9 @@ mod tests {
     #[test]
     #[ignore = "timing harness, run with --ignored --nocapture on a release build"]
     fn build_and_search_baseline_against_avx() {
+        if !avx_or_skip("dispatch build and search") {
+            return;
+        }
         use std::hint::black_box;
         use std::time::Instant;
 
@@ -3239,7 +3245,7 @@ mod tests {
             let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
             v.iter().map(|x| x / norm).collect()
         };
-        let vectors: Vec<Vec<f32>> = crate::test_support::clustered(count + 8, dim, 0x0226)
+        let vectors: Vec<Vec<f32>> = crate::test_support::clustered(count + 8, dim, 0x1cd5)
             .iter()
             .map(|v| unit(v))
             .collect();
@@ -3491,7 +3497,7 @@ mod tests {
     /// for zero vectors, a lone value, a NaN and an infinity.
     #[test]
     fn every_kernel_path_returns_the_scalar_bits() {
-        let mut r = rng(225);
+        let mut r = rng(775);
         let mut compared = 0usize;
         let mut hold = |dim: usize, what: &str, a: &[f32], b: &[f32], ua: &[f32], ub: &[f32]| {
             for (space, scalar) in scalar_paths() {
@@ -3579,7 +3585,7 @@ mod tests {
     fn the_seam_builds_and_searches_alike_on_every_kernel_path() {
         const N: usize = 1200;
         const DIM: usize = 43;
-        let mut r = rng(2250);
+        let mut r = rng(8595);
         let data: Vec<Vec<f32>> = (0..N)
             .map(|_| normalize(&random_vector(&mut r, DIM)))
             .collect();
@@ -3638,7 +3644,7 @@ mod tests {
         // One read of the cached feature byte a resolution, on the one
         // target that chooses between two kernel paths at run time.
         let once = usize::from(cfg!(target_arch = "x86_64"));
-        let mut r = rng(22500);
+        let mut r = rng(52765);
         let data: Vec<Vec<f32>> = (0..N)
             .map(|_| normalize(&random_vector(&mut r, DIM)))
             .collect();
@@ -3797,7 +3803,7 @@ mod int8_tests {
     /// recall of the first, and the first holds one byte a value.
     #[test]
     fn the_scalar_kernels_match_the_raw_kernels_over_the_decoded_store_bit_for_bit() {
-        let mut r = rng(156_156);
+        let mut r = rng(673_045);
         let (mut compared, mut differing) = (0usize, 0usize);
         let mut first: Option<String> = None;
         let mut check = |name: &str, dim: usize, got: f32, want: f32| {
@@ -3898,7 +3904,7 @@ mod int8_tests {
     /// three metrics carry no tail.
     #[test]
     fn a_cosine_row_carries_the_reciprocal_of_its_decoded_length() {
-        let mut r = rng(4_156);
+        let mut r = rng(5_524);
         for dim in [3usize, 8, 100, 1536] {
             let sample: Vec<Vec<f32>> = (0..30)
                 .map(|_| normalize(&random_vector(&mut r, dim)))
@@ -4147,7 +4153,7 @@ mod int8_tests {
     /// pairs at every awkward width rather than argued, on all six kernels.
     #[test]
     fn every_kernel_is_symmetric_to_the_bit() {
-        let mut r = rng(158);
+        let mut r = rng(495);
         let mut checked = 0usize;
         for &dim in &DIMS {
             for _ in 0..100 {
@@ -4203,7 +4209,7 @@ mod int8_tests {
                 }
             }
         }
-        let data = crate::test_vectors::clustered(600, 32, 158);
+        let data = crate::test_vectors::clustered(600, 32, 495);
         let pq = Arc::new(PQ::new(32, 8, 8, 300, None));
         pq.train(&data).unwrap();
         let refs: Vec<&[f32]> = data.iter().map(|v| v.as_slice()).collect();

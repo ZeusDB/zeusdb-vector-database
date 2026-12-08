@@ -398,7 +398,7 @@ fn corpus() -> Vec<Vec<f32>> {
     // A generator of its own rather than the engine's, because the parent
     // and the child have to agree on the bytes and nothing else depends on
     // them. One multiplicative step per value.
-    let mut state: u64 = 0x5eed_0148;
+    let mut state: u64 = 0x1d29_1b1f;
     for _ in 0..=HIGHEST_RECORD + records {
         let mut vector = Vec::with_capacity(DIM);
         for _ in 0..DIM {

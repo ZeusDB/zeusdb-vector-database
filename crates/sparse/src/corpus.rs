@@ -7,11 +7,11 @@
 //!   Zipf with exponent 1.0, about 45 distinct terms per record, lognormal and
 //!   clipped to 5 to 400, weights small integers standing for term frequency,
 //!   queries of 3 to 10 terms with unit weights.
-//! - `splade`: a learned sparse encoder's output. Vocabulary 30,522, term
+//! - `learned`: a learned sparse encoder's output. Vocabulary 30,522, term
 //!   popularity Zipf with exponent 0.7, about 180 nonzeros per record, normal
 //!   and clipped to 20 to 500, positive lognormal weights, queries of about
 //!   40 nonzeros.
-//! - `splade-counts`: the `splade` structure with every weight rounded up to
+//! - `learned-counts`: the `learned` structure with every weight rounded up to
 //!   a whole number, so a corpus of that shape indexes under the term
 //!   frequency weighting, which takes counts alone.
 
@@ -129,18 +129,18 @@ pub(crate) fn text_like(n: usize, nq: usize, seed: u64) -> Corpus {
     }
 }
 
-pub(crate) fn splade_like(n: usize, nq: usize, seed: u64) -> Corpus {
-    splade_shaped(n, nq, seed, "splade", false)
+pub(crate) fn learned_like(n: usize, nq: usize, seed: u64) -> Corpus {
+    learned_shaped(n, nq, seed, "learned", false)
 }
 
-/// The `splade` structure over whole number weights: the same draws in the
-/// same order, each weight rounded up, so the dims are the `splade`
+/// The `learned` structure over whole number weights: the same draws in the
+/// same order, each weight rounded up, so the dims are the `learned`
 /// corpus's and every value is a count.
-pub(crate) fn splade_counts_like(n: usize, nq: usize, seed: u64) -> Corpus {
-    splade_shaped(n, nq, seed, "splade-counts", true)
+pub(crate) fn learned_counts_like(n: usize, nq: usize, seed: u64) -> Corpus {
+    learned_shaped(n, nq, seed, "learned-counts", true)
 }
 
-fn splade_shaped(n: usize, nq: usize, seed: u64, name: &'static str, whole: bool) -> Corpus {
+fn learned_shaped(n: usize, nq: usize, seed: u64, name: &'static str, whole: bool) -> Corpus {
     let mut rng = Rng::new(seed);
     let zipf = Zipf::new(30_522, 0.7);
     let mut w = |rng: &mut Rng| -> f32 {
@@ -172,9 +172,9 @@ fn splade_shaped(n: usize, nq: usize, seed: u64, name: &'static str, whole: bool
 
 pub(crate) fn corpus(regime: &str, n: usize, nq: usize) -> Corpus {
     match regime {
-        "text" => text_like(n, nq, 133),
-        "splade" => splade_like(n, nq, 133),
-        "splade-counts" => splade_counts_like(n, nq, 133),
+        "text" => text_like(n, nq, 719),
+        "learned" => learned_like(n, nq, 719),
+        "learned-counts" => learned_counts_like(n, nq, 719),
         other => panic!("unknown regime {other}"),
     }
 }

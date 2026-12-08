@@ -111,7 +111,7 @@ fn reload(collection: &Collection, temp: &TempDir, name: &str) -> Collection {
 #[test]
 fn the_live_nodes_follow_every_path_that_changes_the_graph_or_the_live_set() {
     let temp = TempDir::new();
-    let vectors = zeusdb_vector_core::test_support::clustered(1_700, 16, 196);
+    let vectors = zeusdb_vector_core::test_support::clustered(1_700, 16, 548);
     let put = |collection: &Collection, ids: Vec<usize>, overwrite: bool| {
         let added = collection.add_records(wide_records(&vectors, ids), vec![], overwrite);
         assert_eq!(added.total_errors, 0, "{:?}", added.errors);
@@ -254,7 +254,7 @@ fn sparse_pages(collection: &Collection, dense: &[Vec<f32>]) -> Vec<Page> {
 #[test]
 fn the_sparse_keys_follow_every_path_that_changes_the_sparse_space() {
     let temp = TempDir::new();
-    let vectors = zeusdb_vector_core::test_support::clustered(1_700, 16, 197);
+    let vectors = zeusdb_vector_core::test_support::clustered(1_700, 16, 387);
     let sparse_of = |i: usize| -> SparseHalf {
         let mut dims: Vec<u32> = (0..5).map(|j| ((i * 7 + j * 11) % 64) as u32).collect();
         dims.sort_unstable();

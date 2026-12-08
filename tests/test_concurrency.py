@@ -114,6 +114,40 @@ def hits(index, query, top_k=TOP_K):
     return [(hit["id"], hit["score"]) for hit in index.search(query, top_k=top_k)]
 
 
+# How long a thread of these tests may take to reach a barrier, and how long
+# the threads a helper started may take to end. Far above any run, so a
+# thread that passes it has hung, and the test fails naming the hang rather
+# than waiting on it.
+HANG_SECONDS = 300.0
+
+
+def meet(barrier, who):
+    """Wait at `barrier`, failing with words that name a hang where the other
+    parties have not arrived within HANG_SECONDS. A barrier another party
+    broke raises as it did."""
+    started = time.monotonic()
+    try:
+        barrier.wait(timeout=HANG_SECONDS)
+    except threading.BrokenBarrierError:
+        if time.monotonic() - started >= HANG_SECONDS:
+            raise AssertionError(
+                f"{who} waited {HANG_SECONDS:g} seconds at a barrier the other threads "
+                "never reached, so one of them hung") from None
+        raise
+
+
+def join_all(threads, who):
+    """Join `threads` within HANG_SECONDS in all, and fail with words that
+    name a hang where one of them is still running then."""
+    deadline = time.monotonic() + HANG_SECONDS
+    for thread in threads:
+        thread.join(timeout=max(0.0, deadline - time.monotonic()))
+    running = sum(thread.is_alive() for thread in threads)
+    assert running == 0, (
+        f"{running} of the {len(threads)} threads of {who} still ran {HANG_SECONDS:g} "
+        "seconds after they were joined, so they hung")
+
+
 def run_on_threads(work, threads=THREADS):
     """Run `work(worker_index)` on every thread at once and collect the results.
 
@@ -121,7 +155,9 @@ def run_on_threads(work, threads=THREADS):
     is what puts the searches on top of each other instead of beside each other.
     An exception on any worker is re-raised on the calling thread, so a
     `RuntimeError` inside a worker fails the test rather than being printed by
-    the threading module and otherwise ignored.
+    the threading module and otherwise ignored. A worker that hangs at the
+    barrier or in `work` fails the test after HANG_SECONDS, and its thread is
+    a daemon, so it does not hold the process open.
     """
     barrier = threading.Barrier(threads)
     results = [None] * threads
@@ -129,17 +165,16 @@ def run_on_threads(work, threads=THREADS):
 
     def target(index):
         try:
-            barrier.wait()
+            meet(barrier, f"worker {index}")
             results[index] = work(index)
         except BaseException as exc:  # noqa: BLE001 - re-raised below
             errors[index] = exc
             barrier.abort()
 
-    workers = [threading.Thread(target=target, args=(i,)) for i in range(threads)]
+    workers = [threading.Thread(target=target, args=(i,), daemon=True) for i in range(threads)]
     for worker in workers:
         worker.start()
-    for worker in workers:
-        worker.join()
+    join_all(workers, "run_on_threads")
 
     for error in errors:
         if error is not None:
@@ -152,7 +187,10 @@ class ReadLoad:
 
     Reads run a batch, so each thread's shared borrow of the index is held for
     the whole batch rather than for one traversal. A reader that raises stops
-    and keeps what it raised, which `check()` raises on the calling thread.
+    and keeps what it raised, which `check()` raises on the calling thread. A
+    reader still running HANG_SECONDS after the pool is told to stop fails the
+    exit with words that name the hang, and its thread is a daemon, so it does
+    not hold the process open.
     """
 
     def __init__(self, index, batch, threads=4):
@@ -162,7 +200,8 @@ class ReadLoad:
         self.errors = []
         self._lock = threading.Lock()
         self._stop = threading.Event()
-        self._threads = [threading.Thread(target=self._run) for _ in range(threads)]
+        self._threads = [threading.Thread(target=self._run, daemon=True)
+                         for _ in range(threads)]
 
     def _run(self):
         while not self._stop.is_set():
@@ -193,8 +232,7 @@ class ReadLoad:
 
     def __exit__(self, *_):
         self._stop.set()
-        for thread in self._threads:
-            thread.join(timeout=120)
+        join_all(self._threads, "the reader pool")
         return False
 
     def check(self):
@@ -293,7 +331,7 @@ def test_concurrent_searches_during_add_stay_correct(build):
     def read(worker):
         query = queries[worker]
         seen = 0
-        readers_up.wait(timeout=30)
+        meet(readers_up, f"reader {worker}")
         # One search on every reader before the flag is read, then as many as
         # the write lasts for. The count below is the reader count whatever
         # the scheduler does, and the barrier above is what puts those
@@ -316,7 +354,7 @@ def test_concurrent_searches_during_add_stay_correct(build):
         # The flag is cleared in a finally, so a writer that raises releases the
         # readers rather than leaving them spinning on an event nobody will clear.
         try:
-            readers_up.wait(timeout=30)
+            meet(readers_up, "the writer")
             for batch in batches:
                 index.add(batch)
         except BaseException as exc:  # noqa: BLE001 - re-raised on the main thread
@@ -414,7 +452,7 @@ def test_sustained_mixed_workload_leaves_the_index_exact():
 
     def writer():
         try:
-            readers_up.wait(timeout=30)
+            meet(readers_up, "the writer")
             for round_ in range(SUSTAINED_ROUNDS):
                 batch_ids = [f"other_{round_}_{i}" for i in range(SUSTAINED_BATCH)]
                 index.add(
@@ -436,7 +474,7 @@ def test_sustained_mixed_workload_leaves_the_index_exact():
         expected = ids[probe]
         query = base[probe]
         seen = 0
-        readers_up.wait(timeout=30)
+        meet(readers_up, f"reader {worker}")
         while True:
             results = index.search(query, top_k=TOP_K)
             assert results[0]["id"] == expected
@@ -748,7 +786,7 @@ def test_the_two_live_sets_agree_under_a_concurrent_reader(path):
     dim = 8
     fill = 100
     readers = 2
-    rng = np.random.default_rng(136)
+    rng = np.random.default_rng(337)
     vectors = rng.standard_normal((fill, dim)).astype(np.float32)
     ids = [f"live_{i}" for i in range(fill)]
     index = VectorDatabase().create("hnsw", dim=dim, expected_size=fill * 4)

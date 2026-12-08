@@ -103,7 +103,7 @@ fn bits(page: &QueryHits) -> Vec<(String, u32)> {
 /// exact at every width above the twenty records held.
 #[test]
 fn a_search_through_stranded_nodes_returns_the_live_records_nearest_the_query() {
-    let vectors = clustered(RECORDS, DIM, 0x0223);
+    let vectors = clustered(RECORDS, DIM, 0x5c39);
     let live: Vec<usize> = (0..RECORDS).filter(|&i| kept(i)).collect();
     assert_eq!(live.len(), 20);
     let keep: Filter = compile_filter(&HashMap::from([("keep".to_string(), json!("y"))])).unwrap();

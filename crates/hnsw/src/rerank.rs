@@ -1335,9 +1335,9 @@ mod tests {
     #[test]
     fn a_calibration_governs_the_default_fetch() {
         // A shallow depth at a shallow exponent.
-        let ada = calibrated_plan(164, 10_000, 0.432);
-        assert_eq!(params(10, Some(ada)).fetch_k(10_000), 287);
-        assert_eq!(params(10, Some(ada)).fetch_k(100_000), 776);
+        let shallow = calibrated_plan(164, 10_000, 0.432);
+        assert_eq!(params(10, Some(shallow)).fetch_k(10_000), 287);
+        assert_eq!(params(10, Some(shallow)).fetch_k(100_000), 776);
         // The corpus term would have asked for 2,000 at that size.
         assert_eq!(params(10, Some(auto_plan())).fetch_k(100_000), 2_000);
 
@@ -1347,22 +1347,24 @@ mod tests {
         // ceiling holds it at its floor; see `RERANK_FETCH_CEILING_FLOOR`. At
         // 100,000 the ceiling is a tenth of the corpus and the request sits
         // under it.
-        let glove = calibrated_plan(904, 10_000, 0.690);
-        assert_eq!(requested_rerank_fetch(glove.calibration, 10_000, 10), 1_582);
+        let deep = calibrated_plan(904, 10_000, 0.690);
+        assert_eq!(requested_rerank_fetch(deep.calibration, 10_000, 10), 1_582);
         assert_eq!(
-            params(10, Some(glove)).fetch_k(10_000),
+            params(10, Some(deep)).fetch_k(10_000),
             RERANK_FETCH_CEILING_FLOOR
         );
-        assert_eq!(params(10, Some(glove)).fetch_k(100_000), 7_748);
+        assert_eq!(params(10, Some(deep)).fetch_k(100_000), 7_748);
 
         // A shallow depth at a middle exponent.
-        let sift = calibrated_plan(111, 10_000, 0.487);
-        assert_eq!(params(10, Some(sift)).fetch_k(100_000), 596);
+        let middle = calibrated_plan(111, 10_000, 0.487);
+        assert_eq!(params(10, Some(middle)).fetch_k(100_000), 596);
 
         // A steeper exponent asks for more at the same measurement, which is
         // what a corpus holding a fixed number of groups gets.
         let linear = calibrated_plan(164, 10_000, 1.00);
-        assert!(params(10, Some(linear)).fetch_k(100_000) > params(10, Some(ada)).fetch_k(100_000));
+        assert!(
+            params(10, Some(linear)).fetch_k(100_000) > params(10, Some(shallow)).fetch_k(100_000)
+        );
     }
 
     /// The same plan carrying a page exponent and no measured page, which is
@@ -1406,19 +1408,19 @@ mod tests {
     /// the first decade and 0.681 over the second.
     #[test]
     fn the_measured_pages_are_interpolated() {
-        let dbpedia = measured_page_plan(10_000, 0.437, [60, 162, 777]);
+        let convex = measured_page_plan(10_000, 0.437, [60, 162, 777]);
         let flat = calibrated_plan(162, 10_000, 0.437);
 
         // The reference page asks for what the flat plan asks for.
         assert_eq!(
-            params(RERANK_CALIBRATION_TOP_K, Some(dbpedia)).fetch_k(50_000),
+            params(RERANK_CALIBRATION_TOP_K, Some(convex)).fetch_k(50_000),
             params(RERANK_CALIBRATION_TOP_K, Some(flat)).fetch_k(50_000),
         );
 
         // A page of 100 asks for the measured ratio between the two pages,
         // which is 777 over 162 rather than a line through all three.
-        let reference = params(10, Some(dbpedia)).fetch_k(50_000) as f64;
-        let hundred = params(100, Some(dbpedia)).fetch_k(50_000) as f64;
+        let reference = params(10, Some(convex)).fetch_k(50_000) as f64;
+        let hundred = params(100, Some(convex)).fetch_k(50_000) as f64;
         assert!(
             (hundred / reference - 777.0 / 162.0).abs() < 0.02,
             "the page of 100 scaled by {:.4} where the measurement says {:.4}",
@@ -1435,7 +1437,7 @@ mod tests {
         );
 
         // A page between two measured ones lands between the two fetches.
-        let between = params(30, Some(dbpedia)).fetch_k(50_000) as f64 / reference;
+        let between = params(30, Some(convex)).fetch_k(50_000) as f64 / reference;
         assert!(
             between > 1.0 && between < 777.0 / 162.0,
             "a page of 30 scaled by {:.4}",
@@ -1445,8 +1447,8 @@ mod tests {
         // At a page below the reference the measurement asks for less and the
         // clamp refuses it, so the fetch is the reference fetch.
         assert_eq!(
-            params(1, Some(dbpedia)).fetch_k(50_000),
-            params(10, Some(dbpedia)).fetch_k(50_000),
+            params(1, Some(convex)).fetch_k(50_000),
+            params(10, Some(convex)).fetch_k(50_000),
         );
     }
 

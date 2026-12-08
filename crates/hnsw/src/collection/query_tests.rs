@@ -47,15 +47,16 @@ impl Rng {
 }
 
 /// A collection holding a dense space of width four and a sparse space,
-/// with `n` records, every record filling both, and a declared field
-/// `cat` that takes `cats` values in rotation.
+/// with `n` records, every record filling both, a declared field `cat` that
+/// takes `cats` values in rotation, and a field `shade` the declaration
+/// leaves out, which takes five values in rotation.
 fn corpus(n: usize, cats: usize) -> (Collection, Vec<ParsedRecord>) {
     let declaration = Declaration::validate(4, "l2", 8, 50, n.max(100), vec!["cat".to_string()])
         .unwrap()
         .with_sparse("terms", SparseConfig::default())
         .unwrap();
     let collection = Collection::build(declaration, None);
-    let mut rng = Rng(137);
+    let mut rng = Rng(850);
     let records: Vec<ParsedRecord> = (0..n)
         .map(|i| {
             let vector: Vec<f32> = (0..4).map(|_| rng.unit()).collect();
@@ -68,6 +69,7 @@ fn corpus(n: usize, cats: usize) -> (Collection, Vec<ParsedRecord>) {
             let values: Vec<f32> = dims.iter().map(|_| 1.0 + rng.unit()).collect();
             let mut metadata: HashMap<String, Value> = HashMap::new();
             metadata.insert("cat".to_string(), json!(format!("c{}", i % cats)));
+            metadata.insert("shade".to_string(), json!(format!("s{}", i % 5)));
             ParsedRecord {
                 id: format!("r{i:05}"),
                 vector,
@@ -93,23 +95,35 @@ fn sparse_query() -> SparseVector {
     }
 }
 
-/// A one arm dense query is the dense search, unfiltered and under two
-/// filters on the declared field, each a bitmap, id for id and score bit for
-/// bit.
+/// A one arm dense query is the dense search, id for id and score bit for
+/// bit: unfiltered, under two filters on the declared field, each a bitmap,
+/// and under a filter on the field the declaration leaves out, alone and
+/// beside the declared field, each a metadata walk that finishes and hands
+/// over a sorted list.
 #[test]
 fn a_one_arm_dense_query_is_the_dense_search() {
     let (collection, _) = corpus(400, 4);
-    let declared = compile_filter(&HashMap::from([("cat".to_string(), json!("c1"))])).unwrap();
-    let undeclared = compile_filter(&HashMap::from([(
-        "cat".to_string(),
-        json!({"in": ["c0", "c2"]}),
-    )]))
-    .unwrap();
-    let filters: [Option<&zeusdb_vector_core::Filter>; 3] =
-        [None, Some(&declared), Some(&undeclared)];
+    let filter_of = |pairs: &[(&str, Value)]| {
+        let conditions: HashMap<String, Value> = pairs
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.clone()))
+            .collect();
+        compile_filter(&conditions).unwrap()
+    };
+    let declared = filter_of(&[("cat", json!("c1"))]);
+    let two_cats = filter_of(&[("cat", json!({"in": ["c0", "c2"]}))]);
+    let one_shade = filter_of(&[("shade", json!("s1"))]);
+    let cat_and_shade = filter_of(&[("cat", json!("c1")), ("shade", json!("s2"))]);
+    let filters: [(Option<&zeusdb_vector_core::Filter>, AdmitShape); 5] = [
+        (None, AdmitShape::All),
+        (Some(&declared), AdmitShape::Bitmap { admitted: 100 }),
+        (Some(&two_cats), AdmitShape::Bitmap { admitted: 200 }),
+        (Some(&one_shade), AdmitShape::Sorted { admitted: 80 }),
+        (Some(&cat_and_shade), AdmitShape::Sorted { admitted: 20 }),
+    ];
     for seed in 1..=10u64 {
         let vector = dense_query(seed);
-        for filter in filters {
+        for (filter, shape) in filters {
             let params = collection.search_params(7, None, false, None).unwrap();
             let expected = collection.search_one(&vector, filter, params).unwrap();
             let arms = [Arm::Dense {
@@ -141,16 +155,96 @@ fn a_one_arm_dense_query_is_the_dense_search() {
             assert_eq!(page.plan.arms[0].kind, SpaceKind::Dense);
             assert_eq!(page.plan.arms[0].fetch, 7, "one arm fetches its page");
             assert!(page.plan.arms[0].cost.work_ns > 0.0);
-            match filter {
-                None => assert_eq!(page.plan.admit, AdmitShape::All),
-                Some(f) if std::ptr::eq(f, &declared) => {
-                    assert_eq!(page.plan.admit, AdmitShape::Bitmap { admitted: 100 });
-                    assert!(
-                        page.plan.arms[0].cost.exact,
-                        "a hundred records scan exactly"
-                    );
-                }
-                Some(_) => assert_eq!(page.plan.admit, AdmitShape::Bitmap { admitted: 200 }),
+            assert_eq!(page.plan.admit, shape);
+            if filter.is_some_and(|f| std::ptr::eq(f, &declared)) {
+                assert!(
+                    page.plan.arms[0].cost.exact,
+                    "a hundred records scan exactly"
+                );
+            }
+        }
+    }
+}
+
+/// Over a corpus where a filter on the field the declaration leaves out
+/// matches more records than a metadata walk takes, the walk gives up. Alone
+/// that filter is planned as the predicate, and beside a declared field
+/// whose bound pays it is planned as that bound conjoined with the
+/// predicate. A walk that finishes over the same corpus, alone and inside
+/// the bound, hands over a sorted list. Every page is the dense search's.
+#[test]
+fn a_metadata_walk_that_gives_up_is_planned_as_the_predicate_or_the_bound() {
+    // A third of the records are `c0`, the most a bound may hold, and more
+    // of them than the walk takes.
+    let n = 15_300;
+    let declaration = Declaration::validate(4, "l2", 8, 50, n, vec!["cat".to_string()]).unwrap();
+    let collection = Collection::build(declaration, None);
+    let mut rng = Rng(0x51C3_9A07);
+    let records: Vec<ParsedRecord> = (0..n)
+        .map(|i| {
+            let mut metadata: HashMap<String, Value> = HashMap::new();
+            metadata.insert("cat".to_string(), json!(format!("c{}", i % 3)));
+            metadata.insert("shade".to_string(), json!(format!("s{}", i % 5)));
+            ParsedRecord {
+                id: format!("r{i:05}"),
+                vector: (0..4).map(|_| rng.unit()).collect(),
+                sparse: None,
+                metadata,
+            }
+        })
+        .collect();
+    let added = collection.add_records(records, vec![], false);
+    assert_eq!(added.total_errors, 0, "{:?}", added.errors);
+    let every_shade = json!({"in": ["s0", "s1", "s2", "s3", "s4"]});
+    let filter_of = |pairs: &[(&str, &Value)]| {
+        let conditions: HashMap<String, Value> = pairs
+            .iter()
+            .map(|(name, value)| (name.to_string(), (*value).clone()))
+            .collect();
+        compile_filter(&conditions).unwrap()
+    };
+    let (c0, s1) = (json!("c0"), json!("s1"));
+    let cases = [
+        (filter_of(&[("shade", &every_shade)]), AdmitShape::Predicate),
+        (
+            filter_of(&[("cat", &c0), ("shade", &every_shade)]),
+            AdmitShape::Bounded { bound: 5_100 },
+        ),
+        (
+            filter_of(&[("shade", &s1)]),
+            AdmitShape::Sorted { admitted: 3_060 },
+        ),
+        (
+            filter_of(&[("cat", &c0), ("shade", &s1)]),
+            AdmitShape::Sorted { admitted: 1_020 },
+        ),
+    ];
+    for (filter, shape) in &cases {
+        for seed in 1..=3u64 {
+            let vector = dense_query(seed);
+            let params = collection.search_params(7, None, false, None).unwrap();
+            let expected = collection
+                .search_one(&vector, Some(filter), params)
+                .unwrap();
+            let arms = [Arm::Dense {
+                vector: &vector,
+                ef: None,
+                rerank: None,
+            }];
+            let page = collection
+                .query(&Query {
+                    arms: &arms,
+                    filter: Some(filter),
+                    k: 7,
+                    fetch: None,
+                    fusion: Fusion::default(),
+                })
+                .unwrap();
+            assert_eq!(&page.plan.admit, shape, "seed {seed}");
+            assert_eq!(page.hits.len(), expected.len(), "{shape:?} seed {seed}");
+            for (hit, want) in page.hits.iter().zip(expected.iter()) {
+                assert_eq!(hit.id, want.id(), "{shape:?} seed {seed}");
+                assert_eq!(hit.score.to_bits(), want.score().to_bits());
             }
         }
     }
@@ -189,7 +283,7 @@ fn two_arms_fuse_by_rank_and_explain_reports_the_plan() {
         // term with the query never appears.
         assert_eq!(dense_page.len(), depth, "seed {seed}");
         assert!(!sparse_page.is_empty(), "seed {seed}");
-        let by_hand = fuse(
+        let fused = fuse(
             Fusion::default(),
             &[
                 dense_page
@@ -228,7 +322,7 @@ fn two_arms_fuse_by_rank_and_explain_reports_the_plan() {
         };
         let page = collection.query(&query).unwrap();
         assert_eq!(page.hits.len(), 5);
-        for (hit, want) in page.hits.iter().zip(&by_hand) {
+        for (hit, want) in page.hits.iter().zip(&fused) {
             assert_eq!(&hit.id, want.id, "seed {seed}");
             assert_eq!(hit.score.to_bits(), want.score.to_bits());
             assert_eq!(hit.contributions, want.contributions);
@@ -245,13 +339,36 @@ fn two_arms_fuse_by_rank_and_explain_reports_the_plan() {
         assert!(page.hits.windows(2).all(|w| {
             w[0].score > w[1].score || (w[0].score == w[1].score && w[0].id < w[1].id)
         }));
-        // A record on both pages outranks one on one page at the same rank.
-        let on_both = page
-            .hits
-            .iter()
-            .filter(|hit| hit.contributions.len() == 2)
-            .count();
-        assert!(on_both <= 5);
+        // Over the whole fused list, a record on both pages scores above
+        // every record on one page whose rank is not better than the better
+        // of its two ranks.
+        let mut pairs = 0usize;
+        for both in fused.iter().filter(|hit| hit.contributions.len() == 2) {
+            let best = both
+                .contributions
+                .iter()
+                .map(|contribution| contribution.rank)
+                .min()
+                .unwrap();
+            for one in fused
+                .iter()
+                .filter(|hit| hit.contributions.len() == 1 && hit.contributions[0].rank >= best)
+            {
+                assert!(
+                    both.score > one.score,
+                    "seed {seed}: {} on both pages, the better at rank {best}, against {} \
+                     on one page at rank {}",
+                    both.id,
+                    one.id,
+                    one.contributions[0].rank
+                );
+                pairs += 1;
+            }
+        }
+        assert!(
+            pairs > 0,
+            "seed {seed}: no record on both pages met one on one"
+        );
 
         assert_eq!(page.plan.fusion, Some(Fusion::default()));
         assert_eq!(page.plan.arms.len(), 2);

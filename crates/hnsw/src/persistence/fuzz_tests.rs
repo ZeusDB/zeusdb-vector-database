@@ -74,7 +74,7 @@ use crate::journal::{Durability, JournalPolicy, Recovery};
 // ============================================================================
 
 /// The generator's seed, which is the whole of this harness's state.
-const SEED: u64 = 0x5eed_0224_d1c7_000b;
+const SEED: u64 = 0x711f_29dd_6924_f0ff;
 
 /// Cases each small corpus entry runs, unless `ZEUSDB_FUZZ_CASES` sets
 /// another number.

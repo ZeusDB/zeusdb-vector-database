@@ -106,7 +106,7 @@ fn varint_end(bytes: &[u8], at: usize) -> usize {
 /// starts in a codebook of bincode's wire, being a length and that many
 /// subvectors, each a length and that many centroids, each a length and
 /// that many floats. Every length a fixture's codebook holds is one byte.
-fn old_wire_value(bytes: &[u8], subvector: usize, centroid: usize, position: usize) -> usize {
+fn unframed_wire_value(bytes: &[u8], subvector: usize, centroid: usize, position: usize) -> usize {
     let mut at = varint_end(bytes, 0);
     for held in 0..=subvector {
         let centroids = if held < subvector {
@@ -303,7 +303,7 @@ fn a_codebook_value_that_is_not_finite_refuses_the_load_naming_its_place() {
         let path = copy_of(&temp, "v1.1.0-pq", &label);
         let file = path.join("pq_centroids.bin");
         let mut bytes = std::fs::read(&file).unwrap();
-        let at = old_wire_value(&bytes, 1, 1, 1);
+        let at = unframed_wire_value(&bytes, 1, 1, 1);
         bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
         std::fs::write(&file, &bytes).unwrap();
         repair_manifest(&path, "pq_centroids.bin");
@@ -346,7 +346,7 @@ fn a_codebook_whose_tables_overflow_refuses_the_load_naming_the_place() {
     let path = copy_of(&temp, "v1.1.0-pq", "old-wire");
     let file = path.join("pq_centroids.bin");
     let mut bytes = std::fs::read(&file).unwrap();
-    let at = old_wire_value(&bytes, 1, 1, 0);
+    let at = unframed_wire_value(&bytes, 1, 1, 0);
     bytes[at..at + 4].copy_from_slice(&1e30f32.to_le_bytes());
     std::fs::write(&file, &bytes).unwrap();
     repair_manifest(&path, "pq_centroids.bin");

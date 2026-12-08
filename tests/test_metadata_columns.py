@@ -32,7 +32,7 @@ CATS = ["alpha", "beta", "gamma", "delta", "epsilon"]
 TAG_SETS = [["ai", "science"], ["tech"], [], ["ai"], ["science", "tech"]]
 
 
-def corpus(size=600, seed=20260820):
+def corpus(size=600, seed=92586883):
     rng = np.random.default_rng(seed)
     vectors = rng.standard_normal((size, DIM)).astype(np.float32)
     vectors /= np.linalg.norm(vectors, axis=1, keepdims=True)
@@ -502,7 +502,7 @@ def test_clear_empties_the_columns_and_keeps_the_declaration():
     assert ids_of(declared, {"cat": "beta"}) == ["fresh"]
 
 
-def test_compact_leaves_the_columns_alone():
+def test_compact_moves_the_columns_with_their_records():
     """Compaction rebuilds the graph under the internal ids the records hold
     and closes the positions up, moving the columns, which are addressed by
     position, with the records, so no filter's answer moves."""

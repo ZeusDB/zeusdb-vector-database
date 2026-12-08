@@ -1871,7 +1871,7 @@ mod tests {
     /// values as well as on counts.
     #[test]
     fn no_mutation_of_a_valid_payload_panics_the_decoder() {
-        let mut rng = Rng(0x5eed_0b5e_e000_0146);
+        let mut rng = Rng(0x6f60_7e3b_0f27_2ef5);
         let cases = std::env::var("ZEUSDB_FUZZ_CASES")
             .ok()
             .and_then(|v| v.parse().ok())

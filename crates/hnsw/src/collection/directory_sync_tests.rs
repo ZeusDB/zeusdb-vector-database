@@ -608,7 +608,7 @@ fn a_load_whose_directory_sync_is_refused_as_a_write_opens_read_only() {
 /// record it holds. The sync failed is the load's last of the folder, found
 /// by a first load of a copy.
 #[test]
-fn an_upgrade_whose_old_journals_removal_does_not_sync_fails() {
+fn an_upgrade_whose_version_1_journals_removal_does_not_sync_fails() {
     let name = FIXTURES[0];
     let temp = TempDir::new("directory-sync-tests");
     let counted = copy_fixture(name, &temp.at("counted"));
@@ -624,7 +624,7 @@ fn an_upgrade_whose_old_journals_removal_does_not_sync_fails() {
     assert_eq!(
         failure_of(
             loaded,
-            "an upgrade whose old journal's removal does not sync"
+            "an upgrade whose journal of format version 1 is removed without a sync"
         ),
         format!(
             "Failed to sync the index directory {} and the folder it sits in: {}: injected: the \

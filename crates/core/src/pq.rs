@@ -383,11 +383,17 @@ impl PQ {
     ///
     /// Squared rather than rooted. The sum over a code's subvectors is the
     /// squared norm of the reconstruction, and summing roots would not be.
+    ///
+    /// The table is sized for its entries before it is filled, so it holds
+    /// no slot past them.
     fn compute_centroid_norms(centroids: &[Vec<Vec<f32>>]) -> Vec<f32> {
-        centroids
-            .iter()
-            .flat_map(|sub| sub.iter().map(|c| c.iter().map(|x| x * x).sum::<f32>()))
-            .collect()
+        let mut norms = Vec::with_capacity(centroids.iter().map(Vec::len).sum());
+        norms.extend(
+            centroids
+                .iter()
+                .flat_map(|sub| sub.iter().map(|c| c.iter().map(|x| x * x).sum::<f32>())),
+        );
+        norms
     }
 
     /// Squared norm of the reconstruction a code addresses
@@ -538,14 +544,16 @@ impl PQ {
         sum
     }
 
-    /// Bytes held by the symmetric distance table
+    /// Bytes the symmetric distance table asked the allocator for, at its
+    /// capacity.
     pub fn sdc_memory_bytes(&self) -> usize {
-        self.derived.read().unwrap().sdc.len() * std::mem::size_of::<f32>()
+        self.derived.read().unwrap().sdc.capacity() * std::mem::size_of::<f32>()
     }
 
-    /// Bytes held by the centroid norm table
+    /// Bytes the centroid norm table asked the allocator for, at its
+    /// capacity.
     pub fn centroid_norm_memory_bytes(&self) -> usize {
-        self.derived.read().unwrap().norms.len() * std::mem::size_of::<f32>()
+        self.derived.read().unwrap().norms.capacity() * std::mem::size_of::<f32>()
     }
 
     /// [`PQ::sdc_memory_bytes`] and [`PQ::centroid_norm_memory_bytes`], in
@@ -555,9 +563,40 @@ impl PQ {
     pub fn try_table_bytes(&self) -> Option<(usize, usize)> {
         let derived = self.derived.try_read().ok()?;
         Some((
-            derived.sdc.len() * std::mem::size_of::<f32>(),
-            derived.norms.len() * std::mem::size_of::<f32>(),
+            derived.sdc.capacity() * std::mem::size_of::<f32>(),
+            derived.norms.capacity() * std::mem::size_of::<f32>(),
         ))
+    }
+
+    /// Bytes the codebook asked the allocator for: the vector of subvectors,
+    /// each subvector's vector of centroids and each centroid's values,
+    /// every one at its capacity, so the headers of the vectors each holds
+    /// are priced with what they point to.
+    pub fn codebook_memory_bytes(&self) -> usize {
+        self.with_centroids(Self::codebook_bytes)
+    }
+
+    /// [`PQ::codebook_memory_bytes`] where the codebook's lock is free now,
+    /// read without waiting, and `None` where a writer holds the lock or a
+    /// panic poisoned it.
+    pub fn try_codebook_memory_bytes(&self) -> Option<usize> {
+        let centroids = self.centroids.try_read().ok()?;
+        Some(Self::codebook_bytes(&centroids))
+    }
+
+    /// The bytes [`PQ::codebook_memory_bytes`] names, of one codebook.
+    fn codebook_bytes(centroids: &Vec<Vec<Vec<f32>>>) -> usize {
+        let subvectors: usize = centroids
+            .iter()
+            .map(|sub| {
+                sub.capacity() * std::mem::size_of::<Vec<f32>>()
+                    + sub
+                        .iter()
+                        .map(|centroid| centroid.capacity() * std::mem::size_of::<f32>())
+                        .sum::<usize>()
+            })
+            .sum();
+        centroids.capacity() * std::mem::size_of::<Vec<Vec<f32>>>() + subvectors
     }
 
     /// Train the PQ codebook using k-means clustering, and install it.
@@ -871,11 +910,11 @@ impl PQ {
         Ok(lut)
     }
 
-    /// Get memory usage statistics
+    /// The codebook's memory in MiB, being [`PQ::codebook_memory_bytes`],
+    /// and its centroid count across every subvector.
     pub fn get_memory_stats(&self) -> (f64, usize) {
         let total_centroids = self.subvectors * self.num_centroids;
-        let memory_bytes = total_centroids * self.sub_dim * std::mem::size_of::<f32>();
-        let memory_mb = memory_bytes as f64 / (1024.0 * 1024.0);
+        let memory_mb = self.codebook_memory_bytes() as f64 / (1024.0 * 1024.0);
 
         (memory_mb, total_centroids)
     }
@@ -1084,6 +1123,54 @@ mod tests {
         assert_eq!(pq.sub_dim(), 16);
         assert_eq!(pq.num_centroids(), 256);
         assert!(!pq.is_trained());
+    }
+
+    /// The codebook is priced at what its vectors hold: the vector of
+    /// subvectors, each subvector's vector of centroids and each centroid's
+    /// values, every one with the headers of the vectors it holds. The
+    /// zeroed codebook `new` allocates is priced at its shape, and a fitted
+    /// one at its shape and a header for each spare slot of the vector the
+    /// fit collects the subvectors into.
+    #[test]
+    fn the_codebook_is_priced_at_what_its_vectors_hold() {
+        let (dim, subvectors, bits) = (8, 2, 4);
+        let centroids = 1usize << bits;
+        let expected = subvectors * std::mem::size_of::<Vec<Vec<f32>>>()
+            + subvectors * centroids * std::mem::size_of::<Vec<f32>>()
+            + subvectors * centroids * (dim / subvectors) * std::mem::size_of::<f32>();
+        let priced = (expected as f64 / (1024.0 * 1024.0), subvectors * centroids);
+        let pq = PQ::new(dim, subvectors, bits, 200, None);
+        assert_eq!(pq.get_memory_stats(), priced, "the codebook new allocates");
+        pq.train(&lcg_vectors(65, 300, dim)).unwrap();
+        let spare = pq.centroids.read().unwrap().capacity() - subvectors;
+        let fitted = expected + spare * std::mem::size_of::<Vec<Vec<f32>>>();
+        assert_eq!(
+            pq.get_memory_stats(),
+            (fitted as f64 / (1024.0 * 1024.0), subvectors * centroids),
+            "a fitted codebook"
+        );
+    }
+
+    /// The centroid norm table holds no slot past its entries, and both
+    /// derived tables are priced at what they hold. Twelve subvectors of 256
+    /// centroids take 3,072 norms, a count that is not a power of two.
+    #[test]
+    fn the_derived_tables_hold_their_entries_and_are_priced_at_them() {
+        let (dim, subvectors, bits) = (24, 12, 8);
+        let pq = PQ::new(dim, subvectors, bits, 300, None);
+        pq.train(&lcg_vectors(67, 300, dim)).unwrap();
+        let (norms, sdc) = {
+            let derived = pq.derived.read().unwrap();
+            (
+                (derived.norms.len(), derived.norms.capacity()),
+                (derived.sdc.len(), derived.sdc.capacity()),
+            )
+        };
+        assert_eq!(norms, (3_072, 3_072), "the norms' length and capacity");
+        assert_eq!(sdc.0, subvectors * PQ::sdc_plane(256));
+        assert_eq!(pq.centroid_norm_memory_bytes(), norms.1 * 4);
+        assert_eq!(pq.sdc_memory_bytes(), sdc.1 * 4);
+        assert_eq!(pq.try_table_bytes(), Some((sdc.1 * 4, norms.1 * 4)));
     }
 
     #[test]

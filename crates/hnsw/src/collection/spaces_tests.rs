@@ -13,12 +13,14 @@ use std::sync::{Arc, OnceLock, Weak};
 
 use zeusdb_vector_core::{compile_filter, Error, IdfScope, SpaceName, SparseRef, SparseVector};
 use zeusdb_vector_sparse::{SparseConfig, Unlink, Weighting};
-use zeusdb_vector_text::{SimpleTokenizer, Tokenizer, TokenizerConfig};
+use zeusdb_vector_text::{SimpleTokenizer, TermDictionary, Tokenizer, TokenizerConfig};
 
+use super::journal_support::TempDir;
 use super::{
     Arm, Collection, Declaration, ParsedRecord, Query, SpaceConfig, SparseHalf, TextConfig,
     DEFAULT_SPACE,
 };
+use crate::journal::Durability;
 
 fn record(id: &str, dense: &[f32], sparse: Option<(&[u32], &[f32])>, cat: &str) -> ParsedRecord {
     let mut metadata: HashMap<String, Value> = HashMap::new();
@@ -714,4 +716,246 @@ fn a_declaration_by_name_takes_its_defaults() {
         serde_json::from_value::<TokenizerConfig>(json!("simple")).unwrap(),
         TokenizerConfig::Simple
     );
+}
+
+/// A collection whose sparse space takes text through the built-in
+/// tokenizer, with the term counts as the weights.
+fn text_collection() -> Collection {
+    let declaration = Declaration::validate(2, "l2", 4, 50, 100, vec![])
+        .unwrap()
+        .with_text("text", SparseConfig::default(), Arc::new(SimpleTokenizer))
+        .unwrap();
+    Collection::build(declaration, None)
+}
+
+/// A record whose terms are handed over as they stand rather than through
+/// the tokenizer, so a term may be one the tokenizer hands over in another
+/// form, as a saved directory may hold.
+fn kept_record(id: &str, at: f32, terms: &[&str]) -> ParsedRecord {
+    let mut record = record(id, &[at, 0.0], None, "a");
+    record.sparse = Some(SparseHalf::Terms(
+        terms.iter().map(|term| term.to_string()).collect(),
+    ));
+    record
+}
+
+fn add_all(collection: &Collection, records: Vec<ParsedRecord>) {
+    let added = collection.add_records(records, vec![], false);
+    assert_eq!(added.total_errors, 0, "{:?}", added.errors);
+}
+
+/// The records a text query finds, by id in order.
+fn found(collection: &Collection, text: &str) -> Vec<String> {
+    let mut ids: Vec<String> = collection
+        .search_text(text, None, 10, IdfScope::Corpus)
+        .unwrap()
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// The terms the text layer's dictionary holds, in id order.
+fn terms(collection: &Collection) -> Vec<String> {
+    let layer = collection.text_layer().unwrap();
+    let dictionary = layer.dictionary.read().unwrap();
+    dictionary.terms().into_iter().map(str::to_string).collect()
+}
+
+/// A directory may hold a term the built-in tokenizer hands over in
+/// another form, alone or beside that form, in a record of its own or in
+/// one that holds both. Once loaded, without a journal, with one replayed
+/// and from the checkpoint alone, a query in any case finds each record
+/// that holds either, a record holding both counts the two as one term,
+/// and a copy written next holds the form.
+#[test]
+fn a_saved_term_is_found_in_every_case_once_loaded() {
+    let folder = TempDir::new("lowered-terms");
+    for journaled in [false, true] {
+        let collection = text_collection();
+        add_all(
+            &collection,
+            vec![
+                kept_record("r1", 0.0, &["ǅungla"]),
+                kept_record("r2", 1.0, &["ǅx", "alpha"]),
+                kept_record("r3", 2.0, &["ǆx"]),
+                kept_record("r4", 3.0, &["ǅx", "ǆx"]),
+            ],
+        );
+        let path = folder.at(if journaled {
+            "journaled.zdb"
+        } else {
+            "saved.zdb"
+        });
+        let path = path.to_str().unwrap();
+        if journaled {
+            collection.journal_to(path, Durability::PerCall).unwrap();
+        } else {
+            collection.save(path).unwrap();
+        }
+        drop(collection);
+        let loads: Vec<fn(&str) -> Collection> = if journaled {
+            vec![
+                |path: &str| Collection::load(path).unwrap(),
+                |path: &str| Collection::load_checkpoint_only(path, None).unwrap(),
+            ]
+        } else {
+            vec![|path: &str| Collection::load(path).unwrap()]
+        };
+        for (n, load) in loads.into_iter().enumerate() {
+            let loaded = load(path);
+            let label = format!("journaled {journaled}, load {n}");
+            for text in ["ǅungla", "ǆungla", "ǄUNGLA"] {
+                assert_eq!(found(&loaded, text), ["r1"], "{label}: {text}");
+            }
+            for text in ["ǅx", "ǆx", "Ǆx"] {
+                assert_eq!(found(&loaded, text), ["r2", "r3", "r4"], "{label}: {text}");
+            }
+            let page = loaded
+                .search_text("ǆx", None, 10, IdfScope::Corpus)
+                .unwrap();
+            assert_eq!(page[0], ("r4".to_string(), 2.0), "{label}");
+            assert_eq!(terms(&loaded), ["ǆungla", "ǅx", "alpha", "ǆx"], "{label}");
+            let copy = folder.at(&format!("copy-{journaled}-{n}.zdb"));
+            loaded.backup(copy.to_str().unwrap()).unwrap();
+            let bytes = std::fs::read(copy.join("spaces/text/terms.zdbdict")).unwrap();
+            let saved = TermDictionary::decode(&bytes, "terms.zdbdict").unwrap();
+            assert_eq!(saved.terms(), ["ǆungla", "ǅx", "alpha", "ǆx"], "{label}");
+        }
+    }
+}
+
+/// A record as [`Held`] keeps it, being its internal id, its id, its
+/// metadata and its vector.
+type HeldRecord = (usize, String, Vec<(String, Value)>, Option<Vec<f32>>);
+
+/// What a loaded text collection holds, for two loads to be compared by:
+/// each record's id, internal id, metadata and vector, the terms in id
+/// order, what the sparse index holds, and the page each query finds.
+#[derive(Debug, PartialEq)]
+struct Held {
+    records: Vec<HeldRecord>,
+    terms: Vec<String>,
+    postings: Vec<(&'static str, String)>,
+    pages: Vec<(String, Vec<(String, f32)>)>,
+}
+
+impl Held {
+    fn of(collection: &Collection, queries: &[&str]) -> Held {
+        let mut ids = collection.internal_ids();
+        ids.sort();
+        let views = collection
+            .records(ids.iter().map(|(_, id)| id.clone()).collect(), true, true)
+            .unwrap();
+        let records = ids
+            .into_iter()
+            .zip(views)
+            .map(|((internal, id), view)| {
+                assert_eq!(view.id, id);
+                (
+                    internal,
+                    id,
+                    view.metadata.into_iter().collect(),
+                    view.vector,
+                )
+            })
+            .collect();
+        let postings = collection
+            .sparse()
+            .unwrap()
+            .index
+            .read()
+            .unwrap()
+            .contents();
+        let pages = queries
+            .iter()
+            .map(|&text| {
+                let page = collection
+                    .search_text(text, None, 10, IdfScope::Corpus)
+                    .unwrap();
+                (text.to_string(), page)
+            })
+            .collect();
+        Held {
+            records,
+            terms: terms(collection),
+            postings,
+            pages,
+        }
+    }
+}
+
+/// Two loads of one checkpoint and journal hold the same collection. The
+/// checkpoint holds terms the built-in tokenizer hands over in another
+/// form, one of them beside its form, the journal holds more such records
+/// from before the first load and records written after it against the
+/// ids it joined, and the second load replays them all. The two hold the
+/// same records, terms and postings, and a query in each of three cases
+/// finds the same records on both.
+#[test]
+fn two_loads_of_one_checkpoint_and_journal_hold_the_same_collection() {
+    let folder = TempDir::new("joined-terms");
+    let path = folder.at("index.zdb");
+    let path = path.to_str().unwrap();
+    let collection = text_collection();
+    add_all(
+        &collection,
+        vec![
+            kept_record("a1", 0.0, &["ǅx", "alpha"]),
+            kept_record("a2", 1.0, &["ǆx"]),
+            kept_record("a3", 2.0, &["ǅz"]),
+        ],
+    );
+    collection.journal_to(path, Durability::PerCall).unwrap();
+    add_all(
+        &collection,
+        vec![
+            kept_record("b1", 3.0, &["ǅx"]),
+            kept_record("b2", 4.0, &["ǆz"]),
+            kept_record("b3", 5.0, &["ǅw"]),
+        ],
+    );
+    drop(collection);
+
+    let queries = [
+        ("ǅx", &["a1", "a2", "b1", "c1"][..]),
+        ("ǆx", &["a1", "a2", "b1", "c1"]),
+        ("Ǆx", &["a1", "a2", "b1", "c1"]),
+        ("ǅz", &["a3", "b2", "c1"]),
+        ("ǆz", &["a3", "b2", "c1"]),
+        ("Ǆz", &["a3", "b2", "c1"]),
+        ("ǅw", &["b3", "c1"]),
+        ("ǆw", &["b3", "c1"]),
+        ("Ǆw", &["b3", "c1"]),
+        ("ǅebra", &["c2"]),
+        ("ǆebra", &["c2"]),
+        ("Ǆebra", &["c2"]),
+    ];
+    let texts: Vec<&str> = queries.iter().map(|(text, _)| *text).collect();
+
+    let (first, first_recovery) = Collection::recover(path, None, Durability::PerCall).unwrap();
+    assert_eq!(terms(&first), ["ǅx", "alpha", "ǆx", "ǅz", "ǆz", "ǆw"]);
+    let later = vec![
+        text_record(&first, "c1", &[6.0, 0.0], "ǅx Ǆz ǆw"),
+        text_record(&first, "c2", &[7.0, 0.0], "Ǆebra beta"),
+    ];
+    add_all(&first, later);
+    let held = Held::of(&first, &texts);
+    drop(first);
+
+    let (second, second_recovery) = Collection::recover(path, None, Durability::PerCall).unwrap();
+    assert_eq!(
+        second_recovery.checkpoint_sequence,
+        first_recovery.checkpoint_sequence
+    );
+    assert!(second_recovery.replayed > first_recovery.replayed);
+    assert_eq!(Held::of(&second, &texts), held);
+    assert_eq!(
+        held.terms,
+        ["ǅx", "alpha", "ǆx", "ǅz", "ǆz", "ǆw", "ǆebra", "beta"]
+    );
+    for (text, expected) in queries {
+        assert_eq!(found(&second, text), expected, "{text}");
+    }
 }

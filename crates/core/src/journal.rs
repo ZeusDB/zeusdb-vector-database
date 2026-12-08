@@ -2629,7 +2629,14 @@ impl JournalWriter {
     /// first sequence, synced, or where that fails the segment cut back to the
     /// boundary and the cut synced. Where both fail the writer takes nothing
     /// more until a checkpoint. Says which of these landed.
+    ///
+    /// A child forked from the process that opened the writer appended
+    /// nothing, since every append there is refused, so it withdraws nothing
+    /// and leaves the segment it shares with that process as it is.
     pub fn withdraw(&mut self, reason: AbortReason) -> Withdrawal {
+        if self.check_process().is_err() {
+            return Withdrawal::Nothing;
+        }
         let first = self.boundary + 1;
         if self.next_sequence <= first {
             return Withdrawal::Nothing;
@@ -2637,7 +2644,7 @@ impl JournalWriter {
         let Some(file) = self.active.as_ref().map(|a| a.file.clone()) else {
             return Withdrawal::Nothing;
         };
-        if self.poisoned.is_none() && self.check_process().is_ok() {
+        if self.poisoned.is_none() {
             let mut payload = Vec::with_capacity(9);
             Operation::Abort { first, reason }.encode(&mut payload);
             #[cfg(debug_assertions)]
@@ -2948,8 +2955,10 @@ impl JournalWriter {
     /// Delete the stale segments a resumed journal holds, which the
     /// directory's checkpoint holds every record of, and sync the journal's
     /// directory, whose failure is returned. A segment that will not be
-    /// deleted is left and logged.
+    /// deleted is left and logged. Refused in a child forked from the process
+    /// that opened the writer, which deletes nothing.
     pub fn remove_stale(&mut self) -> Result<(), Error> {
+        self.check_process()?;
         let mut kept = Vec::with_capacity(self.others.len());
         let mut removed = false;
         for other in self.others.drain(..) {

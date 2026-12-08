@@ -82,7 +82,7 @@ def test_persistence_quantized_index(tmp_path):
 # ------------------------------------------------------------
 # A local Generator keeps the draws reproducible without touching the global
 # numpy random state, so these tests cannot perturb any other test.
-def _sample_vectors(count, dim, seed=20260802):
+def _sample_vectors(count, dim, seed=66683529):
     return np.random.default_rng(seed).random((count, dim)).astype(np.float32)
 
 
@@ -1287,7 +1287,7 @@ def quantized_reload(request, tmp_path_factory):
     """
     mode = request.param
     all_vectors = _clustered_unit_vectors(RELOAD_TOTAL + RELOAD_QUERIES,
-                                          RELOAD_DIM, 20260804)
+                                          RELOAD_DIM, 82098060)
     data, queries = all_vectors[:RELOAD_TOTAL], all_vectors[RELOAD_TOTAL:]
     ids = [f"r_{i}" for i in range(RELOAD_TOTAL)]
 
@@ -1535,7 +1535,7 @@ def test_round_trip_is_exact_without_quantization(tmp_path):
     and restoring the dump takes the copy the save wrote rather than
     normalising it a second time.
     """
-    vectors = _clustered_unit_vectors(600, 32, 20260809)
+    vectors = _clustered_unit_vectors(600, 32, 36268506)
     queries = _clustered_unit_vectors(40, 32, 917)
     ids = [f"v_{i}" for i in range(len(vectors))]
 
@@ -2366,7 +2366,7 @@ def test_total_size_mb_counts_the_graph_dump(tmp_path):
     """
     vdb = VectorDatabase()
     index = vdb.create("hnsw", dim=32, expected_size=1200)
-    rng = np.random.default_rng(20260820)
+    rng = np.random.default_rng(92586883)
     saved = tmp_path / "sized.zdb"
 
     assert index.add({"ids": [f"a{i}" for i in range(800)],
@@ -2453,7 +2453,7 @@ def test_training_completed_at_is_the_training_not_the_save(tmp_path):
     config = {"type": "pq", "subvectors": 4, "bits": 8,
               "training_size": 1000, "storage_mode": "quantized_only"}
     index = vdb.create("hnsw", dim=8, quantization_config=config, expected_size=2000)
-    rng = np.random.default_rng(20260820)
+    rng = np.random.default_rng(92586883)
 
     # Untrained, so there is no completion to report.
     early = tmp_path / "t0.zdb"
@@ -2607,22 +2607,20 @@ def test_a_finished_save_leaves_no_sibling_directory(tmp_path):
 
 
 def test_a_save_never_leaves_a_partial_directory_where_a_reader_looks(tmp_path):
-    """A save leaves the target holding one whole index, the one it held or
-    the new one.
+    """A save that fails leaves the target holding the index it held.
 
     The rename into place is the last thing a save does to the target, so
     every artefact has been written into the staging directory by then, and a
     save that fails before it leaves the previous directory exactly as it was.
+    A file at the staging directory's name makes the save fail, since a save
+    removes what sits there as a directory before it stages.
     """
     path, index, _ = _saved(tmp_path, "guarded.zdb")
     before = sorted((p.name, p.stat().st_size) for p in path.iterdir())
     manifest_before = _read_manifest(path)
 
-    # A directory holding a file, at the name the previous index moves to. A
-    # save removes it before it stages, so it does not force a failure.
-    blocker = tmp_path / "guarded.zdb.zdbold"
-    blocker.mkdir()
-    (blocker / "held").write_text("x", encoding="utf-8")
+    blocker = tmp_path / "guarded.zdb.zdbtmp"
+    blocker.write_bytes(b"x")
 
     bigger = VectorDatabase().create("hnsw", dim=8, expected_size=200)
     rng = np.random.default_rng(6)
@@ -2630,20 +2628,12 @@ def test_a_save_never_leaves_a_partial_directory_where_a_reader_looks(tmp_path):
                        "embeddings": rng.standard_normal((120, 8)).astype(np.float32)
                        }).is_success()
 
-    # A save removes a .zdbold that sits beside a live target before it
-    # stages, so the save goes through. What matters is the invariant either
-    # way: the target holds one whole index, the one it held or the new one.
-    try:
+    with pytest.raises(RuntimeError):
         bigger.save(str(path))
-    except Exception:
-        assert sorted((p.name, p.stat().st_size) for p in path.iterdir()) == before
-        assert _read_manifest(path) == manifest_before
-        assert VectorDatabase().load(str(path)).get_vector_count() == 40
-        return
-
-    # It succeeded, so the whole new index is there and none of the old one is.
-    assert VectorDatabase().load(str(path)).get_vector_count() == 120
-    assert not blocker.exists()
+    assert sorted((p.name, p.stat().st_size) for p in path.iterdir()) == before
+    assert _read_manifest(path) == manifest_before
+    assert VectorDatabase().load(str(path)).get_vector_count() == 40
+    assert blocker.read_bytes() == b"x"
 
 
 def test_a_leftover_staging_directory_breaks_neither_a_load_nor_a_save(tmp_path):

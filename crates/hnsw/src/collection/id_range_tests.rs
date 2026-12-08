@@ -722,7 +722,7 @@ fn the_rebuild_refuses_a_record_the_mappings_lack() {
 
     // From codes, on a trained product quantized collection, a code and a
     // raw vector each naming a record the mappings lack.
-    let vectors = zeusdb_vector_core::test_support::clustered(1_010, 16, 0x0020_8b02);
+    let vectors = zeusdb_vector_core::test_support::clustered(1_010, 16, 0x2d5e_fe26);
     let declaration = Declaration::validate(16, "l2", 8, 40, 100, vec![]).unwrap();
     let quantization = declaration
         .quantization(4, 4, 1_000, None, StorageMode::QuantizedWithRaw)

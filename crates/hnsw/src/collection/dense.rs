@@ -2033,7 +2033,7 @@ mod tests {
     #[test]
     fn the_timing_search_admits_every_record_whatever_its_internal_id() {
         let (count, dim) = (200usize, 8usize);
-        let vectors = zeusdb_vector_core::test_support::clustered(count, dim, 208);
+        let vectors = zeusdb_vector_core::test_support::clustered(count, dim, 267);
         let graph = VectorGraph::new_raw("l2", dim, 8, 64, NB_LAYER_MAX as usize, 50);
         let mut index = DenseIndex::new(graph, "l2", dim, None, false);
         for (k, v) in vectors.iter().enumerate() {
@@ -2108,7 +2108,7 @@ mod tests {
     #[test]
     fn the_numbering_follows_every_write_and_every_replacement() {
         let (count, dim) = (300usize, 8usize);
-        let vectors = zeusdb_vector_core::test_support::clustered(count + 1, dim, 196);
+        let vectors = zeusdb_vector_core::test_support::clustered(count + 1, dim, 548);
         let layers = NB_LAYER_MAX as usize;
         let rebuilt_from = |index: &DenseIndex, vector_of: &dyn Fn(usize) -> usize| {
             let mut graph = VectorGraph::new_raw("l2", dim, 8, 64, layers, 50);
@@ -2194,7 +2194,7 @@ mod tests {
     #[test]
     fn a_replacement_hands_its_reservation_to_the_numbering() {
         let (count, dim, declared) = (40usize, 8usize, 500usize);
-        let vectors = zeusdb_vector_core::test_support::clustered(count, dim, 202);
+        let vectors = zeusdb_vector_core::test_support::clustered(count, dim, 857);
         let layers = NB_LAYER_MAX as usize;
         let rebuilt = || {
             let mut graph = VectorGraph::new_raw("l2", dim, 8, declared, layers, 50);
@@ -2237,8 +2237,8 @@ mod tests {
     #[test]
     fn the_index_closes_up_its_numbering_where_the_graph_stays() {
         let (count, dim) = (300usize, 8usize);
-        let vectors = zeusdb_vector_core::test_support::clustered(count, dim, 204);
-        let queries = zeusdb_vector_core::test_support::clustered(8, dim, 2_040);
+        let vectors = zeusdb_vector_core::test_support::clustered(count, dim, 782);
+        let queries = zeusdb_vector_core::test_support::clustered(8, dim, 5_347);
         let graph = VectorGraph::new_raw("l2", dim, 8, 16, NB_LAYER_MAX as usize, 50);
         let mut index = DenseIndex::new(graph, "l2", dim, None, false);
         for (k, vector) in vectors.iter().enumerate() {
@@ -2338,8 +2338,8 @@ mod tests {
     #[test]
     fn a_traversal_through_removed_nodes_answers_what_the_test_by_id_answers() {
         let (count, dim) = (400usize, 8usize);
-        let vectors = zeusdb_vector_core::test_support::clustered(count, dim, 1_960);
-        let queries = zeusdb_vector_core::test_support::clustered(12, dim, 1_961);
+        let vectors = zeusdb_vector_core::test_support::clustered(count, dim, 2_664);
+        let queries = zeusdb_vector_core::test_support::clustered(12, dim, 7_848);
         let layers = NB_LAYER_MAX as usize;
         for gap in [1u32, 1_009] {
             let graph = VectorGraph::new_raw("l2", dim, 8, 64, layers, 50);
@@ -2406,7 +2406,7 @@ mod tests {
     #[test]
     fn the_scan_in_increasing_order_scores_what_a_lookup_per_record_scores() {
         let (count, dim, gap) = (300usize, 8usize, 1_009u32);
-        let vectors = zeusdb_vector_core::test_support::clustered(count, dim, 194);
+        let vectors = zeusdb_vector_core::test_support::clustered(count, dim, 839);
         let codec = Arc::new(Int8Codec::fit(dim, &vectors).unwrap());
         let pq = Arc::new(PQ::new(dim, 4, 4, 16, None));
         pq.train(&vectors).unwrap();
@@ -2505,7 +2505,7 @@ mod tests {
             v.iter().map(|x| x / norm).collect()
         };
         for metric in ["cosine", "l2"] {
-            let raw = zeusdb_vector_core::test_support::clustered(count + 40, dim, 0x0225);
+            let raw = zeusdb_vector_core::test_support::clustered(count + 40, dim, 0x2c27);
             let vectors: Vec<Vec<f32>> = if metric == "cosine" {
                 raw.iter().map(|v| unit(v)).collect()
             } else {
@@ -2578,7 +2578,7 @@ mod tests {
     #[test]
     fn a_raw_vector_by_id_is_the_vector_its_node_holds() {
         let (count, dim) = (400usize, 8usize);
-        let vectors = zeusdb_vector_core::test_support::clustered(count, dim, 0x0195);
+        let vectors = zeusdb_vector_core::test_support::clustered(count, dim, 0x2807);
         let layers = NB_LAYER_MAX as usize;
         for gap in [1u32, 3, 40] {
             let graph = VectorGraph::new_raw_unreserved("l2", dim, 8, count, layers, 50);
@@ -2613,7 +2613,7 @@ mod tests {
     #[test]
     fn a_hole_reads_no_raw_vector_though_its_node_keeps_one() {
         let (count, dim) = (300usize, 8usize);
-        let vectors = zeusdb_vector_core::test_support::clustered(count, dim, 0x0203);
+        let vectors = zeusdb_vector_core::test_support::clustered(count, dim, 0x2ebb);
         let pq = Arc::new(PQ::new(dim, 4, 4, 16, None));
         pq.train(&vectors).unwrap();
         let layers = NB_LAYER_MAX as usize;
@@ -2661,7 +2661,7 @@ mod tests {
     #[test]
     fn a_hole_reconstructs_no_vector_though_its_node_keeps_its_row() {
         let (count, dim) = (300usize, 8usize);
-        let vectors = zeusdb_vector_core::test_support::clustered(count, dim, 0x0204);
+        let vectors = zeusdb_vector_core::test_support::clustered(count, dim, 0x289a);
         let codec = Arc::new(Int8Codec::fit(dim, &vectors).unwrap());
         let layers = NB_LAYER_MAX as usize;
         for gap in [1u32, 1_009] {
@@ -2812,7 +2812,7 @@ mod tests {
     #[test]
     fn the_timing_search_runs_no_predicate_where_every_node_holds_a_record() {
         let (count, dim) = (200usize, 8usize);
-        let vectors = zeusdb_vector_core::test_support::clustered(count, dim, 223);
+        let vectors = zeusdb_vector_core::test_support::clustered(count, dim, 497);
         let graph = VectorGraph::new_raw("l2", dim, 8, 64, NB_LAYER_MAX as usize, 50);
         let mut index = DenseIndex::new(graph, "l2", dim, None, false);
         for (k, v) in vectors.iter().enumerate() {
@@ -2884,7 +2884,7 @@ mod tests {
     #[test]
     fn a_traversal_admitting_few_records_returns_the_nearest_it_admits() {
         let (count, dim) = (1_000usize, 8usize);
-        let vectors = zeusdb_vector_core::test_support::clustered(count, dim, 0x0223);
+        let vectors = zeusdb_vector_core::test_support::clustered(count, dim, 0x5c39);
         let codec = Arc::new(Int8Codec::fit(dim, &vectors).unwrap());
         let pq = Arc::new(PQ::new(dim, 4, 4, 16, None));
         pq.train(&vectors).unwrap();
@@ -2980,7 +2980,7 @@ mod tests {
             }
         }
 
-        let sparse = zeusdb_vector_core::test_support::clustered(400, 2, 0x0223);
+        let sparse = zeusdb_vector_core::test_support::clustered(400, 2, 0x5c39);
         let sparse_index = || {
             let graph = VectorGraph::new_raw("l2", 2, 2, 64, layers, 16);
             let mut index = DenseIndex::new(graph, "l2", 2, None, false);

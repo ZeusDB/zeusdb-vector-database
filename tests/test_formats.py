@@ -89,9 +89,9 @@ def test_every_fixture_upgrades_with_every_record_it_recorded(tmp_path, name):
     same, and a record added after the upgrade survives a third."""
     path = copy_of(name, tmp_path)
     expected = expected_of(name)
-    legacy = path.parent / "journaled.zdb.zdbwal"
+    version_1_journal = path.parent / "journaled.zdb.zdbwal"
     journal = path.parent / "journaled.zdb.zdbjournal"
-    assert legacy.is_file() and not journal.exists()
+    assert version_1_journal.is_file() and not journal.exists()
 
     index = VectorDatabase().load(str(path))
     holds(index, expected)
@@ -101,7 +101,7 @@ def test_every_fixture_upgrades_with_every_record_it_recorded(tmp_path, name):
     reached = expected["torn_sequence"] - 1
     assert m["journal"]["sequence"] == reached
     assert m["identity"]["sequence"] == reached
-    assert not legacy.exists(), "the file at journal format version 1 went"
+    assert not version_1_journal.exists(), "the file at journal format version 1 went"
     assert [p.name for p in journal.iterdir()] == [f"{reached + 1:020d}.zdbseg"]
     assert index.get_stats()["journal_records"] == "0"
     del index
@@ -109,7 +109,7 @@ def test_every_fixture_upgrades_with_every_record_it_recorded(tmp_path, name):
 
     again = VectorDatabase().load(str(path))
     holds(again, expected)
-    rng = np.random.default_rng(219)
+    rng = np.random.default_rng(835)
     added = again.add({"ids": ["after"], "embeddings": rng.standard_normal((1, expected["dim"])).astype(np.float32)})
     assert added.is_success(), added.errors
     del again
@@ -152,7 +152,7 @@ def test_a_version_1_journal_counts_only_its_records_above_the_checkpoint(tmp_pa
     assert (recovery["first_sequence"], recovery["records_in_journal"]) == (73, 0), recovery
 
 
-def test_the_fixtures_are_as_the_releases_wrote_them():
+def test_no_load_has_written_to_a_journaled_fixture():
     """No load has written to a fixture: each holds its file at journal format
     version 1 of the recorded length, no journal of segments and no lock
     file, and declares the format version its expected.json records."""
@@ -256,7 +256,7 @@ def holds_recorded(index, expected):
 
 def pages(index):
     """The pages of a fixed set of queries, each as an id and a score per hit."""
-    queries = np.random.default_rng(2190).standard_normal((8, 8)).astype(np.float32)
+    queries = np.random.default_rng(6026).standard_normal((8, 8)).astype(np.float32)
     return [[(hit["id"], hit["score"]) for hit in index.search(query.tolist(), top_k=10)]
             for query in queries]
 
@@ -300,7 +300,7 @@ def test_every_directory_fixture_saves_at_5_0_0_with_the_same_pages(tmp_path, na
     assert pages(reopened) == before
 
 
-def test_the_directory_fixtures_are_as_the_releases_wrote_them():
+def test_no_load_has_written_to_a_directory_fixture():
     """No load has written to a fixture: each declares the format version its
     expected.json records, every file its manifest names is present at the
     length the manifest records, and nothing sits beside the directory."""
@@ -693,7 +693,7 @@ def overflowing_directory(tmp_path, space, values):
     holding the field `all`, with the leading values of the rows of nodes 0
     to 3 set to `values`."""
     path = tmp_path / f"{space}.zdb"
-    rng = np.random.default_rng(238)
+    rng = np.random.default_rng(706)
     index = VectorDatabase().create("hnsw", dim=8, space=space, expected_size=250)
     result = index.add({"ids": [f"r{i}" for i in range(200)],
                         "embeddings": rng.standard_normal((200, 8)).astype(np.float32),

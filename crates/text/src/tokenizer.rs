@@ -83,9 +83,11 @@ impl fmt::Debug for dyn Tokenizer {
 /// Letters, digits and case are what the standard library says they are for
 /// the whole of Unicode, so a script with case is lowercased and a script
 /// without spaces between words, which has no character that is neither a
-/// letter nor a digit, arrives as one term per run of text. A lowercase
-/// mapping can be longer than the character it maps, which is why a term
-/// that is not already lowercase is built in a buffer rather than sliced.
+/// letter nor a digit, arrives as one term per run of text. Each character
+/// is lowercased on its own, by its lowercase mapping. A run whose every
+/// character is its own mapping is handed over as it stands. A lowercase
+/// mapping can be longer than the character it maps, which is why any other
+/// run is built in a buffer rather than sliced.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SimpleTokenizer;
 
@@ -96,7 +98,7 @@ impl Tokenizer for SimpleTokenizer {
             if run.is_empty() {
                 continue;
             }
-            if run.chars().all(|c| !c.is_uppercase()) {
+            if run.chars().all(lowers_to_itself) {
                 term(run);
             } else {
                 lowered.clear();
@@ -109,6 +111,29 @@ impl Tokenizer for SimpleTokenizer {
 
     fn config(&self) -> TokenizerConfig {
         TokenizerConfig::Simple
+    }
+}
+
+/// Whether `c` is its own lowercase mapping, as a lowercase letter, a digit
+/// and a letter without case are. A titlecase letter is neither uppercase
+/// nor its own mapping, so this asks the mapping and not the case.
+fn lowers_to_itself(c: char) -> bool {
+    let mut lower = c.to_lowercase();
+    lower.next() == Some(c) && lower.next().is_none()
+}
+
+/// The term [`SimpleTokenizer`] hands over for a run of letters and digits
+/// that reads `term`, where that differs from `term`, and `None` where
+/// `term` is that term already.
+///
+/// Lowercasing each character by its mapping is idempotent, so the form
+/// this gives is one it gives `None` for, and a term the tokenizer handed
+/// over is one it gives `None` for.
+pub(crate) fn lowercase_form(term: &str) -> Option<String> {
+    if term.chars().all(lowers_to_itself) {
+        None
+    } else {
+        Some(term.chars().flat_map(char::to_lowercase).collect())
     }
 }
 
@@ -141,6 +166,44 @@ mod tests {
         assert_eq!(SimpleTokenizer.config(), TokenizerConfig::Simple);
     }
 
+    /// The term of every character that is a letter or a digit, across the
+    /// whole of Unicode, is that character's lowercase mapping, titlecase
+    /// letters among them.
+    #[test]
+    fn the_term_of_every_letter_and_digit_is_its_lowercase_mapping() {
+        for c in (char::MIN..=char::MAX).filter(|c| c.is_alphanumeric()) {
+            let mapping: String = c.to_lowercase().collect();
+            assert_eq!(terms(&c.to_string()), [mapping], "U+{:04X}", c as u32);
+        }
+        // A titlecase letter at the head of a run of lowercase ones.
+        assert_eq!(terms("ǅungla"), ["ǆungla"]);
+    }
+
+    /// The form a saved term is read as is the term the tokenizer hands
+    /// over for it, and every such term is one the tokenizer hands over as
+    /// it stands, so it has no other form.
+    #[test]
+    fn a_saved_term_takes_the_form_the_tokenizer_hands_over() {
+        let mut other = 0usize;
+        for c in (char::MIN..=char::MAX).filter(|c| c.is_alphanumeric()) {
+            let term = c.to_string();
+            let handed = terms(&term);
+            assert_eq!(handed.len(), 1, "U+{:04X}", c as u32);
+            let form = lowercase_form(&term);
+            other += usize::from(form.is_some());
+            assert_eq!(
+                form.as_deref().unwrap_or(term.as_str()),
+                handed[0],
+                "U+{:04X}",
+                c as u32
+            );
+            assert_eq!(lowercase_form(&handed[0]), None, "U+{:04X}", c as u32);
+        }
+        assert!(other > 0);
+        assert_eq!(lowercase_form("ǅungla").as_deref(), Some("ǆungla"));
+        assert_eq!(lowercase_form("ǆungla"), None);
+    }
+
     /// What it does to text that is not plain prose, held here so the limit
     /// is stated rather than discovered.
     #[test]
@@ -151,7 +214,7 @@ mod tests {
             ["https", "example", "org", "a", "b", "x", "1"]
         );
         // An email address is its pieces.
-        assert_eq!(terms("ross@example.org"), ["ross", "example", "org"]);
+        assert_eq!(terms("user@example.org"), ["user", "example", "org"]);
         // A hyphenated word is two terms, and a contraction is two.
         assert_eq!(
             terms("state-of-the-art don't"),

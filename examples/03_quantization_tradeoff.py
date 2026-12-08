@@ -175,15 +175,16 @@ def main():
     print("against. There is one copy of every raw vector and it is priced in")
     print("the raw column alone, so the graph column barely moves between the")
     print("modes: what quantization buys is that the raw column can go to zero")
-    print("rather than that the graph shrinks. The fixed table is 1.06 MB at")
+    print("rather than that the graph shrinks. The fixed table is 1.11 MB at")
     print("this configuration and neither mode has repaid it at 3,000 records.")
     print("The fixed cost does not grow with the record count and the saving")
     print("does, so both cross into saving as the index grows, quantized_only")
     print("first because it drops the raw vectors as well.")
     print()
     print("total_memory_mb is what the index asked the allocator for, and it")
-    print("adds the hash tables that find a record to the columns above. The")
-    print("allocator's own headers sit outside it, so a process holds more.")
+    print("adds the hash tables that find a record and, on a quantized index,")
+    print("the table of centroid norms to the columns above. The allocator's")
+    print("own headers sit outside it, so a process holds more.")
     print()
 
     # ------------------------------------------------------------------
@@ -229,7 +230,7 @@ def main():
     # The two are on the scale of the space and differ by the quantization error.
     reranked = with_raw.search(queries[0], top_k=1)[0]["score"]
     estimated = with_raw.search(queries[0], top_k=1, rerank=0)[0]["score"]
-    print(f"same query, same index, scores on different scales: "
+    print(f"same query, same index, the reranked score and the ADC estimate: "
           f"{'differ' if abs(reranked - estimated) > 1e-6 else 'agree'}")
     print(f"  rerank on, a raw vector distance:  {reranked:.4f}")
     print(f"  rerank off, an ADC estimate:       {estimated:.4f}")
@@ -247,8 +248,8 @@ compression ratio: 32x
 stored per mode
   mode                    raw  codes  raw MB  code MB  fixed MB  graph MB  total
   no quantization        3000      0    0.73     0.00      0.00      0.51   1.37
-  quantized_only            0   3000    0.00     0.02      1.06      0...   ...
-  quantized_with_raw     3000   3000    0.73     0.02      1.06      0...   ...
+  quantized_only            0   3000    0.00     0.02      1.11      0...   ...
+  quantized_with_raw     3000   3000    0.73     0.02      1.11      0...   ...
 
 The raw column is the vectors and the graph column is everything
 else the graph holds, being the neighbour lists, the layer headers,
@@ -256,15 +257,16 @@ the counters and, on a quantized index, the codes it scores
 against. There is one copy of every raw vector and it is priced in
 the raw column alone, so the graph column barely moves between the
 modes: what quantization buys is that the raw column can go to zero
-rather than that the graph shrinks. The fixed table is 1.06 MB at
+rather than that the graph shrinks. The fixed table is 1.11 MB at
 this configuration and neither mode has repaid it at 3,000 records.
 The fixed cost does not grow with the record count and the saving
 does, so both cross into saving as the index grows, quantized_only
 first because it drops the raw vectors as well.
 
 total_memory_mb is what the index asked the allocator for, and it
-adds the hash tables that find a record to the columns above. The
-allocator's own headers sit outside it, so a process holds more.
+adds the hash tables that find a record and, on a quantized index,
+the table of centroid norms to the columns above. The allocator's
+own headers sit outside it, so a process holds more.
 
 recall@10 against exact cosine search
   no quantization                    good  1.00
@@ -280,7 +282,7 @@ largest error in a vector read back from quantized_only
   collected before training  lossy 0...
   added after training       lossy 0...
 
-same query, same index, scores on different scales: differ
+same query, same index, the reranked score and the ADC estimate: differ
   rerank on, a raw vector distance:  ...
   rerank off, an ADC estimate:       ...
 """

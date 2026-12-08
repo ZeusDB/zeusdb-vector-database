@@ -622,7 +622,7 @@ mod tests {
     fn a_spelling_reads_back_and_sorts_as_its_instant() {
         let low = days_from_civil(0, 1, 1) * SECS_PER_DAY;
         let high = days_from_civil(10_000, 1, 1) * SECS_PER_DAY - 1;
-        let mut words = draws(0x0235_C10C_0000_0001);
+        let mut words = draws(0x6A8C_EB74_8CFD_C873);
         let mut next = || words.next().unwrap();
         let span = (high - low + 1) as u64;
         for _ in 0..100_000 {

@@ -2178,22 +2178,20 @@ impl Collection {
     /// collection takes nothing more until a checkpoint writes it from
     /// memory. A refusal the sink gives before it writes anything is
     /// returned as it is: the fault's own, a forked child's, and a sink that
-    /// takes no record.
+    /// takes no record. Each is told apart by asking the slot and the sink
+    /// what the append asked them before it wrote, and not by the error's
+    /// variant, since a sink that takes no record refuses in several.
     fn withdraw_records(&self, error: Error) -> Error {
-        if matches!(
-            error,
-            Error::JournalCommitFailed { .. }
-                | Error::CheckpointNotDurable { .. }
-                | Error::JournalForked { .. }
-                | Error::CollectionReadOnly { .. }
-                | Error::FeatureReadOnly { .. }
-        ) {
+        let mut slot = self.sink.lock().unwrap();
+        if slot.refuse_if_faulted().is_err() {
             return error;
         }
-        let mut slot = self.sink.lock().unwrap();
         let Some(sink) = slot.attached.as_mut() else {
             return error;
         };
+        if sink.read_only().is_some() {
+            return error;
+        }
         let error = sink.withdraw().attach_to(error);
         let sequence = sink.sequence_reached();
         let message = error.to_string();
@@ -3101,7 +3099,7 @@ mod tests {
     fn storage_mode_names_each_state_of_each_kind_of_space() {
         const DIM: usize = 8;
         const TRAINING_SIZE: usize = 1000;
-        let vectors = clustered(TRAINING_SIZE, DIM, 0x0228_b001);
+        let vectors = clustered(TRAINING_SIZE, DIM, 0x7a4f_341e);
         let records = |n: usize, sparse: bool| -> Vec<ParsedRecord> {
             vectors[..n]
                 .iter()

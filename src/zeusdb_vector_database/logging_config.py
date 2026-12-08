@@ -560,6 +560,15 @@ def _create_formatter(config: Dict[str, Any]) -> logging.Formatter:
         formatter.converter = _local_time
         return formatter
 
+# The attributes every log record holds before a call adds its extras, being
+# those of a record made with none, and the two a formatter sets on a record.
+# Logger.makeRecord refuses an extra under any of these names, so the fields a
+# call adds are exactly the attributes outside this set.
+_RECORD_ATTRIBUTES = frozenset(
+    vars(logging.LogRecord("", logging.INFO, "", 0, "", (), None))
+) | {"message", "asctime"}
+
+
 class _JSONFormatter(logging.Formatter):
     """JSON formatter for production logging with proper timestamp handling.
 
@@ -604,11 +613,7 @@ class _JSONFormatter(logging.Formatter):
         
         # Add any extra fields from the log record
         for key, value in record.__dict__.items():
-            if key not in ('name', 'msg', 'args', 'levelname', 'levelno', 'pathname', 
-                          'filename', 'module', 'lineno', 'funcName', 'created', 
-                          'msecs', 'relativeCreated', 'thread', 'threadName', 
-                          'processName', 'process', 'getMessage', 'exc_info', 
-                          'exc_text', 'stack_info'):
+            if key not in _RECORD_ATTRIBUTES:
                 log_entry[key] = value
         
         return json.dumps(log_entry, separators=(',', ':'))

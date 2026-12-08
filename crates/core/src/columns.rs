@@ -2325,7 +2325,7 @@ mod tests {
     fn every_random_filter_compiles_or_is_refused_and_the_store_agrees_with_the_walk() {
         use crate::allocations::{bounded, read_bound};
         let filters = fuzz_filters();
-        let mut draws = Draws(0x0224_f11e_5eed_0001);
+        let mut draws = Draws(0x5836_2b22_bb3e_7cdd);
         let records: Records = (0..200)
             .map(|slot| (slot, fuzz_record(&mut draws)))
             .collect();
