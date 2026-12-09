@@ -8,9 +8,8 @@ pip install zeusdb-vector-database numpy
 python examples/01_search_a_document_collection.py
 ```
 
-The package [README](../README.md) documents the API surface, parameter by
-parameter. These files do something with it instead, and each one answers a
-question the README states an answer to but does not show.
+The package [README](../README.md) introduces the package and its core usage.
+Each file here answers one of the questions the table below names.
 
 | File | Answers |
 |------|---------|

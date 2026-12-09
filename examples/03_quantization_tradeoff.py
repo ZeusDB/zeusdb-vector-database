@@ -1,17 +1,16 @@
 """Measure what product quantization costs you, on your own machine.
 
-Quantization is a memory decision that costs accuracy, and past some record
-count it costs query time as well. The size of the accuracy cost is much
-larger than most people expect, and one of the two storage modes cannot recover
-it at all. This file builds the same 3,000 vectors three ways, measures the
-memory each holds and the recall each returns against exact search, and prints
-the comparison.
+Product quantization holds each vector as a code that approximates it, and a
+search over the codes ranks records by the distances the codes give.
+`quantized_with_raw` keeps the raw vectors as well and reranks against them,
+and `quantized_only` keeps none, so no rerank recovers what its codes lose.
+This file builds the same 3,000 vectors three ways, measures the memory each
+holds and the recall each returns against exact search, and prints the
+comparison.
 
-At 3,000 records the reranked quantized search is still faster than an
-unquantized one. It stops being faster somewhere above that, because the rerank
-fetch grows with the corpus and the graph traversal has to be as wide as the
-fetch. Where it stops depends on your data. See the README for the measured
-tables.
+A reranked search fetches more candidates as the corpus grows, until
+`rerank_fetch_ceiling` holds the fetch, and the graph traversal has to be as
+wide as the fetch.
 
 How deep the fetch has to go is measured on your own data when training
 completes, not set by a formula, so `get_stats()["rerank_default_fetch"]` tells
@@ -87,9 +86,8 @@ def build(vectors, ids, storage_mode):
             "hnsw", dim=DIM, expected_size=RECORDS, quantization_config=config
         )
 
-    # Training fires automatically on the add() that reaches training_size. That
-    # one call runs k-means and then rebuilds the graph from the codes, so it
-    # takes noticeably longer than the others.
+    # The add() call that reaches training_size also trains. It runs k-means
+    # and then rebuilds the graph from the codes.
     assert index.add({"ids": ids, "embeddings": vectors}).is_success()
     return index
 

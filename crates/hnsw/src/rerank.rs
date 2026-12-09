@@ -65,13 +65,12 @@ use zeusdb_vector_core::{farthest_if_nan, CodeKernel, PqMetric, PQ};
 /// A lower compression ratio puts the true neighbours shallower, so the fetch
 /// shrinks, and it lengthens the code, so each candidate costs more to score.
 ///
-/// # The cost, stated where a user reads it
+/// # The cost
 ///
 /// The fetch grows with the corpus until `rerank_fetch_ceiling` holds it, and
 /// the traversal grows with the fetch, so a reranked quantized search costs
 /// time that grows with the record count as the fetch does, where an
-/// unquantized one costs time proportional to its logarithm. See the README
-/// table.
+/// unquantized one costs time proportional to its logarithm.
 pub const DEFAULT_RERANK_CORPUS_DIVISOR: usize = 50;
 pub(crate) const DEFAULT_RERANK_MIN_CANDIDATES: usize = 250;
 pub(crate) const DEFAULT_RERANK_PAGE_FACTOR: usize = 5;
