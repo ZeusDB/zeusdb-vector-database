@@ -307,8 +307,7 @@ fn presence_target(name: &str, op: &str, target: &Value) -> Result<bool, Error> 
 
 /// An operator name as an [`Op`].
 ///
-/// The message names the operator and nothing else, which is what the README
-/// quotes.
+/// The message names the operator and nothing else.
 fn parse_op(op: &str) -> Result<Op, Error> {
     Ok(match op {
         "eq" => Op::Eq,

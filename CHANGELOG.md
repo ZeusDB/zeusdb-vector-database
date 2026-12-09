@@ -13,6 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **The refusals of `dim`, `m`, `ef_construction` and `top_k` past their bounds, of a product quantized `dot` or `l1` space, of `quantized_with_raw` under `int8` and of an all-zero codebook, the warning of a filter on a field the index did not declare and the refusal of `create()` without `dim` state the rule each one enforces in shorter words.**
 
+- **The package summary and the first line of `NOTICE` say what the package is and what it covers.**
+
+- **The README introduces the package and its core usage**, being installation, a quick start, the distance metrics, creating an index, adding, searching and managing records, quantization, persistence, metadata filtering, sparse and hybrid search, and logging.
+
 ### Fixed
 
 - **An unrecognised or empty `ZEUSDB_LOG_TARGET` sends the engine's records to the default target in the format `ZEUSDB_LOG_FORMAT` names**, and the Python layer warns of a value it does not recognise where it writes its own warnings.
@@ -39,7 +43,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **A search orders a record whose distance to the query is not a number as the farthest, with a score of infinity.** A search through the graph stopped the index, and an exact scan or a rerank scored such a record as not a number, ahead of every other record on x86-64. A dot index whose vectors or scales pass their bound, or a cosine index holding a row that is not unit length, can give such a distance, and a load that met one while it timed its graph raised `RuntimeError` where it now opens.
 
-- **A refusal or a warning of `create()` that writes the value it is given names an integer that Python cannot write as a string by its count of bits**, as `an integer of N bits`, and a field name or a quantization key of that kind by its type, where it raised Python's own `ValueError` about its limit on integer strings, or named such an integer in a sparse declaration as `<unprintable int object>`. The refusals of a quantization type, a storage mode and a scale give those words without the quotes they put around a value Python can write.
+- **A refusal of `create()` that writes the value it is given names an integer that Python cannot write as a string by its count of bits**, as `an integer of N bits`, and a field name or a quantization key of that kind by its type, where it raised Python's own `ValueError` about its limit on integer strings, or named such an integer in a sparse declaration as `<unprintable int object>`. The refusals of a quantization type, a storage mode and a scale give those words without the quotes they put around a value Python can write.
 
 - **A `journal_to()` whose save fails before its directory is in place leaves the index unjournaled and taking changes**, lets the lock go and removes the `<path>.zdbjournal` it created where that holds nothing, where it kept the journal attached, so every change was refused until a checkpoint succeeded and a second `journal_to()` was refused.
 
@@ -78,6 +82,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A metadata integer from 2^63 to 2^64 - 1 that a `metadata.json` holds comes back from a load as that integer**, where it came back as the nearest float.
 
 - **The `search_complete` record counts the hits of every page of a batch in `results_count`**, where it counted the pages.
+
+- **An `add()` writes lines at `info` in the human format that do not grow with the count of records it inserts**, being the enter and exit lines of its own span, its operation records and those of a training it starts, where it also wrote an enter and an exit line for each record. A training enters one span, `run_training`, and the JSON records of a training carry it in `span` and `spans` in place of `maybe_trigger_training`.
+
+- **The docstring of `create()` says that a `pq` configuration raises `ValueError` under `dot` or `l1`**, where it said that the README records measurements of those spaces, which it does not.
+
+- **A `create()` that raises gives no warning, and one that builds the index gives its warnings once it is built**, at the caller's line, where a call refused for its space or its sparse declaration also warned of the memory, the training or the neighbor selection of the index it did not make.
+
+- **`examples/README.md` and `examples/03_quantization_tradeoff.py` name only what the package README holds, and the example states what each storage mode keeps and how the rerank fetch grows.**
 
 ### Internal
 

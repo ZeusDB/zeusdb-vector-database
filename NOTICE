@@ -1,4 +1,4 @@
-ZeusDB Vector Database: Blazing-fast vector DB with real-time similarity search and metadata filtering.
+ZeusDB Vector Database: A vector database for Python, with approximate nearest neighbor search, metadata filtering, sparse and hybrid search, quantization and persistence.
 
 Copyright 2025 ZeusDB
 

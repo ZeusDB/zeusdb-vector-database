@@ -1,7 +1,9 @@
 """Index construction, parameter validation and index type discovery."""
 
 import contextlib
+import inspect
 import json
+import re
 import sys
 import warnings
 from collections import UserString
@@ -712,6 +714,54 @@ def test_the_factory_docstrings_say_what_it_raises():
     assert "Useful for determining whether to set" not in _engine.is_logging_initialized.__doc__
 
 
+def test_the_create_docstring_says_what_a_product_quantized_space_raises():
+    """`create()` says that a 'pq' configuration raises ValueError for 'dot'
+    and 'l1', which it does, and cites no measurement."""
+    create_doc = " ".join(VectorDatabase.create.__doc__.split())
+    assert "type 'pq', and create() raises ValueError for either" in create_doc
+    assert "the README records both measurements" not in create_doc
+    for space in ("dot", "l1"):
+        with pytest.raises(ValueError):
+            VectorDatabase().create("hnsw", dim=8, space=space, quantization_config={"type": "pq"})
+
+
+def test_create_gives_its_warnings_only_once_the_index_is_built():
+    """A create() the engine refuses raises its refusal and gives no warning,
+    and one it builds gives its warnings, in the order its checks run, each at
+    the caller's line."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        line = inspect.currentframe().f_lineno + 1
+        VectorDatabase().create("hnsw", dim=8, m=100, space="l2", quantization_config={"type": "pq"})
+    assert [(w.category, w.filename, w.lineno) for w in caught] == [(UserWarning, __file__, line)] * 2
+    assert str(caught[0].message).startswith("ef_construction=200 is not greater than 2*m=200")
+    assert str(caught[1].message).startswith("This quantization configuration will use more memory")
+
+    refused = [
+        ({"space": "l1", "quantization_config": {"type": "pq"}},
+         "space='l1' cannot be product quantized"),
+        ({"space": "dot", "quantization_config": {"type": "pq"}},
+         "space='dot' cannot be product quantized"),
+        ({"space": "unknown", "quantization_config": {"type": "pq"}},
+         "Unsupported space: 'unknown'"),
+        ({"quantization_config": {"type": "pq"}, "sparse": {"weighting": "nothing"}},
+         "The sparse space declaration could not be read"),
+        ({"space": "unknown", "expected_size": 500, "quantization_config": {"type": "int8"}},
+         "Unsupported space: 'unknown'"),
+        ({"m": 100, "space": "unknown"}, "Unsupported space: 'unknown'"),
+        ({"m": 100, "sparse": {"weighting": "nothing"}},
+         "The sparse space declaration could not be read"),
+    ]
+    warned = []
+    for kwargs, refusal in refused:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with pytest.raises(ValueError, match=re.escape(refusal)):
+                VectorDatabase().create("hnsw", dim=8, **kwargs)
+        warned += [f"{refusal}: {str(w.message)[:60]}" for w in caught]
+    assert warned == []
+
+
 # ------------------------------------------------------------
 # An index_type that is not a string
 # ------------------------------------------------------------
@@ -897,18 +947,15 @@ def test_a_setting_python_can_write_keeps_its_quotes(config, words):
 
 @pytest.mark.parametrize("config", [_pq(training_size=HUGE), {"type": "int8", "training_size": HUGE}],
                          ids=["pq", "int8"])
-def test_a_warning_names_an_integer_python_cannot_write_by_its_count_of_bits(config):
-    """The warning that the declared size never reaches training_size names a
-    training_size Python cannot write by its count of bits, and the engine
-    then refuses that value with OverflowError, as create() documents for a
-    value past 64 bits."""
+def test_a_training_size_python_cannot_write_raises_its_refusal_alone(config):
+    """A training_size Python cannot write is past 64 bits, so the engine
+    refuses it with OverflowError, as create() documents for such a value,
+    and the call gives no warning."""
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         with pytest.raises(OverflowError):
             VectorDatabase().create("hnsw", dim=8, expected_size=10000, quantization_config=config)
-    [message] = [str(w.message) for w in caught if "training_size=" in str(w.message)]
-    assert message.startswith("expected_size=10000 is below training_size=an integer of 16610 "
-                              "bits, so training will never trigger"), message
+    assert [str(w.message) for w in caught] == []
 
 
 # ------------------------------------------------------------

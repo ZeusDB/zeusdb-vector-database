@@ -102,8 +102,9 @@ class VectorDatabase:
         return 32 if expected_size > 25_000 else 16
 
     @staticmethod
-    def _warn_if_selection_disabled(m: Any, ef_construction: Any) -> None:
-        """Warn where ef_construction switches the neighbour selection heuristic off at layer zero.
+    def _warn_if_selection_disabled(m: Any, ef_construction: Any, pending: list) -> None:
+        """Add a warning to `pending` where ef_construction switches the
+        neighbour selection heuristic off at layer zero.
 
         `select_neighbours` in `crates/core/src/graph/mutable/insert.rs` opens
         with `if candidates.len() <= nb_neighbours_asked`, and in that branch it
@@ -127,9 +128,8 @@ class VectorDatabase:
         Rust guard tests holds that.
 
         The threshold is therefore `ef_construction <= 2 * m` and the warning
-        carries no slack. Slack would claim something the source does not say
-        and would fire on m 64 with the default ef_construction, which measured
-        higher recall on real embeddings than the default m of 32 does.
+        carries no slack. Slack would claim something the source does not say,
+        and would warn of a pair whose heuristic runs.
 
         A pair the Rust layer is going to reject returns without warning, so
         that an invalid m or ef_construction produces its real validation error
@@ -157,14 +157,11 @@ class VectorDatabase:
         if largest_m >= 2:
             remedy += f", or lower m to {largest_m} or below"
 
-        import warnings
-        warnings.warn(
+        pending.append(
             f"ef_construction={ef_construction} is not greater than 2*m={budget}, "
             f"so the neighbour selection heuristic does not run at layer zero. Layer zero "
             f"insertion keeps every candidate the construction search returns, in "
-            f"distance order, and prunes none of them. {remedy}, to run it.",
-            UserWarning,
-            stacklevel=3
+            f"distance order, and prunes none of them. {remedy}, to run it."
         )
 
     def __init__(self):
@@ -228,17 +225,13 @@ class VectorDatabase:
                   search() reports it as 1 - dot so that lower stays better;
                   see the README. It does not normalise what you add. Neither
                   'dot' nor 'l1' can be combined with a quantization_config of
-                  type 'pq'. A product quantized graph works from tables of
-                  squared L2 distances to the codebook, the codebook cannot
-                  rank by an inner product, and the L1 tables and codebook
-                  that would serve 'l1' were measured and rank below what
-                  quantized 'l2' reaches; the README records both
-                  measurements. 'cosine' and 'l2' are served, and a quantized
-                  index of either reports a score on the same scale a raw
-                  index of that space reports. A quantization_config of type
-                  'int8' takes all four spaces, since its kernel applies the
-                  space's own arithmetic to the decoded values with no table
-                  between them.
+                  type 'pq', and create() raises ValueError for either, with
+                  the reason and the settings to use instead. 'cosine' and
+                  'l2' are served, and a quantized index of either reports a
+                  score on the same scale a raw index of that space reports.
+                  A quantization_config of type 'int8' takes all four spaces,
+                  since its kernel applies the space's own arithmetic to the
+                  decoded values with no table between them.
                 - m (int): The most links a node keeps per layer, twice that at
                   layer zero (min: 2, max: 256). Defaults
                   to 16 up to an expected_size of 25,000 and 32 above it. A graph
@@ -483,6 +476,11 @@ class VectorDatabase:
             kwargs.pop("indexed_fields", None)
         else:
             kwargs["indexed_fields"] = self._validate_indexed_fields(kwargs["indexed_fields"])
+
+        # Every warning this call gives waits in `pending` until the engine has
+        # built the index, so a call the engine refuses raises its refusal and
+        # gives no warning.
+        pending = []
         
         # Apply index-specific defaults
         #
@@ -504,12 +502,12 @@ class VectorDatabase:
             # After both, since the pair is what decides it. No default
             # combination reaches it: the default m is 16 or 32, so the budget
             # is 32 or 64, and the default ef_construction of 200 clears both.
-            self._warn_if_selection_disabled(kwargs["m"], kwargs["ef_construction"])
+            self._warn_if_selection_disabled(kwargs["m"], kwargs["ef_construction"], pending)
 
         # Validate and process quantization config
         if quantization_config is not None:
             quantization_config = self._validate_quantization_config(
-                quantization_config, dim, kwargs.get("expected_size")
+                quantization_config, dim, kwargs.get("expected_size"), pending=pending
             )
 
         # Always pass quantization_config parameter
@@ -522,7 +520,15 @@ class VectorDatabase:
         # What the builder raises reaches the caller as it is: ValueError for a
         # value its rules refuse and TypeError for a value of the wrong type or
         # a keyword it does not take, in the engine's words.
-        return self._build_index(index_type, quantization_config=clean_config, **kwargs)
+        index = self._build_index(index_type, quantization_config=clean_config, **kwargs)
+
+        # The index is built, so the warnings are given, in the order the
+        # checks above added them. stacklevel 2 attributes each to the create()
+        # the caller wrote.
+        import warnings
+        for message in pending:
+            warnings.warn(message, UserWarning, stacklevel=2)
+        return index
 
 
     def load(self, path: str, tokenizer: Any = None, durability: Optional[str] = None,
@@ -668,7 +674,8 @@ class VectorDatabase:
 
 
     def _validate_quantization_config(self, config: Dict[str, Any], dim: int,
-                                      expected_size: Any = None) -> Dict[str, Any]:
+                                      expected_size: Any = None, *,
+                                      pending: list) -> Dict[str, Any]:
         """
         Validate and normalize quantization configuration.
 
@@ -683,6 +690,8 @@ class VectorDatabase:
                 None, a non-integer or a value the engine refuses skips both
                 checks and leaves the Rust layer to report the real validation
                 error.
+            pending: The list each warning of the configuration is added to.
+                create() gives them once the engine has built the index.
 
         Returns:
             Validated and normalized configuration
@@ -711,7 +720,8 @@ class VectorDatabase:
         given_type = validated_config.get('type', '')
         qtype = _integer_text(given_type).lower()
         if qtype == 'int8':
-            return self._validate_int8_config(validated_config, dim, expected_size)
+            return self._validate_int8_config(validated_config, dim, expected_size,
+                                              pending=pending)
         if qtype != 'pq':
             raise ValueError(f"Unsupported quantization type: {_setting_text(given_type)}. Supported types: 'pq' and 'int8'.")
 
@@ -806,12 +816,13 @@ class VectorDatabase:
         
         validated_config['storage_mode'] = storage_mode
 
-        # Calculate and warn about memory usage. It returns whether this
-        # configuration never trains at its declared size, which the storage
-        # mode warning below needs, because a mode warning describing what a
-        # trained index holds describes a state an untrained one never reaches.
+        # Calculate the memory usage and add its warnings to `pending`. It
+        # returns whether this configuration never trains at its declared size,
+        # which the storage mode warning below needs, because a mode warning
+        # describing what a trained index holds describes a state an untrained
+        # one never reaches.
         never_trains = self._check_memory_usage(validated_config, dim, expected_size,
-                                                subvectors_was_derived)
+                                                subvectors_was_derived, pending=pending)
 
         # Say what the mode is for, and what it costs.
         #
@@ -840,10 +851,9 @@ class VectorDatabase:
         # an unquantized one holds. _check_memory_usage has already said so, and
         # that is the problem to fix first.
         if storage_mode == 'quantized_with_raw' and not never_trains:
-            import warnings
             fixed_mb = (self._fixed_quantization_bytes(dim, subvectors, bits)
                         / (1024 * 1024))
-            warnings.warn(
+            pending.append(
                 "storage_mode='quantized_with_raw' is the accuracy mode rather than "
                 "the memory mode, and it costs query time as well as memory. It keeps "
                 "a raw vector for every record as well as its code, so it holds "
@@ -864,9 +874,7 @@ class VectorDatabase:
                 "'quantized_only' without re-adding every record. Use 'quantized_only' "
                 "where memory is the constraint, and an unquantized index with "
                 "ef_search raised where accuracy is. get_stats() reports what your own "
-                "index holds, under total_memory_mb.",
-                UserWarning,
-                stacklevel=3
+                "index holds, under total_memory_mb."
             )
         
         # Every key below is set above except max_training_vectors, which is
@@ -907,7 +915,8 @@ class VectorDatabase:
     DEFAULT_INT8_TRAINING_SIZE = 10_000
 
     def _validate_int8_config(self, config: Dict[str, Any], dim: int,
-                              expected_size: Any = None) -> Dict[str, Any]:
+                              expected_size: Any = None, *,
+                              pending: list) -> Dict[str, Any]:
         """
         Validate and normalize a scalar quantization configuration.
 
@@ -921,6 +930,8 @@ class VectorDatabase:
             dim: Vector dimension, unused by the rules but kept for symmetry
             expected_size: The declared record count, used only to warn where
                 the index would never reach its training size
+            pending: The list the warning of the configuration is added to.
+                create() gives it once the engine has built the index.
 
         Returns:
             Validated and normalized configuration
@@ -928,8 +939,6 @@ class VectorDatabase:
         Raises:
             ValueError: If configuration is invalid
         """
-        import warnings
-
         for key in ('subvectors', 'bits'):
             if config.get(key) is not None:
                 raise ValueError(
@@ -995,7 +1004,7 @@ class VectorDatabase:
         # An index whose declared size never reaches training_size never fits
         # its scales, holds every record raw exactly as an unquantized index
         # does, and gains nothing; the same warning the product quantized
-        # scheme gives, from the same frame.
+        # scheme gives.
         # A value the engine refuses declares no size, so the warnings that
         # derive from it stand aside and the engine's refusal names it.
         declared_size = (
@@ -1005,14 +1014,12 @@ class VectorDatabase:
             else None
         )
         if declared_size is not None and declared_size < training_size:
-            warnings.warn(
+            pending.append(
                 f"expected_size={expected_size} is below "
                 f"training_size={_integer_text(training_size)}, so training will never trigger "
                 f"at the declared size and quantization will never engage. Raise "
                 f"expected_size if the estimate is low, lower training_size, or "
-                f"drop quantization_config.",
-                UserWarning,
-                stacklevel=4
+                f"drop quantization_config."
             )
 
         config.setdefault('max_training_vectors', None)
@@ -1059,21 +1066,13 @@ class VectorDatabase:
     # 768 and 768x at 1,536, so one count lands a caller in a different
     # accuracy regime for every embedding model.
     #
-    # Recall follows the ratio and not the dimension, which is what makes a
-    # fixed width the right shape for the default. Two indexes at the same ratio
-    # return the same recall at different dimensions and two at the same
-    # subvector count do not.
+    # A fixed width holds the ratio at four times the width whatever the
+    # dimension. A width of 32 is 128x, which the default gives wherever
+    # dim / 32 is a whole count between the floor and the ceiling below.
     #
-    # A width of 32 is 128x. Going further down the ratio costs memory and build
-    # time and returns nothing on recall.
-    #
-    # Query time is the one axis where a lower ratio can win, and it wins only
-    # at the bottom of the range and only at scale. A lower ratio needs a
-    # shallower fetch and pays more per candidate. Between 384x and 32x the two
-    # cancel and the latency at matched recall is flat, and at 16x the fetch
-    # collapses and the query time falls. That is a real trade and it is
-    # documented in the README rather than taken by default, because it costs
-    # memory and build time.
+    # A lower ratio needs a shallower fetch and pays more per candidate, and it
+    # costs memory and build time, so the default leaves that trade to the
+    # caller, who makes it by passing subvectors.
     DEFAULT_SUBVECTOR_WIDTH = 32
 
     # Floor on the derived count. A code is one byte per subvector, so a small
@@ -1146,9 +1145,11 @@ class VectorDatabase:
 
     def _check_memory_usage(self, config: Dict[str, Any], dim: int,
                             expected_size: Any = None,
-                            subvectors_was_derived: bool = False) -> bool:
+                            subvectors_was_derived: bool = False, *,
+                            pending: list) -> bool:
         """
-        Warn about the fixed memory and the compression the configuration implies.
+        Add to `pending` the warnings of the fixed memory and the compression
+        the configuration implies.
 
         Returns whether the declared size is below `training_size`, so that the
         caller can suppress a warning describing a trained index.
@@ -1167,16 +1168,10 @@ class VectorDatabase:
             subvectors_was_derived: Whether subvectors was derived from dim,
                 which holds the compression warning to
                 4 * DEFAULT_SUBVECTOR_WIDTH rather than to 50.
-
-        Every warning here carries stacklevel=4, because it is raised four
-        frames below the caller: this method, `_validate_quantization_config`,
-        `create` and then the user. That is what attributes the warning to the
-        `create()` the caller wrote rather than to the line inside
-        `_validate_quantization_config` that calls this.
-        `_warn_if_selection_disabled` carries 3, from one frame higher.
+            pending: The list each warning is added to. create() gives them
+                once the engine has built the index, at the line of the caller
+                that called create().
         """
-        import warnings
-
         subvectors = config['subvectors']
         bits = config['bits']
         training_size = config['training_size']
@@ -1229,14 +1224,12 @@ class VectorDatabase:
         )
         never_trains = declared_size is not None and declared_size < training_size
         if never_trains:
-            warnings.warn(
+            pending.append(
                 f"expected_size={expected_size} is below "
                 f"training_size={_integer_text(training_size)}, so training will never trigger "
                 f"at the declared size and quantization will never engage. Raise "
                 f"expected_size if the estimate is low, lower training_size, or "
-                f"drop quantization_config.",
-                UserWarning,
-                stacklevel=4
+                f"drop quantization_config."
             )
 
         # Whether the configuration can repay its fixed cost at the size the
@@ -1275,15 +1268,13 @@ class VectorDatabase:
         )
 
         if cannot_pay:
-            warnings.warn(
+            pending.append(
                 f"This quantization configuration will use more memory than an "
                 f"unquantized index at expected_size={expected_size}. It holds "
                 f"{fixed_memory_mb:.2f}MB of codebook and centroid distance table "
                 f"whatever the record count, and starts saving above {break_even} "
                 f"records. Raise expected_size if the estimate is low, or drop "
-                f"quantization_config.",
-                UserWarning,
-                stacklevel=4
+                f"quantization_config."
             )
 
         # Warn about large fixed memory, but only where the configuration does
@@ -1293,14 +1284,12 @@ class VectorDatabase:
         # At dim 1536 with 512 subvectors of 8 bits the fixed memory is 65.2MB,
         # which is above the threshold of 50MB.
         if fixed_memory_mb > 50 and not cannot_pay and not never_trains:
-            warnings.warn(
+            pending.append(
                 f"Large fixed quantization memory: {fixed_memory_mb:.1f}MB, being "
                 f"{centroid_memory_mb:.1f}MB of centroids and {sdc_memory_mb:.1f}MB of "
                 f"centroid distance table. This is held whatever the record count. "
                 f"Reduce bits ({bits}) to lower both, or subvectors ({subvectors}) to "
-                f"lower the table.",
-                UserWarning,
-                stacklevel=4
+                f"lower the table."
             )
 
         # subvectors is validated at no more than dim, so the ratio is at least
@@ -1320,11 +1309,9 @@ class VectorDatabase:
         # a given value.
         threshold = 4 * self.DEFAULT_SUBVECTOR_WIDTH if subvectors_was_derived else 50
         if compression_ratio > threshold:
-            warnings.warn(
+            pending.append(
                 f"Very high compression ratio: {compression_ratio:.1f}x may significantly impact recall quality. "
-                f"Increase subvectors ({subvectors}) to lower it, at the cost of memory and build time.",
-                UserWarning,
-                stacklevel=4
+                f"Increase subvectors ({subvectors}) to lower it, at the cost of memory and build time."
             )
 
         return never_trains

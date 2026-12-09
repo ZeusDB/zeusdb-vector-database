@@ -18,8 +18,8 @@ it reaches, which `ef_search >= n` gives: raising it above `n` changes nothing.
 And every node has to be reachable, which is a property of the graph rather than
 of the search. At `m = 2` it is badly false: some records are returned by no
 query at all, including a query that is the record's own vector, which is the
-mechanism behind the README's "loses recall that no search width recovers".
-The traversal tests here run at `m >= 16` and `n <= 200`.
+mechanism behind the `create()` docstring's "loses recall that no search width
+recovers". The traversal tests here run at `m >= 16` and `n <= 200`.
 `test_every_record_in_the_regime_is_reachable` holds the precondition, so a
 change that orphans a node fails there rather than intermittently here.
 

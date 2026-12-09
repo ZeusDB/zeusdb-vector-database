@@ -293,6 +293,73 @@ def test_logging_env_trace_human():
     assert init[0].split()[1] == "TRACE"
 
 # ------------------------------------------------------------
+# What one add() writes at info in the human format
+# ------------------------------------------------------------
+# One add() of `count` records on an index created with `config`. The script
+# writes a line to stderr before the add() and one after it, so the lines
+# between them are the add()'s.
+_ONE_ADD = r"""
+import sys
+import numpy as np
+import zeusdb_vector_database as zdb
+index = zdb.VectorDatabase().create("hnsw", dim=8, expected_size=2000,
+                                    quantization_config={config!r})
+vectors = np.random.default_rng(0).random(({count}, 8), dtype=np.float32)
+sys.stderr.write("add starts\n")
+sys.stderr.flush()
+index.add(dict(ids=["r" + str(i) for i in range({count})], embeddings=vectors))
+sys.stderr.write("add ends\n")
+sys.stderr.flush()
+"""
+# A span's enter or exit line in the human format: the time, the level, the
+# path of spans from the outermost, then enter or exit and the span's fields.
+_SPAN_LINE = re.compile(r"^\S+\s+INFO\s+(?:\w+:)*(\w+): (enter|exit)(?: |$)")
+_OPERATION = re.compile(r'operation="(\w+)"')
+
+
+def _lines_of_one_add(count, config):
+    """Each line one add() writes at info in the human format, as the name of
+    a span with enter or exit, or as the operation a record names."""
+    _, stderr = _run_script_with_logging_env(
+        _ONE_ADD.format(count=count, config=config),
+        ZEUSDB_LOG_LEVEL="info",
+        ZEUSDB_LOG_FORMAT="human",
+        ZEUSDB_LOG_TARGET="stderr",
+    )
+    lines = stderr.splitlines()
+    written = lines[lines.index("add starts") + 1:lines.index("add ends")]
+    named = []
+    for line in written:
+        span = _SPAN_LINE.match(line)
+        operation = _OPERATION.search(line)
+        assert span or operation, line
+        named.append(" ".join(span.groups()) if span else operation.group(1))
+    return named
+
+
+def test_an_add_at_info_writes_its_span_and_its_operation_record():
+    """At info in the human format an add() of a thousand records writes the
+    enter and exit lines of its own span and its operation record, as an
+    add() of one record does."""
+    for count in (1000, 1):
+        assert _lines_of_one_add(count, None) == ["add enter", "add_vectors_complete", "add exit"]
+
+
+@pytest.mark.parametrize("config", [
+    {"type": "pq", "subvectors": 2, "training_size": 1000},
+    {"type": "int8", "training_size": 1000},
+], ids=["pq", "int8"])
+def test_an_add_that_trains_at_info_enters_the_span_of_the_training_once(config):
+    """An add() whose records reach the training size enters the span of the
+    training once, where training starts, with the spans that fit and
+    install it inside."""
+    spans = [name for name in _lines_of_one_add(1200, config)
+             if name.endswith((" enter", " exit"))]
+    assert spans == ["add enter", "run_training enter", "fit_training enter", "fit_training exit",
+                     "install_training enter", "install_training exit", "run_training exit",
+                     "add exit"]
+
+# ------------------------------------------------------------
 # Test 85: Logging: error level, file target
 # ------------------------------------------------------------
 def test_logging_env_error_level_file_target(tmp_path):
@@ -631,8 +698,8 @@ def test_shutdown_logging_drains_on_demand_and_is_idempotent(tmp_path):
 # ------------------------------------------------------------
 def test_the_logging_functions_take_their_defaults(tmp_path):
     """`init_logging()` and `init_file_logging(log_dir)` are callable with the
-    arguments they treat as optional left out, as the README calls them, and
-    each signature shows the defaults."""
+    arguments they treat as optional left out, and each signature shows the
+    defaults."""
     import inspect
 
     assert str(inspect.signature(zdb_signature("init_logging"))) == "(level=None)"

@@ -90,10 +90,10 @@ const TRAINING_SAMPLE_SEED: u64 = 0x5A_EE_5D_B0_5E_ED_57_01;
 impl Collection {
     /// Train where the threshold flag is set, the space declares
     /// quantization and the quantizer is not yet fitted.
-    #[instrument(target = LOG_TARGET, level = "info", skip(self, writers), fields(
-        threshold_reached = self.training_threshold_reached.load(Ordering::Acquire),
-        has_quantization = self.has_quantization()
-    ))]
+    ///
+    /// Every record an `add` installs and every insert a version 1 journal
+    /// replays calls this check, so it enters no span. The span of the
+    /// training is `run_training`'s, entered only where training runs.
     pub(super) fn maybe_trigger_training(&self, writers: &MutationGuard<'_>) -> Result<(), String> {
         // Check atomic flag first (fast path)
         if !self.training_threshold_reached.load(Ordering::Acquire) {
@@ -108,6 +108,17 @@ impl Collection {
         if self.can_use_quantization() {
             return Ok(());
         }
+        self.run_training(writers, config)
+    }
+
+    /// Fit the quantizer the space declares, commit the training's record and
+    /// install what was fitted, inside the span of the training.
+    #[instrument(target = LOG_TARGET, level = "info", skip(self, writers, config))]
+    fn run_training(
+        &self,
+        writers: &MutationGuard<'_>,
+        config: &QuantizationConfig,
+    ) -> Result<(), String> {
         info!(target: LOG_TARGET, operation = "training_trigger",
             scheme = config.scheme.type_name(),
             "Training threshold reached - starting quantizer training"

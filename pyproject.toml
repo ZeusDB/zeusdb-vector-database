@@ -1,7 +1,7 @@
 [project]
 name = "zeusdb-vector-database"
 version = "0.14.0"
-description = "Blazing-fast vector DB with real-time similarity search and metadata filtering."
+description = "A vector database for Python, with approximate nearest neighbor search, metadata filtering, sparse and hybrid search, quantization and persistence."
 readme = "README.md"
 authors = [
     { name = "ZeusDB", email = "contact@zeusdb.com" }

@@ -854,11 +854,10 @@ def test_no_creation_warning_claims_a_saving_for_quantized_with_raw():
 def test_every_creation_warning_names_the_callers_own_line():
     """A UserWarning points at the create() the caller wrote.
 
-    The mode warning is raised inside `_validate_quantization_config`, and the
-    four in `_check_memory_usage` and the one of a scalar index in
-    `_validate_int8_config` a frame deeper still, so each carries the
-    stacklevel that reaches the caller's line. A warning attributed to library
-    internals tells a caller nothing about which of their calls caused it.
+    create() gives every warning itself, once the engine has built the index,
+    with the stacklevel that reaches the caller's line. A warning attributed
+    to library internals tells a caller nothing about which of their calls
+    caused it.
     """
     vdb = VectorDatabase()
     with warnings.catch_warnings(record=True) as caught:
