@@ -1,4 +1,4 @@
-# Dependabot. Three ecosystems, all weekly on the same morning.
+# Dependabot. Four ecosystems, all weekly on the same morning.
 #
 # github-actions raises the pinned commit SHA and the version comment beside it
 # for every action under .github/workflows, grouped into one pull request.
@@ -7,6 +7,10 @@
 # every member manifest under bindings/ and crates/.
 #
 # uv watches pyproject.toml and uv.lock.
+#
+# pip watches the hash-pinned files under .github/requirements, grouped into
+# one pull request. The lint job in ci.yml fails a change that moves maturin
+# in only one of .github/requirements/maturin.txt and uv.lock.
 version: 2
 updates:
   - package-ecosystem: github-actions
@@ -42,4 +46,17 @@ updates:
       day: monday
       time: "06:00"
       timezone: Australia/Sydney
+    open-pull-requests-limit: 5
+
+  - package-ecosystem: pip
+    directory: /.github/requirements
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Australia/Sydney
+    groups:
+      requirements:
+        patterns:
+          - "*"
     open-pull-requests-limit: 5
