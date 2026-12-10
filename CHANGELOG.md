@@ -101,6 +101,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **The release workflow and CI install uv 0.13.13.**
 
+- **The release builds the musllinux wheels with patchelf 0.19.3.0.**
+
 ## [0.14.0] - 2026-11-28
 
 ### Added
