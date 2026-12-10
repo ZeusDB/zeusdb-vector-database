@@ -283,6 +283,33 @@ jobs:
               print("::error::.github/requirements/maturin.txt and uv.lock must name one and the same maturin version")
               sys.exit(1)
           PY
+      # .github/requirements/check-version.txt and
+      # .github/requirements/sdist-check.txt are generated from uv.lock, the
+      # first keeping its packaging entry and the second its numpy entry below
+      # Python 3.11. Each must name the version uv.lock names for that entry.
+      - name: Check that check-version.txt, sdist-check.txt and uv.lock name the same versions
+        if: steps.scope.outputs.documentation-only != 'true'
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys, tomllib
+          lock = tomllib.loads(pathlib.Path("uv.lock").read_text(encoding="utf-8"))
+          failed = False
+          for path, name, marker, where in (
+              (".github/requirements/check-version.txt", "packaging", None, ""),
+              (".github/requirements/sdist-check.txt", "numpy", "python_full_version < '3.11'", " below Python 3.11"),
+          ):
+              locked = sorted({p["version"] for p in lock["package"] if p["name"] == name
+                               and (marker is None or marker in p.get("resolution-markers", []))})
+              text = pathlib.Path(path).read_text(encoding="utf-8")
+              tail = "" if marker is None else re.escape(f" ; {marker}")
+              pinned = sorted(set(re.findall(rf"^{name}==([^\s;\\]+){tail}", text, re.MULTILINE)))
+              print(f"uv.lock names {name} {', '.join(locked) or 'nowhere'}{where}")
+              print(f"{path} pins {name} {', '.join(pinned) or 'nowhere'}{where}")
+              if len(locked) != 1 or pinned != locked:
+                  print(f"::error::{path} and uv.lock must name one and the same {name} version{where}")
+                  failed = True
+          sys.exit(1 if failed else 0)
+          PY
 
   test-python:
     runs-on: ubuntu-24.04
