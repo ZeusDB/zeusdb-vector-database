@@ -1,7 +1,7 @@
 # abi3audit and every package it needs on the CPython 3.15 the audit job in
 # publish-pypi.yml runs on, each pinned by hash and installed with
 # --require-hashes, wheels only and no dependency resolution. Generated with
-# `uv pip compile --python-version 3.15.1 --python-platform
+# `uv pip compile --python-version 3.15.2 --python-platform
 # x86_64-unknown-linux-gnu --only-binary :all: --generate-hashes`, with each
 # version held exactly by a constraint.
 
