@@ -198,9 +198,11 @@ jobs:
         # spelled canonically, because the GitHub Release job finds the
         # CHANGELOG.md section by the tag's text and maturin writes the
         # canonical spelling into the wheel, so `v0.8.0-rc1` is refused where
-        # `v0.8.0rc1` is accepted. packaging is the reference implementation of
-        # PEP 440, and .github/requirements/check-version.txt pins it by hash so
-        # the run is reproducible.
+        # `v0.8.0rc1` is accepted. The four canonical spellings must then be
+        # one text, since PEP 440 counts `0.8` and `0.8.0` as one version.
+        # packaging is the reference implementation of PEP 440, and
+        # .github/requirements/check-version.txt pins it by hash so the run is
+        # reproducible.
         run: |
           "$RUNNER_TEMP/gate/bin/python" - <<'PY'
           import os, pathlib, re, sys, tomllib
@@ -265,7 +267,7 @@ jobs:
           width = max(len(source) for source in declared)
           for source, text in declared.items():
               print(f"{source:{width}}  {text}")
-          if len(set(parsed.values())) != 1:
+          if len(set(declared.values())) != 1:
               fail("the declared versions disagree: "
                    + ", ".join(f"{source} says {text}" for source, text in declared.items()))
 
@@ -1110,10 +1112,10 @@ jobs:
     permissions:
       # Use to sign the release artifacts
       id-token: write
-      # Read access alone, since no step of this job writes to the repository.
-      contents: read
       # Used to generate artifact attestation
       attestations: write
+      # No contents grant, since no step of this job reads or writes the
+      # repository.
     environment:
       name: pypi
       url: https://pypi.org/project/zeusdb-vector-database/

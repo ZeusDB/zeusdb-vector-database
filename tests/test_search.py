@@ -1,5 +1,6 @@
 """Single vector and batch search, ranking, distance metrics and search edge cases."""
 
+import array
 import collections
 import json
 
@@ -1470,6 +1471,54 @@ def test_an_array_whose_dtype_holds_no_real_numbers_is_refused_as_a_query(dtype)
             assert str(raised.value) == (
                 f"arms[0] 'sparse' values must be a list of numbers or a one dimensional "
                 f"array of an integer or floating dtype, got {given}")
+    assert caught == []
+
+
+class _Indexed:
+    """A sequence of a class of its own, read through __len__ and
+    __getitem__ alone."""
+
+    def __init__(self, items):
+        self._items = list(items)
+
+    def __len__(self):
+        return len(self._items)
+
+    def __getitem__(self, position):
+        return self._items[position]
+
+
+@pytest.mark.parametrize("batch", [
+    lambda first, vector: collections.deque([first, vector]),
+    lambda first, vector: collections.UserList([first, vector]),
+    lambda first, vector: _Indexed([first, vector]),
+    lambda first, vector: [collections.deque(first), vector],
+    lambda first, vector: [array.array("f", first), vector],
+    lambda first, vector: [collections.UserList(first), vector],
+    lambda first, vector: [memoryview(first), vector],
+    lambda first, vector: [range(1, 5), vector],
+    lambda first, vector: [bytes(range(1, 5)), vector],
+], ids=["a-deque", "a-userlist", "a-class-of-its-own", "a-list-after-a-deque",
+        "a-list-after-an-array-array", "a-list-after-a-userlist", "a-list-after-a-memoryview",
+        "a-list-after-a-range", "a-list-after-bytes"])
+@pytest.mark.parametrize("dtype", NOT_REAL)
+def test_a_vector_whose_dtype_holds_no_real_numbers_is_refused_in_any_sequence_read_as_a_batch(
+        dtype, batch):
+    """search() refuses a batch whose vector is an array of a dtype other
+    than an integer or floating one, whatever sequence holds the batch and
+    whatever sequence the vector before it is, before it reads any of its
+    values, as it refuses one in a list."""
+    rows = np.arange(12, dtype=np.float32).reshape(3, 4) + 1
+    index = VectorDatabase().create("hnsw", dim=4, space="l2", expected_size=10)
+    assert index.add({"ids": ["a", "b", "c"], "embeddings": rows}).is_success()
+    vector = not_real(dtype)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(TypeError) as raised:
+            index.search(batch(rows[0], vector), top_k=1)
+    assert str(raised.value) == (
+        f"search expected vector 1 of the batch to be an array of an integer or floating dtype, "
+        f"got an array of dtype {vector.dtype}")
     assert caught == []
 
 

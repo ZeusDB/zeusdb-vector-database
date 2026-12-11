@@ -202,7 +202,14 @@ impl From<PyEngineError> for PyErr {
 /// the record's norm. A codebook or a scale so far past its bound that a
 /// centroid's squared norm, the squared distance between two centroids or
 /// 254 times a scale passes what a float32 holds raises `RuntimeError`
-/// naming it, since every distance the index takes reads them.
+/// naming it, since every distance the index takes reads them. A directory
+/// whose sparse space name leads outside it opens and reads, and every save,
+/// `checkpoint`, `journal_to` and `backup` of it is refused with
+/// `RuntimeError` before anything is written, since a save would put that
+/// space's files outside the directory. Where the load itself would write
+/// it, to upgrade a journaled directory below format 5.0.0 or for a
+/// checkpoint a repair or an abort takes, it opens read only the same way,
+/// and `add()` names every record in `errors`.
 ///
 /// `repair=True` loads a journal whose own history is broken: a corrupt
 /// record with records after it, damage in a segment that is not the last,

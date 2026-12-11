@@ -4823,6 +4823,9 @@ impl Opened<'_> {
                 recovery.first_sequence = first;
                 recovery.damage = Some(plan.damage.clone());
                 recovery.good_bytes = 0;
+                // Before anything is written, with no record replayed. See
+                // `Collection::lower_saved_terms`.
+                index.lower_saved_terms()?;
                 return self.finish_legacy(index, recovery, Some(plan), checkpoint, &file);
             }
             Err(other) => return Err(other),

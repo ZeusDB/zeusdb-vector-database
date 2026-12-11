@@ -15,6 +15,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from helpers import frame, repair_manifest, unframe
 from zeusdb_vector_database import VectorDatabase
 
 DIM = 8
@@ -254,3 +255,66 @@ def test_a_repair_sets_aside_a_version_1_journal_whose_header_does_not_read(tmp_
         again = VectorDatabase().load(str(path))
     assert len(again) == 120
     assert again.recovery["damage"] is None
+
+
+def _terms_of(payload):
+    """The terms the payload of a term dictionary holds, in id order."""
+    terms, at = [], 4
+    for _ in range(int.from_bytes(payload[:4], "little")):
+        length = int.from_bytes(payload[at:at + 4], "little")
+        terms.append(payload[at + 4:at + 4 + length].decode("utf-8"))
+        at += 4 + length
+    return terms
+
+
+def _payload_of(terms):
+    """The payload of a term dictionary holding `terms` in id order."""
+    encoded = [term.encode("utf-8") for term in terms]
+    return len(encoded).to_bytes(4, "little") + b"".join(
+        len(term).to_bytes(4, "little") + term for term in encoded)
+
+
+def test_a_repair_of_a_version_1_journal_whose_header_does_not_read_finds_a_saved_term_in_any_case(
+        tmp_path):
+    """A repair of a directory below 5.0.0 whose journal of format version 1
+    has a header that does not read reads each term its text space holds
+    with a titlecase letter and no uppercase one as the built-in tokenizer
+    hands it over, before it writes anything, as every other load does. A
+    query in any case finds the records under such a term in the same
+    session, with those under its lowercase form where the space holds both,
+    and the upgrade writes the dictionary with such a term held alone keyed
+    by its lowercase form."""
+    def found(index, text):
+        return {hit["id"] for hit in index.query(arms=[{"text": text}], top_k=200)}
+
+    name = "v4.0.0-journaled-text"
+    shutil.copytree(FIXTURES / name, tmp_path / "saved")
+    saved = VectorDatabase().load(str(tmp_path / "saved" / "journaled.zdb"), checkpoint_only=True)
+    under = {term: found(saved, term) for term in ("alpha", "beta", "delta")}
+    assert all(under.values()) and under["beta"] != under["delta"], under
+    del saved
+    gc.collect()
+
+    shutil.copytree(FIXTURES / name, tmp_path / "titlecase")
+    path = tmp_path / "titlecase" / "journaled.zdb"
+    dictionary = path / "spaces" / "text" / "terms.zdbdict"
+    kind, entries, payload = unframe(dictionary.read_bytes())
+    renamed = {"alpha": "ǅalpha", "beta": "ǅx", "delta": "ǆx"}
+    terms = [renamed.get(term, term) for term in _terms_of(payload)]
+    dictionary.write_bytes(frame(kind, entries, _payload_of(terms)))
+    repair_manifest(path, "spaces/text/terms.zdbdict")
+    wal = path.parent / (path.name + ".zdbwal")
+    data = bytearray(wal.read_bytes())
+    data[20] ^= 0x01
+    wal.write_bytes(bytes(data))
+
+    with pytest.warns(RuntimeWarning, match="set aside"):
+        index = VectorDatabase().load(str(path), repair=True)
+    assert index.recovery["damage"]["kind"] == "header"
+    for text in ("ǅalpha", "ǆalpha", "ǄALPHA"):
+        assert found(index, text) == under["alpha"], text
+    for text in ("ǅx", "ǆx", "Ǆx"):
+        assert found(index, text) == under["beta"] | under["delta"], text
+    del index
+    gc.collect()
+    assert _terms_of(unframe(dictionary.read_bytes())[2]) == ["ǆalpha", *terms[1:]]

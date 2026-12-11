@@ -959,6 +959,64 @@ def test_a_training_size_python_cannot_write_raises_its_refusal_alone(config):
 
 
 # ------------------------------------------------------------
+# An integer Python cannot write is named by its count of bits at any depth
+# ------------------------------------------------------------
+def _holding_itself():
+    held = [HUGE]
+    held.append(held)
+    return held
+
+
+@pytest.mark.parametrize("held, written", [
+    ([HUGE], "[an integer of 16610 bits]"),
+    ((HUGE,), "(an integer of 16610 bits,)"),
+    ({"held": HUGE}, "{'held': an integer of 16610 bits}"),
+    ({HUGE: "held"}, "{an integer of 16610 bits: 'held'}"),
+    ([("pq", {"held": [HUGE, 2]})], "[('pq', {'held': [an integer of 16610 bits, 2]})]"),
+    (_holding_itself(), "[an integer of 16610 bits, [...]]"),
+    ({HUGE}, "{an integer of 16610 bits}"),
+    (frozenset({HUGE}), "frozenset({an integer of 16610 bits})"),
+    (Fraction(HUGE), "a value Python cannot write as a string"),
+], ids=["list", "tuple", "dict-value", "dict-key", "nested", "list-holding-itself", "set",
+        "frozenset", "other-type"])
+@pytest.mark.parametrize("config, words", [
+    (lambda held: {"type": held},
+     "Unsupported quantization type: {held}. Supported types: 'pq' and 'int8'."),
+    (lambda held: _pq(subvectors=held), "subvectors must be a positive integer, got {held}"),
+    (lambda held: _pq(bits=held), "bits must be an integer between 1 and 8, got {held}"),
+    (lambda held: _pq(training_size=held),
+     "training_size must be an integer, got {held}, of type {kind}."),
+    (lambda held: _pq(max_training_vectors=held),
+     "max_training_vectors must be an integer, got {held}, of type {kind}."),
+    (lambda held: _pq(storage_mode=held),
+     "Invalid storage_mode: {held}. Supported modes: quantized_only, quantized_with_raw"),
+    (lambda held: {"type": "int8", "scale": held},
+     "scale must be 'per_dimension', got {held}. A scalar quantized index holds one scale a "
+     "dimension, fitted as the largest magnitude seen in that dimension over the training "
+     "sample divided by 127."),
+    (lambda held: {"type": "int8", "training_size": held},
+     "training_size must be an integer, got {held}, of type {kind}."),
+    (lambda held: {"type": "int8", "max_training_vectors": held},
+     "max_training_vectors must be an integer, got {held}, of type {kind}."),
+    (lambda held: {"type": "int8", "storage_mode": held},
+     "Invalid storage_mode: {held}. Under type 'int8' the one mode is quantized_only"),
+], ids=["config-type", "pq-subvectors", "pq-bits", "pq-training-size", "pq-max-training-vectors",
+        "pq-storage-mode", "int8-scale", "int8-training-size", "int8-max-training-vectors",
+        "int8-storage-mode"])
+def test_an_integer_python_cannot_write_is_named_by_its_count_of_bits_wherever_it_sits(
+        config, words, held, written):
+    """A refusal of create() that writes a list, a tuple, a dict, a set or a
+    frozenset names each integer Python cannot write that it holds, at any
+    depth, by its count of bits, with the rest as repr() writes it, and names
+    a value of any other type Python cannot write in words of its own, so
+    none raises Python's own ValueError about its limit on integer
+    strings."""
+    with pytest.raises(ValueError) as refusal:
+        VectorDatabase().create("hnsw", dim=8, quantization_config=config(held))
+    assert str(refusal.value) == words.format(held=written, kind=type(held).__name__)
+
+
+# ------------------------------------------------------------
 # A sparse declaration reads each value as itself or refuses it
 # ------------------------------------------------------------
 UNREADABLE = "The sparse space declaration could not be read: "

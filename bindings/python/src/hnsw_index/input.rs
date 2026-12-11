@@ -393,9 +393,10 @@ pub(super) fn unreal_dtype(value: &Bound<PyAny>) -> Option<String> {
 }
 
 /// The refusal of `vector`, the query `search` takes, where it is an array
-/// whose dtype does not hold real numbers, or a list or a tuple of vectors
-/// one of which is such an array, named by its position; see
-/// [`unreal_dtype`].
+/// whose dtype does not hold real numbers, or a sequence of vectors one of
+/// which is such an array, named by its position; see [`unreal_dtype`] and
+/// [`unreal_row`]. A sequence is any value other than a `str` that PyO3
+/// reads as one, since `search` reads a batch through PyO3.
 pub(super) fn unreal_query(vector: &Bound<PyAny>) -> Option<PyErr> {
     if let Some(dtype) = unreal_dtype(vector) {
         return Some(PyErr::new::<pyo3::exceptions::PyTypeError, _>(format!(
@@ -408,8 +409,14 @@ pub(super) fn unreal_query(vector: &Bound<PyAny>) -> Option<PyErr> {
         unreal_row(list.iter())
     } else if let Ok(tuple) = vector.cast::<PyTuple>() {
         unreal_row(tuple.iter())
-    } else {
+    } else if vector.cast::<PyUntypedArray>().is_ok() {
+        // Every vector of an array holds the array's dtype, held above.
         None
+    } else {
+        vector
+            .extract::<Vec<Bound<PyAny>>>()
+            .ok()
+            .and_then(|items| unreal_row(items.into_iter()))
     };
     row.map(|(position, dtype)| {
         PyErr::new::<pyo3::exceptions::PyTypeError, _>(format!(
@@ -420,12 +427,12 @@ pub(super) fn unreal_query(vector: &Bound<PyAny>) -> Option<PyErr> {
     })
 }
 
-/// The position and the dtype of the first of `items`, the items of a list
-/// or a tuple, that is an array of one or more dimensions whose dtype does
-/// not hold real numbers, where the first item is a list, a tuple or an array
-/// of one or more dimensions, so that the items are the vectors of a batch.
-/// Where the first item is none of these, the items are the values of one
-/// vector, each read as a number, and none is read as a vector.
+/// The position and the dtype of the first of `items`, the items of a
+/// sequence, that is an array of one or more dimensions whose dtype does not
+/// hold real numbers, where the first item can be a vector of a batch, so
+/// that the items are the vectors of a batch; see [`stands_as_a_row`]. Where
+/// it cannot, the items are the values of one vector, each read as a number,
+/// and none is read as a vector.
 fn unreal_row<'py>(items: impl Iterator<Item = Bound<'py, PyAny>>) -> Option<(usize, String)> {
     let mut items = items.peekable();
     if !items.peek().is_some_and(stands_as_a_row) {
@@ -439,14 +446,17 @@ fn unreal_row<'py>(items: impl Iterator<Item = Bound<'py, PyAny>>) -> Option<(us
     })
 }
 
-/// Whether `item` of a list or a tuple can be one vector of a batch: a list,
-/// a tuple or an array of one or more dimensions.
+/// Whether `item` of a sequence can be one vector of a batch: an array of
+/// one or more dimensions, or a value other than an array or a `str` that
+/// PyO3 reads as a sequence, as `search` reads each vector of a batch.
 fn stands_as_a_row(item: &Bound<PyAny>) -> bool {
-    item.is_instance_of::<PyList>()
-        || item.is_instance_of::<PyTuple>()
-        || item
-            .cast::<PyUntypedArray>()
-            .is_ok_and(|array| array.ndim() > 0)
+    if item.is_instance_of::<PyList>() || item.is_instance_of::<PyTuple>() {
+        return true;
+    }
+    match item.cast::<PyUntypedArray>() {
+        Ok(array) => array.ndim() > 0,
+        Err(_) => item.extract::<Vec<Bound<PyAny>>>().is_ok(),
+    }
 }
 
 /// Every value of `values` narrowed to `f32`, the rounding `extract::<f32>`
@@ -549,8 +559,9 @@ fn is_one_record(dict: &Bound<PyDict>) -> bool {
 }
 
 /// Whether `value` is one vector rather than a list of vectors: a one
-/// dimensional array, or a list or a tuple whose first item is not shaped as
-/// a vector.
+/// dimensional array, or a value other than an array or a `str` that PyO3
+/// reads as a sequence, as the vector of a record with an `id` is read,
+/// whose first item is not shaped as a vector.
 fn holds_one_vector(value: &Bound<PyAny>) -> bool {
     if let Ok(array) = value.cast::<PyUntypedArray>() {
         return array.ndim() == 1;
@@ -560,7 +571,10 @@ fn holds_one_vector(value: &Bound<PyAny>) -> bool {
     } else if let Ok(tuple) = value.cast::<PyTuple>() {
         tuple.get_item(0).ok()
     } else {
-        None
+        value
+            .extract::<Vec<Bound<PyAny>>>()
+            .ok()
+            .and_then(|items| items.into_iter().next())
     };
     first.is_some_and(|item| !shaped_as_a_vector(&item))
 }
