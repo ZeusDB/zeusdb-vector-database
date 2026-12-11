@@ -1411,9 +1411,11 @@ impl HNSWIndex {
     ///   only, and why: the system's refusal, the features the directory
     ///   holds that this build does not know and its manifest marks
     ///   `read_only`, the largest generation a journaled directory below
-    ///   format 5.0.0 records, or a value the directory holds past the bound
-    ///   on a vector's norm or on a sparse value with its file and the bound,
-    ///   the last two in the words every save of it is refused in.
+    ///   format 5.0.0 records, a value the directory holds past the bound on
+    ///   a vector's norm or on a sparse value with its file and the bound, or
+    ///   a sparse space name that leads outside the directory, where the load
+    ///   itself would write it, the last three in the words every save of it
+    ///   is refused in.
     /// - `repair`: where a load with `repair=True` found the journal to cut or
     ///   a stale segment to set aside, a dict of `kept_through`,
     ///   `discarded_from`, `records_discarded`, `bytes_discarded` and

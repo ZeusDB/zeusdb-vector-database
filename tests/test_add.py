@@ -1,5 +1,7 @@
 """Vector insertion across the five input formats, overwrite, and add error handling."""
 
+import array
+import collections
 import datetime
 import decimal
 import fractions
@@ -857,9 +859,16 @@ def test_a_batch_vector_field_of_the_wrong_type_raises():
     ({"vector": [0.1, 0.2]}, None),
     ({"values": (0.1, 0.2)}, None),
     ({"values": np.array([0.1, 0.2], dtype=np.float32)}, None),
+    ({"values": collections.deque([0.1, 0.2])}, None),
+    ({"values": array.array("d", [0.1, 0.2])}, None),
+    ({"values": collections.UserList([0.1, 0.2])}, None),
+    ({"values": memoryview(array.array("d", [0.1, 0.2]))}, None),
+    ({"values": range(1, 3)}, None),
+    ({"values": bytes([1, 2])}, None),
     ({"values": [0.1, 0.2], "text": "the quick brown fox"}, {"tokenizer": "simple"}),
 ], ids=["values-and-metadata", "vector-and-metadata", "values", "vector", "a-tuple",
-        "an-array", "values-and-text"])
+        "an-array", "a-deque", "an-array-array", "a-userlist", "a-memoryview", "a-range", "bytes",
+        "values-and-text"])
 def test_a_record_dict_with_no_id_is_one_record(record, sparse):
     """A dict that carries one vector, under `values` or under `vector`
     where it carries no `values`, and none of the keys only a batch carries,

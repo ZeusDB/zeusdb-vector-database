@@ -12,22 +12,70 @@ from ._engine import _create_hnsw_index
 
 def _integer_text(value: Any) -> str:
     """`value` as a refusal or a warning writes it: as str() writes it, or,
-    for an integer str() refuses to write, by its count of bits. Python
-    refuses to write an integer past its limit on the digits of an integer
-    string, so the words name such a value whatever its size."""
+    where Python refuses to write an integer the value is or holds, as
+    _unwritable_text writes it. Python refuses to write an integer past its
+    limit on the digits of an integer string, so the words name such a value
+    whatever its size."""
     try:
         return str(value)
     except ValueError:
-        if isinstance(value, int):
-            return f"an integer of {value.bit_length()} bits"
-        raise
+        return _unwritable_text(value)
+
+
+def _repr_text(value: Any) -> str:
+    """`value` as a refusal writes it where it quotes the value as repr()
+    writes it, or, where Python refuses to write an integer the value is or
+    holds, as _unwritable_text writes it."""
+    try:
+        return repr(value)
+    except ValueError:
+        return _unwritable_text(value)
+
+
+def _unwritable_text(value: Any, open_ids: tuple = ()) -> str:
+    """`value`, which Python refused to write, in the words a refusal names
+    it by. An integer is named by its count of bits. A list, a tuple, a dict,
+    a set, a frozenset or a value of a type derived from one is written as
+    repr() writes that built-in type, each value it holds as repr() writes
+    it or, where Python refuses, in these words, so an integer is named
+    wherever it sits, and one that holds itself is written where it recurs
+    as repr() writes it there. Any other value is named as a value Python
+    cannot write as a string. `open_ids` holds the id of each container
+    being written."""
+    if isinstance(value, int):
+        return f"an integer of {value.bit_length()} bits"
+    if not isinstance(value, (list, tuple, dict, set, frozenset)):
+        return "a value Python cannot write as a string"
+    if id(value) in open_ids:
+        if isinstance(value, list):
+            return "[...]"
+        return "(...)" if isinstance(value, tuple) else "{...}"
+    inner = open_ids + (id(value),)
+
+    def held(item: Any) -> str:
+        try:
+            return repr(item)
+        except ValueError:
+            return _unwritable_text(item, inner)
+
+    if isinstance(value, dict):
+        return "{" + ", ".join(f"{held(key)}: {held(item)}" for key, item in value.items()) + "}"
+    items = ", ".join(held(item) for item in value)
+    if isinstance(value, list):
+        return f"[{items}]"
+    if isinstance(value, tuple):
+        return f"({items},)" if len(value) == 1 else f"({items})"
+    if isinstance(value, frozenset):
+        return f"frozenset({{{items}}})"
+    return f"{{{items}}}"
 
 
 def _setting_text(value: Any) -> str:
     """`value` as a refusal quotes a setting it does not take: as str()
     writes it, lower cased as the setting is read and in single quotes, or,
-    for an integer str() refuses to write, by its count of bits with no
-    quotes, since those words are not the value."""
+    where Python refuses to write an integer the value is or holds, as
+    _integer_text writes it with no quotes, since those words are not the
+    value."""
     try:
         return f"'{str(value).lower()}'"
     except ValueError:
@@ -782,7 +830,7 @@ class VectorDatabase:
         else:
             if not isinstance(training_size, int):
                 raise ValueError(
-                    f"training_size must be an integer, got {training_size!r}, of type "
+                    f"training_size must be an integer, got {_repr_text(training_size)}, of type "
                     f"{type(training_size).__name__}."
                 )
             if training_size < 1000:
@@ -795,7 +843,7 @@ class VectorDatabase:
         if max_training_vectors is not None:
             if not isinstance(max_training_vectors, int):
                 raise ValueError(
-                    f"max_training_vectors must be an integer, got {max_training_vectors!r}, "
+                    f"max_training_vectors must be an integer, got {_repr_text(max_training_vectors)}, "
                     f"of type {type(max_training_vectors).__name__}."
                 )
             if max_training_vectors < training_size:
@@ -963,7 +1011,7 @@ class VectorDatabase:
             training_size = self.DEFAULT_INT8_TRAINING_SIZE
         elif not isinstance(training_size, int):
             raise ValueError(
-                f"training_size must be an integer, got {training_size!r}, of type "
+                f"training_size must be an integer, got {_repr_text(training_size)}, of type "
                 f"{type(training_size).__name__}."
             )
         elif isinstance(training_size, bool) or training_size < 1000:
@@ -974,7 +1022,7 @@ class VectorDatabase:
         if max_training_vectors is not None:
             if not isinstance(max_training_vectors, int):
                 raise ValueError(
-                    f"max_training_vectors must be an integer, got {max_training_vectors!r}, "
+                    f"max_training_vectors must be an integer, got {_repr_text(max_training_vectors)}, "
                     f"of type {type(max_training_vectors).__name__}."
                 )
             if isinstance(max_training_vectors, bool) or max_training_vectors < training_size:
