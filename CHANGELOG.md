@@ -7,21 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [Unreleased]
+## [0.15.0] - 2026-12-12
 
 ### Changed
 
-- **The refusals of `dim`, `m`, `ef_construction` and `top_k` past their bounds, of a product quantized `dot` or `l1` space, of `quantized_with_raw` under `int8` and of an all-zero codebook, the warning of a filter on a field the index did not declare and the refusal of `create()` without `dim` state the rule each one enforces in shorter words.**
+- **The refusals of `dim`, `ef_construction` and `top_k` above their ceilings and of `m` below 2, of a product quantized `dot` or `l1` space, of `quantized_with_raw` under `int8`, of an all-zero codebook and of `create()` without `dim` state the rule each one enforces in shorter words, and the warning of a filter on a field the index did not declare states the cost of its walk without a figure.**
 
 - **The package summary and the first line of `NOTICE` say what the package is and what it covers.**
 
-- **The README introduces the package and its core usage**, being installation, a quick start, the distance metrics, creating an index, adding, searching and managing records, quantization, persistence, metadata filtering, sparse and hybrid search, and logging.
+- **The README introduces the package and its core usage**, being installation, a quick start, the distance metrics, creating an index, adding, searching and managing records, quantization, persistence, metadata filtering, sparse and hybrid search, and logging. It corrects the statements that did not match the code.
 
 ### Fixed
 
-- **An unrecognised or empty `ZEUSDB_LOG_TARGET` sends the engine's records to the default target in the format `ZEUSDB_LOG_FORMAT` names**, and the Python layer warns of a value it does not recognise where it writes its own warnings.
+- **An unrecognized or empty `ZEUSDB_LOG_TARGET` sends the engine's records to the default target in the format `ZEUSDB_LOG_FORMAT` names**, and the Python layer warns of a value it does not recognize where it writes its own warnings.
 
-- **A level name that `ZEUSDB_LOG_LEVEL` reads, such as `warning`, is that level in each piece of a filter that `init_logging()` and `init_file_logging()` take**, whatever its case and the space around it.
+- **A piece of a filter that `init_logging()` and `init_file_logging()` take, between its commas, that is a level name `ZEUSDB_LOG_LEVEL` reads, such as `warning`, is that level**, whatever its case and the space around it.
 
 - **A record that `add()` refuses for its sparse half before it inserts it takes no generated id**, and `errors` names it by its position where it carries no id of its own.
 
@@ -37,7 +37,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **A `journal_to()` refused at the largest generation creates nothing and attaches no journal.** It kept an empty `<target>.zdbjournal` attached, so every later change was refused, and into another directory it also left the target's folders and `<target>.zdblock`.
 
-- **A load while another handle holds the empty segment of a refused checkpoint opens the index**, with that segment counted in `journal_segments` and every change refused until a checkpoint succeeds, where it raised `RuntimeError`.
+- **A load while another handle holds the empty segment of a refused checkpoint without leave to delete it, as on Windows, opens the index**, with that segment counted in `journal_segments` and every change refused until a checkpoint succeeds, where it raised `RuntimeError`.
 
 - **The refusal of a metadata integer or key that Python cannot write as a string names where it sits**, and names such an integer by its count of bits.
 
@@ -49,11 +49,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **A load while another handle holds the active segment and lets others only read it opens the index**, with that segment counted in `journal_segments` and every change refused until a checkpoint succeeds, where it raised `RuntimeError`.
 
-- **`journal_to()` refuses a directory with a journal beside it that holds a segment, or a journal of an earlier release, and leaves the directory and that journal as they were.** Where its checkpoint committed it replaced such a directory and dropped that journal's records, and it emptied a journal of segments before that checkpoint, so a checkpoint that failed left the directory without them.
+- **`journal_to()` refuses a directory with a journal beside it that holds a segment, or a `<path>.zdbwal` journal, and leaves the directory and that journal as they were.** Where its checkpoint committed it replaced such a directory and dropped that journal's records, and it emptied a journal of segments before that checkpoint, so a checkpoint that failed left the directory without them.
 
 - **A sparse declaration refuses a key of its weighting that the weighting it names does not read**, naming the keys that weighting reads, where it took such a key and ignored it, so a misspelled parameter did not take effect and a parameter given to the dot weighting was dropped. A directory whose `config.json` records such a key opens as before.
 
-- **A sparse declaration refuses a value it cannot read as itself in words of its own, naming where it sits**, being an integer outside -2^63 to 2^63 - 1, a float that is not finite, or a value of a type it does not read. In `unlink`, `lazy_threshold_percent` and `weighting`, an integer Python cannot write is named by its count of bits. Where it named such a value there, it named it as a string, a floating point value or a variant it does not know, and `unlink` took a `UserString` holding `eager` by its text.
+- **A sparse declaration refuses a value it cannot read as itself in words of its own, naming where it sits**, being an integer outside -2^63 to 2^63 - 1, a float that is not finite, or a value of a type it does not read. In `unlink`, `lazy_threshold_percent` and `weighting`, an integer Python cannot write is named by its count of bits. Where it named such a value there, it named it as a string, a floating point value or a variant it does not know, and `unlink` and `weighting` took a value of another type by its text, such as a `UserString` holding `eager` or `bm25`.
 
 - **A sparse declaration reads a `str` value holding a lone surrogate in `unlink`, `lazy_threshold_percent` or `weighting` by its own characters**, with what UTF-8 cannot encode replaced, where a `str` of a class whose text is not its own characters was read by that text. A key of the declaration itself holding one is refused with `ValueError` as a key that is not a field, where it was refused with `TypeError` as not a string.
 
@@ -65,9 +65,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **`get_stats()` prices the sparse space's table from a dimension to its list and the text dictionary's table at the buckets each holds, and a product quantized codebook with the headers of its vectors**, so `sparse_memory_mb`, `dictionary_memory_mb`, `codebook_memory_mb` and `total_memory_mb` read what those structures ask for, where each read less, and so does `memory_mb` in `get_quantization_info()`.
 
-- **The built-in tokenizer lowercases a term holding a titlecase letter, such as `ǅ`, and no uppercase letter**, as it lowercases every other term. A load reads such a term that a saved text space holds as its lowercase form, so a query for it finds those records in any case.
-
-- **A load that opens an index read only because its sparse space's name leads outside the directory says so**, and says that every change, checkpoint, save, journal and backup is refused, where its warning said that the process could not write the directory and that a save into another directory would copy it.
+- **The built-in tokenizer lowercases a term holding a titlecase letter, such as `ǅ`, and no uppercase letter**, as it lowercases every other term. A load reads such a term that a saved text space of the built-in tokenizer holds as its lowercase form, so a query for it finds those records in any case.
 
 - **A load that rebuilds a 5.0.0 directory's graph from the rows its dump holds names the dump as the file a vector past the bound sits in**, where it named `vectors.bin`, which such a directory does not hold.
 
@@ -75,7 +73,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **The warning that an `int8` index's declared size never reaches its `training_size` names the caller's `create()` line**, where it named a line inside the package.
 
-- **A JSON record of the Python layer carries the fields a call adds and no other attribute of the log record**, where from Python 3.12 every record carried `taskName`.
+- **A JSON record of the Python layer carries its own keys and the fields a call adds, and no other attribute of the log record**, where from Python 3.12 every record carried `taskName`.
 
 - **`search()` reads a two dimensional `float32` or `float64` batch in the byte order that is not the machine's from its buffer**, and refuses one of the wrong width in the words it gives one in the machine's byte order.
 
@@ -83,11 +81,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **The `search_complete` record counts the hits of every page of a batch in `results_count`**, where it counted the pages.
 
-- **An `add()` writes lines at `info` in the human format that do not grow with the count of records it inserts**, being the enter and exit lines of its own span, its operation records and those of a training it starts, where it also wrote an enter and an exit line for each record. A training enters one span, `run_training`, and the JSON records of a training carry it in `span` and `spans` in place of `maybe_trigger_training`.
+- **An `add()` writes lines at `info` in the human format that do not grow with the count of records it inserts**, being the enter and exit lines of its own span, its operation records and those of a training it starts, where it also wrote an enter and an exit line for each record. A training enters the span `run_training` once, with `fit_training` and `install_training` inside it, and the JSON records of a training carry `run_training` in `span` or `spans` where they carried `maybe_trigger_training`.
 
 - **The docstring of `create()` says that a `pq` configuration raises `ValueError` under `dot` or `l1`**, where it said that the README records measurements of those spaces, which it does not.
 
-- **A `create()` that raises gives no warning, and one that builds the index gives its warnings once it is built**, at the caller's line, where a call refused for its space or its sparse declaration also warned of the memory, the training or the neighbor selection of the index it did not make.
+- **A `create()` that raises gives no warning, and one that builds the index gives its warnings once it is built**, at the caller's line, where a call the engine refused also gave the warnings of the index it did not make.
 
 - **`examples/README.md` and `examples/03_quantization_tradeoff.py` name only what the package README holds, and the example states what each storage mode keeps and how the rerank fetch grows.**
 
