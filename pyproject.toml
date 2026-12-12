@@ -1,6 +1,6 @@
 [project]
 name = "zeusdb-vector-database"
-version = "0.15.0"
+version = "0.15.1"
 description = "A vector database for Python, with approximate nearest neighbor search, metadata filtering, sparse and hybrid search, quantization and persistence."
 readme = "README.md"
 authors = [
@@ -50,10 +50,12 @@ manifest-path = "bindings/python/Cargo.toml"
 # a separate name and does not have to match.
 module-name = "zeusdb_vector_database._engine"
 bindings = "pyo3" # <-- explicitly state to maturin that it's a PyO3 project
+# LICENSE, NOTICE and README.md go into the source distribution alone, since a
+# file the wheel holds outside the package installs at the root of site-packages.
 include = [
-    "LICENSE",
-    "NOTICE",
-    "README.md",
+    { path = "LICENSE", format = "sdist" },
+    { path = "NOTICE", format = "sdist" },
+    { path = "README.md", format = "sdist" },
     "src/**",
 ]
 
