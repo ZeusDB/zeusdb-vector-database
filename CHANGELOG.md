@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.15.1] - 2026-12-13
+
+### Fixed
+
+- **A wheel installs the package and its `dist-info` folder alone**, where it also installed `LICENSE`, `NOTICE` and `README.md` at the root of `site-packages`. The `dist-info` folder carries `LICENSE` and `NOTICE`, and the source distribution carries all three.
+
 ## [0.15.0] - 2026-12-12
 
 ### Changed
