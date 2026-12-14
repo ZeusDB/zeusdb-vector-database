@@ -1,7 +1,14 @@
-"""List the libraries each wheel bundles, for the audit job in publish-pypi.yml.
+"""List what each wheel holds at its root and the libraries it bundles, for the
+audit job in publish-pypi.yml.
 
-For every wheel it prints the files in the wheel's .libs or .dylibs folder,
-and for every ELF file in the wheel the libraries it needs and its run path.
+For every wheel it prints the entries at the wheel's root, the files in the
+wheel's .libs or .dylibs folder, and for every ELF file in the wheel the
+libraries it needs and its run path.
+
+A wheel fails here when it holds anything at its root other than the
+package's folder, its dist-info folder and its .libs folder, each named from
+the wheel's file name.
+
 maturin copies each library a musllinux extension needs, other than musl's
 libc.so, into the wheel's .libs folder and points the extension at the copy.
 A musllinux wheel therefore fails here when it bundles no library, or when an
@@ -29,6 +36,13 @@ def platform_tags(wheel):
     return name.removesuffix(".whl").split("-")[-1].split(".")
 
 
+def root_folders(wheel):
+    """The folders a wheel may hold at its root, named from its file name."""
+    name = wheel.replace("\\", "/").rsplit("/", 1)[-1]
+    distribution, version = name.split("-")[:2]
+    return f"{distribution}/", f"{distribution}-{version}.dist-info/", f"{distribution}.libs/"
+
+
 def dynamic_entries(data):
     """The needed libraries and the run path of one ELF file."""
     needed, run_path = [], []
@@ -48,11 +62,20 @@ def dynamic_entries(data):
 
 
 def check(wheel):
-    """Print one wheel's libraries and return what is wrong with them."""
+    """Print what one wheel holds and return what is wrong with it."""
     errors = []
     musllinux = any(tag.startswith("musllinux_") for tag in platform_tags(wheel))
+    allowed = root_folders(wheel)
     print(wheel)
     with zipfile.ZipFile(wheel) as archive:
+        # The first component of every entry's name, ending in a slash where
+        # the entry lies in a folder, so a file at the root never passes for a
+        # folder of the same name.
+        roots = sorted({"".join(name.partition("/")[:2]) for name in archive.namelist()})
+        print(f"  holds {', '.join(roots)} at its root")
+        for root in roots:
+            if root not in allowed:
+                errors.append(f"its root holds {root}, which is none of {', '.join(allowed)}")
         names = [name for name in archive.namelist() if not name.endswith("/")]
         bundled = sorted(
             name for name in names if name.split("/", 1)[0].endswith((".libs", ".dylibs"))

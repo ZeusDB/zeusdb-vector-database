@@ -56,10 +56,13 @@
 # artifact store altering a file and a file added after the builds.
 #
 # The audit job checks all six wheels against the stable ABI. It also lists
-# the libraries each wheel bundles, and fails a musllinux wheel that does not
+# what each wheel holds at its root and the libraries it bundles. It fails a
+# wheel that holds anything at its root other than the package's folder, its
+# dist-info folder and its .libs folder, and a musllinux wheel that does not
 # carry the libraries its extension needs beyond musl's libc. The publish job
 # needs it and a dispatch runs it, so a wheel that reaches outside the limited
-# API, or a musllinux wheel without its libraries, fails every run.
+# API or holds anything else at its root, or a musllinux wheel without its
+# libraries, fails every run.
 #
 # Four suite jobs, linux-suite, musllinux-suite, windows-suite and
 # macos-suite, run the Python suite on every wheel before anything can be
@@ -804,9 +807,11 @@ jobs:
           uv venv "$RUNNER_TEMP/abi3audit" --python "$NEWEST_CPYTHON_LINUX"
           uv pip install --python "$RUNNER_TEMP/abi3audit" --require-hashes --only-binary :all: --no-deps -r .github/requirements/abi3audit.txt
       - name: List the libraries each wheel bundles
-        # .github/scripts/wheel_libraries.py prints each wheel's bundled
-        # libraries and the needed libraries and run path of each ELF file. It
-        # fails a musllinux wheel that bundles no library, or that needs a
+        # .github/scripts/wheel_libraries.py prints the entries at each wheel's
+        # root, its bundled libraries, and the needed libraries and run path of
+        # each ELF file. It fails a wheel that holds anything at its root other
+        # than the package's folder, its dist-info folder and its .libs folder,
+        # and a musllinux wheel that bundles no library, or that needs a
         # library other than musl's libc.so which the wheel does not carry.
         run: '"$RUNNER_TEMP/abi3audit/bin/python" .github/scripts/wheel_libraries.py dist/*.whl'
       - name: Audit every wheel against the stable ABI
