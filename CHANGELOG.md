@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+
+### Internal
+
+- **The release workflow fails a wheel that holds anything at its root other than the package, its `dist-info` folder and its `.libs` folder.**
+
 ## [0.15.1] - 2026-12-13
 
 ### Fixed
