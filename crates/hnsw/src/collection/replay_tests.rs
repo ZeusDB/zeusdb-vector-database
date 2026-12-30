@@ -24,6 +24,7 @@ use zeusdb_vector_core::{
 use zeusdb_vector_sparse::{SparseConfig, Weighting};
 use zeusdb_vector_text::{SimpleTokenizer, Tokenizer};
 
+use super::journal_support::LoweredPayload;
 use super::{Collection, Declaration, OperationSink, ParsedRecord, SparseHalf, StorageMode};
 use crate::RerankCalibration;
 
@@ -499,9 +500,10 @@ impl Run {
 /// removal ahead of the inserts that replace what it removed and in the same
 /// call, every insert of a segment handed over and committed before any of
 /// it is installed, a segment being the whole call except where an insert
-/// whose install may replace the graph ends one, and the training's record
-/// between the insert that filled the set and the one after it, so that the
-/// levels the records carry are the ones the graph installed at.
+/// whose install may replace the graph ends one or a removal reaches the
+/// ceiling on a record, and the training's record between the insert that
+/// filled the set and the one after it, so that the levels the records carry
+/// are the ones the graph installed at.
 #[test]
 fn the_seam_hands_records_over_in_the_order_the_mutations_ran() {
     let vectors = clustered(20, 4, 0x22f0_c165);
@@ -680,6 +682,63 @@ fn the_seam_hands_records_over_in_the_order_the_mutations_ran() {
     }
     quantized.rebuild_with_quantization().unwrap();
     assert_eq!(recording.kinds().last(), Some(&RebuildQuantized));
+}
+
+/// An overwrite whose removal would pass the ceiling on a record goes in by
+/// segments, each with a removal within the ceiling, the inserts of the
+/// records it replaces and a commit, and a replay of them reaches the same
+/// graph. A collection with no sink takes the same call as one segment.
+#[test]
+fn an_overwrite_past_the_ceiling_goes_in_by_segments_and_replays_to_the_same_graph() {
+    let vectors = unit(clustered(200, 8, 0x38c1_6b05));
+    let collection = || {
+        let declaration =
+            Declaration::validate(8, "cosine", 8, 60, 500, vec!["cat".to_string()]).unwrap();
+        let collection = Collection::build(declaration, None);
+        add(&collection, (0..60).map(|i| record(i, &vectors)).collect());
+        collection
+    };
+    // Fifty held records under ids of three bytes. The removal of twenty takes
+    // 144 bytes, and an insert takes 82 or 83.
+    let replacing = || {
+        let new = |i: usize| ParsedRecord {
+            vector: vectors[i + 100].clone(),
+            ..record(i, &vectors)
+        };
+        (10..60).map(new).collect()
+    };
+    let mut run = Run::new(collection());
+    run.checkpoint();
+    let commits = run.recording.commits();
+    let (plain, lowered) = (collection(), collection());
+    overwrite(&plain, replacing());
+    {
+        let _lowered = LoweredPayload::to(150);
+        overwrite(&run.original, replacing());
+        overwrite(&lowered, replacing());
+    }
+
+    use OperationKind::*;
+    let segment = |inserts: usize| [vec![Remove], vec![Insert; inserts]].concat();
+    assert_eq!(
+        run.recording.kinds(),
+        [segment(20), segment(20), segment(10)].concat()
+    );
+    assert_eq!(run.recording.commits(), commits + 3);
+    let queries = Queries {
+        dense: vectors[195].clone(),
+        text: None,
+        sparse: None,
+    };
+    run.prove(&queries, None);
+    let taken = |collection: &Collection, name: &str| {
+        Snapshot::take(collection, &run.dir.sub(name), &queries)
+    };
+    let plain = taken(&plain, "plain.zdb");
+    assert_eq!(
+        plain.diff(&taken(&lowered, "lowered.zdb")),
+        Vec::<&str>::new()
+    );
 }
 
 trait WithId {

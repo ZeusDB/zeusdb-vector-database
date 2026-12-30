@@ -26,6 +26,8 @@ import numpy as np
 import pytest
 from zeusdb_vector_database import VectorDatabase
 
+from helpers import ends_in_full
+
 DIM = 32
 SIZE = 3000
 SEED = 89487436
@@ -463,7 +465,7 @@ assert idx.expected_size == 90
         "ZEUSDB_LOG_TARGET": "file",
         "ZEUSDB_LOG_FILE": str(log_file),
     })
-    subprocess.run([sys.executable, "-c", code], env=env, check=True,
+    subprocess.run([sys.executable, "-c", ends_in_full(code)], env=env, check=True,
                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
     text = log_file.read_text(encoding="utf-8", errors="ignore")
@@ -514,7 +516,7 @@ held.add({{'vectors': rng.random((1, 8)).astype('float32').tolist()}})
     try:
         if os.access(lock, os.W_OK):
             pytest.skip("this process writes through a read-only permission")
-        done = subprocess.run([sys.executable, "-c", code], env=env,
+        done = subprocess.run([sys.executable, "-c", ends_in_full(code)], env=env,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     finally:
         os.chmod(lock, stat.S_IREAD | stat.S_IWRITE)

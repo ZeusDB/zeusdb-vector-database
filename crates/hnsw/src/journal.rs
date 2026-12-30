@@ -37,12 +37,16 @@
 //! collection id both belong to, and the sequence the checkpoint holds, and
 //! every segment's header names the collection and the checkpoint its
 //! records follow. A segment naming another collection is refused. A segment
-//! naming another checkpoint is stale where the directory holds every record
-//! it holds, and refused where it holds a record above the directory's
-//! sequence, since it then belongs to another history of the collection. A
+//! naming another checkpoint is stale where no record it holds is above the
+//! directory's sequence, and refused where it holds one that is, since it
+//! then belongs to another history of the collection. A
 //! directory whose manifest names a journal that is not beside it is refused
 //! by name, which is the copied-without-its-sibling case, unless the caller
-//! asks for the checkpoint alone.
+//! asks for the checkpoint alone. So is one whose journal holds no segment
+//! where a save or a load had written one there. Where nothing shows that one
+//! was written, the load opens the checkpoint and notes it as
+//! [`Note::JournalEmpty`]. A load notes every other state of a journal in
+//! which the collection may miss a change; see [`Note`].
 //!
 //! # What a checkpoint does
 //!
@@ -55,8 +59,17 @@
 //! naming the directory just committed, and every segment that directory
 //! holds is deleted where the system allows. A crash anywhere in that
 //! leaves either the previous directory with segments that replay onto it,
-//! or the new directory with segments it holds every record of, which the
-//! next load deletes.
+//! or the new directory with segments it holds every record of.
+//!
+//! # What a load does with a file it does not replay
+//!
+//! A load deletes such a file only where it ends at its header. Any other
+//! goes whole into the journal's quarantine: a segment into
+//! `<snapshot>-aside`, for the checkpoint the last of them names, and a
+//! journal of format version 1 into `zdbwal-aside`. The load writes a log
+//! record that names the folder, and notes the move as
+//! [`Note::SegmentsAside`] or [`Note::LegacyJournalAside`] where a save or
+//! an upgrade that stopped does not explain the files.
 //!
 //! # A commit that fails
 //!
@@ -145,7 +158,7 @@ use tracing::{info, warn};
 use zeusdb_vector_core::{
     read_legacy_journal, AbortReason, CommitMode, Error, FsStorage, JournalDamage, JournalWriter,
     LegacyContents, LockFailure, LockGuard, LockMode, Locked, OperationKind, SegmentBase, Storage,
-    Withdrawal,
+    Withdrawal, LEGACY_HEADER_BYTES,
 };
 
 use crate::collection::OperationSink;
@@ -499,11 +512,11 @@ impl JournalSink {
         self.writer.sync_handle()
     }
 
-    /// Delete the stale segments a resumed journal holds, which the
-    /// directory's checkpoint holds every record of, and return a failed
-    /// sync of the journal's directory after it.
-    pub fn remove_stale(&mut self) -> Result<(), Error> {
-        self.writer.remove_stale()
+    /// Move the stale segments a resumed journal holds into its quarantine,
+    /// and give the folder that took one; see
+    /// [`JournalWriter::set_stale_aside`].
+    pub fn set_stale_aside(&mut self) -> Result<Option<String>, Error> {
+        self.writer.set_stale_aside()
     }
 
     /// The writer as a test that has to reach the fork check without forking
@@ -605,6 +618,10 @@ impl OperationSink for JournalSink {
 
     fn sequence_reached(&self) -> u64 {
         self.writer.sequence_reached()
+    }
+
+    fn end_load(&mut self) -> Result<(), Error> {
+        self.writer.delete_passed_over()
     }
 
     /// The roll waits for a sync the interval policy's thread has begun to
@@ -948,6 +965,60 @@ pub enum Note {
     /// where the load would have written it, and which makes the collection
     /// read only.
     ReadOnlySpaceName(String),
+    /// The journal's directory, by path, which held no segment, where
+    /// nothing shows that a segment was written there.
+    JournalEmpty(String),
+    /// The journal's last segment, by path, which holds no whole header. The
+    /// load replays nothing from it.
+    SegmentCut(String),
+    /// The journal's last segment, by path, which is full and has none after
+    /// it, where the journal's directory changed after that segment.
+    SegmentFull(String),
+    /// The journal's directory, by path, which held only segments of an
+    /// earlier save, where a save that stopped before it started the next
+    /// segment does not explain it.
+    JournalEarlier(String),
+    /// The journal's directory, by path, whose segments of another save the
+    /// load moved into `folder`, where a save that stopped or failed before it
+    /// deleted them does not explain them. `snapshot` is the one the last of
+    /// them follows.
+    SegmentsAside {
+        journal: String,
+        folder: String,
+        snapshot: u128,
+    },
+    /// The journal's directory, by path, whose last segment follows a later
+    /// save than the one the directory is and holds no record. `kept` is the
+    /// last sequence that the collection holds, and `later` that of the later
+    /// save.
+    JournalLater {
+        journal: String,
+        kept: u64,
+        later: u64,
+    },
+    /// What a repair that stopped before it finished found and set aside, as
+    /// its report has it, and whether the load was asked to repair.
+    RepairStopped {
+        damage: Damage,
+        repair: Repair,
+        repairing: bool,
+    },
+    /// The journal beside a directory whose manifest names none, by path,
+    /// which holds a segment or is one of format version 1. The load left it
+    /// unread.
+    JournalBeside(String),
+    /// A journal of format version 1, by path, beside a directory whose
+    /// journal is a directory of segments. Nothing shows that the directory
+    /// holds every record in it, and the load left it as it was.
+    LegacyJournalLeft(String),
+    /// The same, which the load moved into a folder of the journal's
+    /// quarantine, by the paths of the file and the folder.
+    LegacyJournalAside(String, String),
+    /// A journal's directory, by path, which holds a segment beside a directory
+    /// below format 5.0.0, whose own journal is one of format version 1. It
+    /// belongs to another directory, and the load, which opened read only, left
+    /// it unread.
+    SegmentsBeside(String),
 }
 
 /// What a repair set aside.
@@ -1050,9 +1121,11 @@ pub struct Recovery {
     /// load would have written it.
     pub read_only: Option<String>,
     /// What the load records about the directory beyond these counts, in
-    /// the order it met each: the values it replaced, then the features, the
-    /// generation, the value past the bound or the sparse space's name that
-    /// make the collection read only. Read through [`Recovery::replaced`],
+    /// the order it met each: the values it replaced, then each state of a
+    /// journal in which the collection may miss a change, then the features,
+    /// the generation, the value past the bound or the sparse space's name
+    /// that make the collection read only. Read through
+    /// [`Recovery::replaced`], [`Recovery::journal_warnings`],
     /// [`Recovery::read_only_features`], [`Recovery::read_only_generation`],
     /// [`Recovery::read_only_bound`] and [`Recovery::read_only_space_name`].
     pub notes: Vec<Note>,
@@ -1062,6 +1135,21 @@ pub struct Recovery {
 }
 
 impl Recovery {
+    /// Move the journal of format version 1 beside the directory aside; see
+    /// [`set_legacy_aside`]. A note that the load left it becomes one that
+    /// names the folder it is in.
+    pub(crate) fn set_legacy_aside(&mut self, storage: &dyn Storage) -> Result<(), Error> {
+        let Some(folder) = set_legacy_aside(storage)? else {
+            return Ok(());
+        };
+        for note in &mut self.notes {
+            if let Note::LegacyJournalLeft(journal) = note {
+                *note = Note::LegacyJournalAside(std::mem::take(journal), folder.clone());
+            }
+        }
+        Ok(())
+    }
+
     /// A directory with no journal, which is every directory saved by a
     /// collection holding none.
     pub(crate) fn unjournaled(
@@ -1165,6 +1253,7 @@ impl Recovery {
             self.report_read_only(directory);
             return;
         }
+        self.report_journal(directory);
         if let Some(damage) = self.damage.as_ref().filter(|d| d.kind == "torn_tail") {
             info!(target: LOG_TARGET, operation = "recover_torn_tail",
                 directory = directory,
@@ -1192,9 +1281,9 @@ impl Recovery {
                     records_discarded = repair.records_discarded,
                     bytes_discarded = repair.bytes_discarded,
                     quarantine = %quarantine,
-                    "The journal was damaged and was repaired: every record before the damaged \
-                     call was kept, and that call and every record after it were set aside in the \
-                     quarantine folder"
+                    "The journal was damaged and was repaired: every record that the journal held \
+                     before the damaged call was kept, and that call and every record after it \
+                     were set aside in the quarantine folder"
                 );
             } else {
                 warn!(target: LOG_TARGET, operation = "load_repair",
@@ -1254,6 +1343,97 @@ impl Recovery {
             segments = self.segments,
             "Recovery complete"
         );
+    }
+
+    /// The records the notes of a journaled directory write, at `warn`.
+    fn report_journal(&self, directory: &str) {
+        for note in &self.notes {
+            match note {
+                Note::JournalEmpty(journal) => {
+                    warn!(target: LOG_TARGET, operation = "load_journal_empty",
+                        directory = directory,
+                        journal = journal.as_str(),
+                        "The journal beside the directory holds no segment; the load replayed \
+                         nothing"
+                    );
+                }
+                Note::SegmentCut(segment) => {
+                    warn!(target: LOG_TARGET, operation = "load_segment_cut",
+                        directory = directory,
+                        segment = segment.as_str(),
+                        "The journal's last segment holds no whole header; the load replayed \
+                         nothing from it"
+                    );
+                }
+                Note::SegmentFull(segment) => {
+                    warn!(target: LOG_TARGET, operation = "load_segment_full",
+                        directory = directory,
+                        segment = segment.as_str(),
+                        "The journal's last segment is full and no other follows it; the load \
+                         replayed every change through it"
+                    );
+                }
+                Note::JournalEarlier(journal) => {
+                    warn!(target: LOG_TARGET, operation = "load_journal_earlier",
+                        directory = directory,
+                        journal = journal.as_str(),
+                        "The journal beside the directory holds only segments of an earlier save; \
+                         the load replayed nothing"
+                    );
+                }
+                Note::JournalLater {
+                    journal,
+                    kept,
+                    later,
+                } if *kept == self.checkpoint_sequence => {
+                    warn!(target: LOG_TARGET, operation = "load_journal_later",
+                        directory = directory,
+                        journal = journal.as_str(),
+                        checkpoint_sequence = self.checkpoint_sequence,
+                        later_sequence = later,
+                        "The journal beside the directory follows a later save; the load replayed \
+                         nothing"
+                    );
+                }
+                Note::RepairStopped { repair, .. } if !self.took_up(repair) => {
+                    let folder = repair.quarantine.as_deref().unwrap_or(Path::new(""));
+                    warn!(target: LOG_TARGET, operation = "load_repair_unfinished",
+                        directory = directory,
+                        kept_through = repair.kept_through,
+                        records_discarded = repair.records_discarded,
+                        quarantine = %folder.display(),
+                        "A repair of the journal stopped before it finished; what it set aside is \
+                         in the quarantine folder"
+                    );
+                }
+                Note::LegacyJournalLeft(journal) => {
+                    warn!(target: LOG_TARGET, operation = "journal_legacy_left",
+                        directory = directory,
+                        journal = journal.as_str(),
+                        "A journal of format version 1 sits beside a directory whose journal is a \
+                         directory of segments, and nothing on the disk shows that the directory \
+                         holds every record in it; it was left where it is"
+                    );
+                }
+                Note::SegmentsBeside(journal) => {
+                    warn!(target: LOG_TARGET, operation = "load_segments_left",
+                        directory = directory,
+                        journal = journal.as_str(),
+                        "A journal of another directory sits beside a directory below format \
+                         5.0.0; the load, which opened read only, left it unread"
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Whether this load's own repair goes on in the folder that `stopped`
+    /// left, so that its own report names that folder.
+    fn took_up(&self, stopped: &Repair) -> bool {
+        self.repair
+            .as_ref()
+            .is_some_and(|repair| repair.quarantine == stopped.quarantine)
     }
 
     /// The record a load opened read only writes, at `warn`.
@@ -1349,6 +1529,134 @@ impl Recovery {
         ))
     }
 
+    /// What a caller who loaded the directory is told for each state of a
+    /// journal in which the index may miss a change, being the warnings the
+    /// binding raises beside any other the load gives. Each says what the
+    /// index holds, where nothing is missing, and what to do otherwise.
+    pub fn journal_warnings(&self, directory: &str) -> Vec<String> {
+        self.notes
+            .iter()
+            .filter_map(|note| match note {
+                Note::JournalEmpty(journal) => Some(format!(
+                    "The journal of the directory {directory} at {journal} holds no segment, so \
+                     the index holds what the last save wrote. If journal_to() or an upgrade \
+                     stopped before it wrote the first segment, nothing is missing. If a segment \
+                     file was removed, drop this index, put the file back over any of the same \
+                     name, and load the directory again."
+                )),
+                Note::SegmentCut(segment) => Some(format!(
+                    "The journal of the directory {directory} ends in a segment with no whole \
+                     header, {segment}, so the index holds every change before that segment and \
+                     none from it. If a process stopped while it wrote the header, nothing is \
+                     missing. If the file was emptied or cut short, drop this index, put the file \
+                     back over any of the same name, and load the directory again."
+                )),
+                Note::SegmentFull(segment) => Some(format!(
+                    "The journal of the directory {directory} ends in a full segment, {segment}, \
+                     and no other follows it, so the index holds every change through that \
+                     segment. If a call stopped or failed while it started the next one, nothing \
+                     is missing. If a segment file was removed, drop this index before you \
+                     change it, put the file back, and load the directory again."
+                )),
+                Note::JournalEarlier(journal) => Some(format!(
+                    "The journal of the directory {directory} at {journal} holds only segments of \
+                     an earlier save, so the index holds what the last save wrote. If a save \
+                     stopped before it started the next segment, nothing is missing. The same is \
+                     true if a load of an earlier copy at this path warned of a later save and \
+                     you did not change that copy. If segment files were removed or replaced, \
+                     drop this index, put them back over any of the same name, and load the \
+                     directory again."
+                )),
+                Note::SegmentsAside {
+                    journal,
+                    folder,
+                    snapshot,
+                } => Some(format!(
+                    "The journal of the directory {directory} at {journal} held segment files of \
+                     another save, and nothing on the disk shows that the directory holds every \
+                     change in them. They are in {folder} now, and this load replayed nothing \
+                     from them. If a save stopped or failed before it deleted those files, or the \
+                     system did not let it delete them, nothing is missing, and you can delete \
+                     that folder. If segment files of this journal were removed or replaced, drop \
+                     this index, put them back over any of the same name, and load the directory \
+                     again. To get the changes in that folder, find the directory whose \
+                     manifest.json has \"snapshot\": \"{}\", put it at another path, move the \
+                     files into a folder beside it with the same name and .zdbjournal at the end, \
+                     and load that path.",
+                    id_hex(*snapshot)
+                )),
+                Note::JournalLater {
+                    journal,
+                    kept,
+                    later,
+                } => Some(format!(
+                    "The directory {directory} holds the changes up to sequence {kept}, and so does \
+                     the index. Its journal at {journal} follows a later save, at sequence \
+                     {later}, and holds none of the changes between the two. If you put an \
+                     earlier copy of the directory back on purpose, nothing else is missing. \
+                     Otherwise drop this index, put the directory of that later save back, and \
+                     load it again."
+                )),
+                Note::RepairStopped {
+                    damage,
+                    repair,
+                    repairing,
+                } if !self.took_up(repair) => {
+                    let folder = repair.quarantine.as_ref()?.display();
+                    Some(format!(
+                        "{} set aside in {folder} by a repair that stopped before it finished. {}",
+                        repair_words(directory, damage, repair),
+                        if self.read_only.is_some() {
+                            "load(repair=True) finishes that repair once the directory no \
+                             longer opens read only."
+                        } else if *repairing {
+                            "This load finished that repair."
+                        } else {
+                            "load(repair=True) finishes that repair."
+                        }
+                    ))
+                }
+                Note::JournalBeside(journal) => Some(format!(
+                    "The directory {directory} was saved without a journal, and a journal sits \
+                     beside it at {journal}. The index holds what that save wrote and nothing \
+                     from the journal. If you do not need the journal's changes, move the journal \
+                     away, and this warning stops. Otherwise put back the directory that the \
+                     journal belongs to, and load that."
+                )),
+                Note::LegacyJournalLeft(journal) => Some(format!(
+                    "The directory {directory} has a second journal beside it at {journal}, in \
+                     the format of an earlier release, and nothing on the disk shows that the \
+                     directory holds every change in it. The index holds the changes of the \
+                     directory and of its own journal, and nothing that only that file holds. If \
+                     an upgrade of this directory stopped, or you do not need that file, move it \
+                     away, and this warning stops. Otherwise drop this index, move this directory \
+                     and its own journal away, put back the directory that the file belongs to, \
+                     and load that."
+                )),
+                Note::LegacyJournalAside(journal, folder) => Some(format!(
+                    "The directory {directory} had a journal in the format of an earlier release \
+                     beside it at {journal}, and nothing on the disk shows that the directory \
+                     holds every change in it. The file is in {folder} now, and the index holds \
+                     nothing that only that file holds. If an upgrade of this directory stopped, \
+                     or could not delete the file, nothing is missing, and you can delete that \
+                     folder. To get the changes in the file, put the directory that it belongs to \
+                     at another path, move the file beside it under the same name with .zdbwal at \
+                     the end, and load that path."
+                )),
+                Note::SegmentsBeside(journal) => Some(format!(
+                    "The directory {directory} is at format {}, and the journal beside it at \
+                     {journal} belongs to another directory that was at that path. The index \
+                     holds the changes of the directory and of its own journal, and none of the \
+                     others. If you do not need the others, move that journal away, and this \
+                     warning stops. Otherwise put back the directory that the journal belongs \
+                     to, and load that.",
+                    self.format_version
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// What a caller who loaded the directory is told where the collection
     /// came back read only, being the warning the binding raises. A repair
     /// says it in [`Recovery::repair_warning`] instead.
@@ -1421,74 +1729,92 @@ impl Recovery {
     /// write, it names that cause as well, and nothing was set aside.
     pub fn repair_warning(&self, directory: &str) -> Option<String> {
         let repair = self.repair.as_ref()?;
-        let damage = self.damage.as_ref()?;
-        let found = format!(
-            "The journal of the directory {} was damaged at byte {} of {} ({}, at record {}{}).",
-            directory,
-            damage.at,
-            damage.segment,
-            damage.kind.replace('_', " "),
-            damage.sequence,
-            damage
-                .detail
-                .as_deref()
-                .map_or_else(String::new, |detail| format!(": {detail}"))
-        );
-        let (kept, verb, done) = match repair.discarded_from {
-            Some(from) => (
-                format!(
-                    "Every record through {} was kept, and record {} and the {} records from it \
-                     on, {} bytes,",
-                    repair.kept_through, from, repair.records_discarded, repair.bytes_discarded
-                ),
-                "were",
-                "The journal was cut there and a checkpoint written.",
-            ),
-            None => (
-                format!(
-                    "Every record through {} was kept, and the segment {}, {} bytes, which is \
-                     named at or below the checkpoint's sequence and so holds no record past it,",
-                    repair.kept_through, damage.segment, repair.bytes_discarded
-                ),
-                "was",
-                "The segment was removed from the journal and a checkpoint written.",
-            ),
-        };
+        let words = repair_words(directory, self.damage.as_ref()?, repair);
         Some(match (&repair.quarantine, &self.read_only) {
             (Some(folder), _) => format!(
-                "{found} {kept} {verb} set aside in {}. {done}",
-                folder.display()
+                "{words} set aside in {}. {}",
+                folder.display(),
+                if repair.discarded_from.is_some() {
+                    "The journal was cut there and a checkpoint written."
+                } else {
+                    "The segment was removed from the journal and a checkpoint written."
+                }
             ),
             (None, Some(reason))
                 if self.read_only_generation().is_some() || self.read_only_bound() =>
             {
                 format!(
-                    "{found} {kept} {verb} left out of the replay. The directory was opened read \
+                    "{words} left out of the replay. The directory was opened read \
                      only. {} Nothing on the medium changed, and every change, checkpoint and \
                      save is refused.",
                     reason
                 )
             }
             (None, Some(reason)) if self.read_only_space_name().is_some() => format!(
-                "{found} {kept} {verb} left out of the replay. The directory was opened read \
+                "{words} left out of the replay. The directory was opened read \
                  only. {} Nothing on the medium changed, and every change, checkpoint, save, \
                  journal and backup is refused.",
                 reason
             ),
             (None, Some(reason)) if !self.read_only_features().is_empty() => format!(
-                "{found} {kept} {verb} left out of the replay. The directory was opened read \
+                "{words} left out of the replay. The directory was opened read \
                  only, since {}. Nothing on the medium changed, and every change, save, \
                  checkpoint, journal and backup is refused.",
                 reason
             ),
             (None, reason) => format!(
-                "{found} {kept} {verb} left out of the replay. The directory was opened read \
+                "{words} left out of the replay. The directory was opened read \
                  only, since this process cannot write it: {}. Nothing on the medium changed, \
                  every change to the collection is refused, and a save into another directory \
                  copies what was kept.",
                 reason.as_deref().unwrap_or("the medium refused the write")
             ),
         })
+    }
+}
+
+/// The damage a repair found, what it kept and what it set aside, as a caller
+/// reads them, up to the verb that says where the last went.
+fn repair_words(directory: &str, damage: &Damage, repair: &Repair) -> String {
+    let found = format!(
+        "The journal of the directory {} was damaged at byte {} of {} ({}, at record {}{}).",
+        directory,
+        damage.at,
+        damage.segment,
+        damage.kind.replace('_', " "),
+        damage.sequence,
+        damage
+            .detail
+            .as_deref()
+            .map_or_else(String::new, |detail| format!(": {detail}"))
+    );
+    match repair.discarded_from {
+        Some(from) => {
+            let kept = repair.kept_through;
+            // A repair cuts at the record after the last one it kept, but where
+            // no file of the journal holds the records before the cut.
+            let missing = if kept.saturating_add(1) < from {
+                format!(
+                    " No file of the journal holds the records from {} through {}.",
+                    kept + 1,
+                    from - 1
+                )
+            } else {
+                String::new()
+            };
+            let changes = repair.records_discarded;
+            format!(
+                "{found} Every journal record through {kept} was kept.{missing} Every one from \
+                 record {from} on, {} bytes with {changes} whole {}, was",
+                repair.bytes_discarded,
+                if changes == 1 { "change" } else { "changes" }
+            )
+        }
+        None => format!(
+            "{found} Every record through {} was kept, and the segment {}, {} bytes, which is \
+             named at or below the checkpoint's sequence and so holds no record past it, was",
+            repair.kept_through, damage.segment, repair.bytes_discarded
+        ),
     }
 }
 
@@ -1559,61 +1885,127 @@ pub(crate) fn check_legacy_contents(
     Ok(())
 }
 
-/// A journal of format version 1 left beside a directory that names a
-/// journal of segments, which an upgrade a crash interrupted leaves.
-///
-/// Deleted where it names the directory's collection, reads without a
-/// corrupt middle and holds no whole record above the directory's sequence,
-/// since the directory then holds every record it holds. Otherwise it is
-/// logged and left, and so is one the system will not delete. A deletion is
-/// made durable through [`Storage::sync_in_place`], and a failed sync there
-/// is returned.
-pub(crate) fn remove_covered_legacy(
+/// What a journal of format version 1 beside a directory that names a journal
+/// of segments holds, against the directory's sequence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LegacyJournal {
+    /// Nothing. No file is there, or one with no byte past the length of a
+    /// header, which does not name the directory's collection.
+    Nothing,
+    /// The header of the directory's collection alone.
+    Empty,
+    /// Records of the directory's collection that read without a corrupt
+    /// middle, the last whole one at this sequence, which is at or below the
+    /// directory's.
+    Within(u64),
+    /// Anything else.
+    Other,
+}
+
+/// What the journal of format version 1 beside the directory holds, where the
+/// directory's collection is `directory_id` and its sequence is `sequence`.
+pub(crate) fn legacy_beside(
     storage: &dyn Storage,
     directory_id: u128,
     sequence: u64,
-) -> Result<(), Error> {
+) -> LegacyJournal {
     if !storage.legacy_journal_exists() {
-        return Ok(());
+        return LegacyJournal::Nothing;
     }
     let path = storage.legacy_journal_path().display().to_string();
-    let covered = storage.read_legacy_journal().ok().is_some_and(|bytes| {
-        read_legacy_journal(&bytes, &path).is_ok_and(|contents| {
+    let Ok(bytes) = storage.read_legacy_journal() else {
+        return LegacyJournal::Other;
+    };
+    let ends_at_a_header = bytes.len() <= LEGACY_HEADER_BYTES;
+    let last = read_legacy_journal(&bytes, &path)
+        .ok()
+        .filter(|contents| {
             contents.header.collection_id == directory_id
                 && !matches!(contents.damage, Some(JournalDamage::Corrupt { .. }))
-                && contents
-                    .records
-                    .iter()
-                    .all(|record| record.sequence <= sequence)
         })
-    });
-    if !covered {
-        warn!(target: LOG_TARGET, operation = "journal_legacy_left",
-            journal = path.as_str(),
-            "A journal of format version 1 sits beside a directory whose journal is a directory \
-             of segments, and the directory does not hold every record in it; it was left where \
-             it is"
-        );
-        return Ok(());
+        .map(|contents| contents.next_sequence() - 1);
+    match last {
+        Some(_) if ends_at_a_header => LegacyJournal::Empty,
+        _ if ends_at_a_header => LegacyJournal::Nothing,
+        Some(last) if last <= sequence => LegacyJournal::Within(last),
+        _ => LegacyJournal::Other,
     }
+}
+
+/// Delete the journal of format version 1 beside a directory, which ends at
+/// its header. One the system will not delete is logged and left. A deletion
+/// is made durable through [`Storage::sync_in_place`], and a failed sync
+/// there is returned.
+pub(crate) fn remove_empty_legacy(storage: &dyn Storage) -> Result<(), Error> {
     match storage.remove_legacy_journal() {
         Ok(()) => {
             info!(target: LOG_TARGET, operation = "journal_legacy_removed",
-                journal = path.as_str(),
-                "A journal of format version 1 whose records the directory holds was deleted"
+                journal = %storage.legacy_journal_path().display(),
+                "A journal of format version 1 that holds no record was deleted"
             );
             sync_in_place(storage)
         }
         Err(error) => {
-            warn!(target: LOG_TARGET, operation = "journal_legacy_kept",
-                journal = path.as_str(),
-                error = %error,
-                "A journal of format version 1 whose records the directory holds could not be \
-                 deleted; the next load tries again"
-            );
+            legacy_kept(storage, &error);
             Ok(())
         }
     }
+}
+
+/// Move the journal of format version 1 beside a directory whole into a
+/// folder of its own in the quarantine of the directory's journal, and give
+/// the folder, by path. One that will not move is logged and left, with no
+/// folder given. A failed sync after the move is returned.
+pub(crate) fn set_legacy_aside(storage: &dyn Storage) -> Result<Option<String>, Error> {
+    let wal = storage.legacy_journal_path();
+    let name = wal.file_name().unwrap_or_default().to_string_lossy();
+    let journal = storage.journal_dir();
+    let quarantine = journal.quarantine();
+    let mut folder = "zdbwal-aside".to_string();
+    if quarantine.exists(&format!("{folder}/{name}")) {
+        let stamp = zeusdb_vector_core::Timestamp::now().to_compact();
+        folder = format!("{stamp}-{folder}");
+    }
+    let made = journal
+        .create_quarantine(&folder)
+        .and_then(|()| journal.sync_quarantine(&folder));
+    let moved = made.and_then(|()| {
+        warn!(target: LOG_TARGET, operation = "journal_legacy_set_aside",
+            journal = %wal.display(),
+            quarantine = %quarantine.locate(&folder),
+            "A journal of format version 1 sits beside the directory, and nothing on the disk \
+             shows that the directory holds every change in it; it goes whole into the quarantine \
+             folder. Where a save or an upgrade stopped before it deleted the file, nothing is \
+             missing and the folder can be deleted"
+        );
+        zeusdb_vector_core::kill_at(zeusdb_vector_core::KillPoint::AsideLegacyBeforeMove);
+        storage.set_legacy_journal_aside(&folder)
+    });
+    if let Err(error) = moved {
+        legacy_kept(storage, &error);
+        return Ok(None);
+    }
+    zeusdb_vector_core::kill_at(zeusdb_vector_core::KillPoint::AsideLegacyAfterMove);
+    journal
+        .sync_quarantine(&folder)
+        .map_err(|error| Error::JournalIoFailed {
+            path: journal.path().to_path_buf(),
+            what: "sync the quarantine of",
+            error: error.to_string(),
+        })?;
+    sync_in_place(storage)?;
+    Ok(Some(quarantine.locate(&folder)))
+}
+
+/// Log a journal of format version 1 that the system neither moved nor
+/// deleted.
+fn legacy_kept(storage: &dyn Storage, error: &std::io::Error) {
+    warn!(target: LOG_TARGET, operation = "journal_legacy_kept",
+        journal = %storage.legacy_journal_path().display(),
+        error = %error,
+        "A journal of format version 1 could not be moved into the quarantine folder or deleted; \
+         it stays where it is, and the next load tries again"
+    );
 }
 
 /// Make the directory `storage` keeps durable, its entries and its name,

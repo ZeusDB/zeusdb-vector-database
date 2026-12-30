@@ -9,7 +9,7 @@
 //! mapping.
 
 use super::HNSWIndex;
-use crate::conversion::python_object_to_value;
+use crate::conversion::{copy_of, integer_text, python_object_to_value, Real};
 use crate::tokenizer::tokenizer_from_python;
 use crate::PyEngineError;
 use pyo3::prelude::*;
@@ -56,16 +56,24 @@ const DEFAULT_SPARSE_NAME: &str = "sparse";
 /// mapping that holds a key its `type` does not read is refused by name; see
 /// [`refuse_unread_weighting_keys`].
 ///
+/// Before the parser reads a value, one of a type its field does not take is
+/// refused by [`refuse_other_types`], and a `lazy_threshold_percent` outside
+/// 0 to 100 by [`refuse_outside_percent`]. A load takes any threshold a
+/// directory records. An `unlink`, a weighting or a `type` the parser does
+/// not know is refused in the same form, by [`not_taken`].
+///
 /// `name` is the space's name, which is the directory its artefacts are
 /// saved under; it defaults to `sparse`, and the declaration holds it to one
 /// folder name every system holds. `tokenizer` is `"simple"` for the
 /// built-in tokenizer or a callable of the caller's own, and its presence
 /// is what declares the text layer. A value of `None` under any key is the
-/// key left out.
+/// key left out. The declaration, and a weighting given as a mapping, are read
+/// from copies, since reading a value can run code that changes them.
 fn declare_sparse(
     declaration: Declaration,
     sparse: &Bound<PyDict>,
 ) -> Result<Declaration, PyEngineError> {
+    let sparse = &copy_of(sparse)?;
     for key in sparse.keys() {
         let key = match key.extract::<String>() {
             Ok(key) => key,
@@ -114,18 +122,32 @@ fn declare_sparse(
     let mut fields = serde_json::Map::new();
     for key in SPARSE_CONFIG_KEYS {
         if let Some(value) = present(key)? {
+            let value = match (key, value.cast_into::<PyDict>()) {
+                ("weighting", Ok(mapping)) => copy_of(&mapping)?.into_any(),
+                (_, Ok(mapping)) => mapping.into_any(),
+                (_, Err(other)) => other.into_inner(),
+            };
+            let place = format!("sparse['{}']", key);
+            refuse_other_types(&place, key, &value)?;
+            if key == "lazy_threshold_percent" {
+                refuse_outside_percent(&value)?;
+            }
             if key == "weighting" {
                 if let Ok(weighting) = value.cast::<PyDict>() {
                     refuse_unread_weighting_keys(weighting)?;
+                    refuse_other_weighting_types(weighting)?;
                 }
             }
-            let mut value = python_object_to_value(&value, &[key])?;
-            if key == "weighting" {
-                if let Value::String(rule) = &value {
-                    value = json!({ "type": rule });
+            let mut read = python_object_to_value(&value, &[key])?;
+            if let Value::String(name) = &read {
+                if key == "weighting" {
+                    read = json!({ "type": name });
+                }
+                if serde_json::from_value::<SparseConfig>(json!({ key: read })).is_err() {
+                    return Err(not_taken(&place, key, &value.repr()?.to_string()).into());
                 }
             }
-            fields.insert(key.to_string(), value);
+            fields.insert(key.to_string(), read);
         }
     }
     // The one default the derive does not give. A text layer stores term
@@ -155,6 +177,82 @@ fn not_a_field(written: &str) -> PyErr {
     ))
 }
 
+/// The refusal of what the caller gave at `place`, where the field under
+/// `key` does not take it, `given` as the refusal names it.
+fn not_taken(place: &str, key: &str, given: &str) -> PyErr {
+    let takes = match key {
+        "unlink" => "'lazy', 'strand' or 'eager'",
+        "weighting" => "'dot', 'bm25' or a dict {'type': 'bm25', 'k1': 1.2, 'b': 0.75}",
+        "type" => "'dot' or 'bm25'",
+        "lazy_threshold_percent" => "an integer between 0 and 100",
+        _ => "a number",
+    };
+    PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+        "{} must be {}, got {}",
+        place, takes, given
+    ))
+}
+
+/// Refuse `value`, given at `place` under `key`, where it is of a type the
+/// field does not take.
+fn refuse_other_types(place: &str, key: &str, value: &Bound<PyAny>) -> PyResult<()> {
+    let is_name = value.is_instance_of::<PyString>();
+    let taken = match key {
+        "unlink" | "type" => is_name,
+        "weighting" => is_name || value.is_instance_of::<PyDict>(),
+        "lazy_threshold_percent" => is_integer(value),
+        _ => is_number(value),
+    };
+    if taken {
+        return Ok(());
+    }
+    Err(not_taken(place, key, &value.get_type().name()?.to_string()))
+}
+
+/// Whether `value` is an integer, of any size. A `bool` is not.
+fn is_integer(value: &Bound<PyAny>) -> bool {
+    if value.extract::<bool>().is_ok() {
+        return false;
+    }
+    match value.extract::<i64>() {
+        Ok(_) => true,
+        Err(error) => error.is_instance_of::<pyo3::exceptions::PyOverflowError>(value.py()),
+    }
+}
+
+/// Whether `value` is an integer or has a float value, as a `Decimal` has. A
+/// `bool` is not.
+fn is_number(value: &Bound<PyAny>) -> bool {
+    is_integer(value) || (value.extract::<bool>().is_err() && value.extract::<Real>().is_ok())
+}
+
+/// Refuse the first value of a weighting given as a mapping that is of a type
+/// its key does not take.
+fn refuse_other_weighting_types(weighting: &Bound<PyDict>) -> PyResult<()> {
+    for key in weighting.keys() {
+        if let Some(value) = weighting.get_item(&key)? {
+            let key = key.extract::<String>()?;
+            refuse_other_types(&format!("sparse['weighting']['{}']", key), &key, &value)?;
+        }
+    }
+    Ok(())
+}
+
+/// Refuse `value`, an integer given under `lazy_threshold_percent`, where it
+/// is outside 0 to 100.
+fn refuse_outside_percent(value: &Bound<PyAny>) -> PyResult<()> {
+    let given = match value.extract::<i64>() {
+        Ok(percent) if (0..=100).contains(&percent) => return Ok(()),
+        Ok(percent) => percent.to_string(),
+        // An integer past 64 bits.
+        Err(_) => integer_text(value)?,
+    };
+    Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+        "sparse['lazy_threshold_percent'] must be between 0 and 100, got {}",
+        given
+    )))
+}
+
 /// The refusal of a declaration the parser of `SparseConfig` cannot read,
 /// in the parser's own words.
 fn unreadable(error: serde_json::Error) -> PyErr {
@@ -170,27 +268,41 @@ fn unreadable(error: serde_json::Error) -> PyErr {
 ///
 /// The keys a weighting reads are those the parser writes back for it at
 /// its defaults, so there is no second table of them here. A key that is
-/// not a `str` is refused as PyO3 refuses it. The `type` is read as every
-/// value of the declaration is, and one the parser cannot read is refused
-/// in the parser's own words.
+/// not a `str` is refused with `TypeError`, and one that holds a lone
+/// surrogate is a key no weighting reads. A `type` that is missing or that
+/// the parser does not know is refused by name.
 fn refuse_unread_weighting_keys(weighting: &Bound<PyDict>) -> Result<(), PyEngineError> {
-    let mut keys = Vec::new();
-    for key in weighting.keys() {
-        keys.push(key.extract::<String>()?);
+    let keys = weighting.keys();
+    if let Some(key) = keys.iter().find(|key| !key.is_instance_of::<PyString>()) {
+        return Err(PyErr::new::<pyo3::exceptions::PyTypeError, _>(format!(
+            "sparse['weighting'] keys must be strings, got {}",
+            key.get_type().name()?
+        ))
+        .into());
     }
-    let named = match weighting.get_item("type")? {
-        Some(rule) => json!({ "type": python_object_to_value(&rule, &["weighting", "type"])? }),
-        None => json!({}),
+    let Some(named) = weighting.get_item("type")? else {
+        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+            "sparse['weighting'] is missing 'type', which must be 'dot' or 'bm25'",
+        )
+        .into());
     };
-    let rule = serde_json::from_value::<SparseConfig>(json!({ "weighting": named }))
-        .map_err(unreadable)?
-        .weighting;
+    let place = "sparse['weighting']['type']";
+    refuse_other_types(place, "type", &named)?;
+    let read = json!({ "type": python_object_to_value(&named, &["weighting", "type"])? });
+    let Ok(config) = serde_json::from_value::<SparseConfig>(json!({ "weighting": read })) else {
+        return Err(not_taken(place, "type", &named.repr()?.to_string()).into());
+    };
+    let rule = config.weighting;
     // A weighting writes back as a mapping, and anything else leaves the
     // parser to read the declaration whole.
     let Ok(Value::Object(read)) = serde_json::to_value(rule) else {
         return Ok(());
     };
-    let Some(unread) = keys.iter().find(|key| !read.contains_key(key.as_str())) else {
+    let is_read = |key: &Bound<PyAny>| {
+        key.extract::<String>()
+            .is_ok_and(|key| read.contains_key(&key))
+    };
+    let Some(unread) = keys.iter().find(|key| !is_read(key)) else {
         return Ok(());
     };
     let mut reads = vec!["type"];
@@ -200,8 +312,8 @@ fn refuse_unread_weighting_keys(weighting: &Bound<PyDict>) -> Result<(), PyEngin
         _ => "type alone".to_string(),
     };
     Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
-        "sparse['weighting'] holds the key '{}', which weighting '{}' does not read. Weighting '{}' reads {}.",
-        unread,
+        "sparse['weighting'] holds the key {}, which weighting '{}' does not read. Weighting '{}' reads {}.",
+        unread.repr()?,
         rule.name(),
         rule.name(),
         reads
@@ -277,7 +389,7 @@ pub(super) fn warn_if_selection_disabled(
 /// run on them; a scalar index takes all four spaces. The sparse space is
 /// declared after all of them, so a caller reads the same message for the
 /// same mistake whether or not one is declared.
-#[instrument(level = "info", skip(quantization_config, sparse), fields(
+#[instrument(level = "info", skip(py, quantization_config, sparse), fields(
     dim = dim,
     space = %space,
     m = m,
@@ -289,6 +401,7 @@ pub(super) fn warn_if_selection_disabled(
 // The argument list is the Python signature's, one value per keyword.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build(
+    py: Python<'_>,
     dim: usize,
     space: String,
     m: usize,
@@ -320,7 +433,7 @@ pub(super) fn build(
                 .extract::<String>()?;
 
             if qtype == "int8" {
-                return build_int8(declaration, config, sparse);
+                return build_int8(py, declaration, config, sparse);
             }
             if qtype != "pq" {
                 error!(operation = "validation", field = "quantization_type", value = %qtype, "Unsupported quantization type");
@@ -392,9 +505,10 @@ pub(super) fn build(
         None => declaration,
     };
 
-    Ok(HNSWIndex::wrap(Collection::build(
-        declaration,
-        quantization,
+    Ok(HNSWIndex::wrap(detach_paused!(
+        py,
+        "create()",
+        || -> Collection { Collection::build(declaration, quantization) }
     )))
 }
 
@@ -435,6 +549,7 @@ fn refuse_key(
 /// takes; see `Declaration::scalar_quantization` for the rules and the
 /// reason.
 fn build_int8(
+    py: Python<'_>,
     declaration: Declaration,
     config: &Bound<PyDict>,
     sparse: Option<&Bound<PyDict>>,
@@ -483,8 +598,9 @@ fn build_int8(
         None => declaration,
     };
 
-    Ok(HNSWIndex::wrap(Collection::build(
-        declaration,
-        Some(quantization),
+    Ok(HNSWIndex::wrap(detach_paused!(
+        py,
+        "create()",
+        || -> Collection { Collection::build(declaration, Some(quantization)) }
     )))
 }

@@ -142,7 +142,7 @@ All distance metrics in ZeusDB Vector Database return distance values, not simil
 
 This applies to all distance types, including cosine. `dot` is the one exception, since its score is `1 - dot`, so a vector identical to the query scores 1 minus its squared length, and an inner product above one scores below zero.
 
-Under `cosine`, vectors are stored normalized to unit length, so a vector you read back is the normalized form.
+Under `cosine`, vectors are stored normalized to unit length, so a vector you read back is the normalized form. Once a `quantized_only` index is trained, it is an approximation, which can have another length.
 
 <br/>
 
@@ -425,7 +425,7 @@ doc_005 0.001143 {'author': 'Alice'}
 
 #### 🔍 Search Example 3 - Search results include vectors
 
-Set `return_vector=True` to get the stored embedding alongside the metadata and score. Under `cosine` this is the normalized vector, not the values you supplied.
+Set `return_vector=True` to get the stored embedding alongside the metadata and score. Under `cosine` this is the normalized vector, not the values you supplied. Once a `quantized_only` index is trained, it is an approximation, which can have another length.
 
 The vector is a `list` of Python floats, from both `search` and `get_records`.
 
@@ -581,7 +581,7 @@ doc_004 {'author': 'Bob'}
 doc_005 {'author': 'Alice'}
 ```
 
-`list()` returns `(id, metadata)` tuples **in the order the records were added**, and `offset` pages through them. It lists every record, in every storage mode, and the order survives `save()` and `load()`.
+`list()` returns `(id, metadata)` tuples **in the order the records were added**, and `offset` pages through them. A record that `add()` replaces moves to the end. It lists every record, in every storage mode, and the order survives `save()` and `load()`.
 
 ```python
 print(index.list(number=2, offset=0))
@@ -635,7 +635,7 @@ storage_mode_description: raw_only
 | `quantization_type` | `pq`, `int8`, or `none` on an unquantized index |
 | `raw_vectors_retained` | The storage mode's policy, `none_once_trained` or `all_records`. Quantized indexes only |
 
-On a quantized index it also carries `quantization_active`, `quantization_trained`, `quantization_training_size`, `training_progress`, `training_threshold_reached` and `training_vectors_needed`, and `quantization_compression_ratio` once it is trained. A product quantized index adds the `rerank_` keys. A scalar index adds `quantization_scale` and `quantization_saturated_values`, which [Scalar Quantization](#-scalar-quantization) describes, and carries no `rerank_` key. A journaled index adds the `journal_` keys under [Journaling an Index](#-journaling-an-index---journal_to), and an index with a sparse space adds the keys under [Statistics](#-statistics).
+On a quantized index it also carries `quantization_active`, `quantization_trained`, `quantization_training_size`, `training_progress`, `training_threshold_reached` and `training_vectors_needed`, and `quantization_compression_ratio` once it is trained. A product quantized index adds the `rerank_` keys. A scalar index adds `quantization_scale` and `quantization_saturated_values`, which [Scalar Quantization](#-scalar-quantization) describes, and carries no `rerank_` key. A journaled index adds `journal_durability`, `journal_records`, `journal_sequence`, `journal_bytes` and `journal_segments`, and `journal_interval_ms` under the `interval` policy. An index with a sparse space adds the keys under [Statistics](#-statistics).
 
 <br/>
 
@@ -791,7 +791,7 @@ To enable PQ, pass a `quantization_config` dictionary to the `.create()` index m
 
 **Compression ratio is `dim × 4 / subvectors`.** More subvectors means a longer code, so it lowers the compression ratio and raises accuracy. Fewer subvectors means the opposite. At `dim=1536`, 8 subvectors gives 768x and 16 subvectors gives 384x.
 
-**`subvectors` defaults to `dim / 32`, clamped to between 8 and 192, snapped to a divisor of `dim`.**
+**`subvectors` defaults to the divisor of `dim` from 8 to 192 that is closest to `dim / 32`, rounded to a whole number.** A `dim` with no divisor in that range takes its largest divisor below 8.
 
 | `dim` | default `subvectors` | compression |
 |-------|----------------------|-------------|
@@ -802,13 +802,13 @@ To enable PQ, pass a `quantization_config` dictionary to the `.create()` index m
 | 1536 | 48 | 128x |
 | 3072 | 96 | 128x |
 
-Below `dim=256` the floor of 8 subvectors binds. Pass `subvectors` explicitly for a cheaper, less accurate setting.
+Below `dim=256` the default is the smallest divisor of `dim` from 8 to 192, such as 8 at `dim=128` and 10 at `dim=100`. Pass `subvectors` explicitly for a cheaper, less accurate setting.
 
 `bits` does not change the size of a record's code, which is always one byte per subvector, so lowering it saves no memory per record. It sets the number of centroids per subvector to 2^bits, which sizes the codebook and the centroid distance table. Lowering it costs recall and shortens the build. Leave it at 8 unless the fixed cost or the build time is the constraint.
 
 `create()` emits a `UserWarning` when the configuration looks unbalanced, for example when the compression ratio exceeds 50x, and another when `storage_mode` is `quantized_with_raw`. On a `subvectors` the library derived, the ratio warning fires only where the ratio passes 128x.
 
-It also warns when `quantized_only` cannot repay its fixed memory at the `expected_size` you declared, naming the record count above which it starts saving. Raise `expected_size` if your estimate was low, or drop `quantization_config`. `quantized_with_raw` has no such record count, because it holds more than an unquantized index at every one, and the warning that names the mode says so. A separate warning fires when `expected_size` is below `training_size`, because an index that never reaches its training threshold never trains.
+It also warns when `quantized_only` cannot repay its fixed memory at the `expected_size` you declared, and names a record count from which it holds less memory than an unquantized index, where there is one. Raise `expected_size` if your estimate was low, or drop `quantization_config`. `quantized_with_raw` has no such record count, because it holds more than an unquantized index at every one, and the warning that names the mode says so. A separate warning fires when `expected_size` is below `training_size`, because an index that never reaches its training threshold never trains.
 
 <br/>
 
@@ -918,7 +918,7 @@ index = vdb.create(
 
 | Mode | What it stores | Rerank available | Memory |
 |------|----------------|------------------|--------|
-| `quantized_only` | Codes for every record; the raw vectors collected for training are released when training completes | No | Below an unquantized index above the record count `create()`'s warning names |
+| `quantized_only` | Codes for every record; the raw vectors collected for training are released when training completes | No | Below an unquantized index from the record count that `create()`'s warning names, where it names one |
 | `quantized_with_raw` | Codes and raw vectors for every record | Yes | Above an unquantized index at every record count. It adds the codes and the trained tables to everything an unquantized index holds |
 
 A scalar index takes `quantized_only` alone and never reranks; [Scalar Quantization](#-scalar-quantization) says why.
@@ -1245,7 +1245,7 @@ index.checkpoint()   # save into the same directory and empty the journal
 
 - **Integrity checks on load.** A load checks the directory and its journal, and a refusal names what failed.
 
-- **`save()` and `load()` are silent.** Each step is a `debug` log line, so a library caller sees nothing on stdout. Set `ZEUSDB_LOG_LEVEL=debug` to see the steps.
+- **`save()` and `load()` print no progress.** Each step is an `info` or a `debug` log line, so a library caller sees nothing on stdout. Set `ZEUSDB_LOG_LEVEL=debug` to see the steps.
 
 <br />
 
@@ -1411,7 +1411,7 @@ print(matched({"author": "Charlie"}, top_k=10))
 ['doc_3']
 ```
 
-A filter matching fewer records than `top_k` returns that many results, and one matching none returns an empty list. Neither is a truncation.
+Where a filter matches up to 5,000 records, the search ranks every one of them, so one matching fewer records than `top_k` returns that many results, and one matching none returns an empty list. Where a filter matches more, the search goes through the graph, and ranks the matching records that it reaches.
 
 #### ✔️ Common filters
 
@@ -1642,7 +1642,7 @@ d2 0.0161 [(0, 2)]
 | `arms` | a list of dicts | One to eight arms. Each names `vector`, `sparse` or `text` |
 | `filter` | a filter | Applied once, to every arm |
 | `top_k` | an integer | The page size |
-| `fetch` | an integer | What each arm contributes. Defaults to `top_k` for one arm and five times it for several |
+| `fetch` | an integer | What each arm contributes. Defaults to `top_k` for one arm and five times it for several, up to 65,536 |
 | `fusion` | `"rrf"` or a dict | How the pages combine. `{"type": "rrf", "k": 60.0}` sets the constant |
 
 **A hit carries its rank and score on every arm's page it appeared on**, under `contributions`, indexed by the arm's position in `arms`. A fused score is a rank sum and means nothing on its own, which is what the contributions are for.
@@ -1665,7 +1665,7 @@ hits = index.query(
 | Key | On | Means |
 |-----|----|-------|
 | `ef_search` | a dense arm | The search width, as `search()` takes it |
-| `rerank` | a dense arm | How many candidates to rescore against true vectors |
+| `rerank` | a dense arm | Candidates fetched per result of the arm before rescoring against raw vectors, as `search()` takes it |
 | `idf` | a sparse or text arm | Applies under `bm25`. `"corpus"` counts term rarity over the records the filter admits, `"global"` over every record. Defaults to `"corpus"` |
 
 `query()` is the shape to reach for whenever more than one arm is in play.
@@ -1706,7 +1706,7 @@ sparse_memory_mb 0.00
 | `term_count` | Distinct terms the dictionary holds, on a text layer alone |
 | `dictionary_memory_mb` | What the dictionary holds, on a text layer alone |
 
-**These keys are present on a sparse index and absent otherwise**, and `total_memory_mb` sums them in. A journaled index carries `journal_` keys the same way; see [Journaling an Index](#-journaling-an-index---journal_to).
+**These keys are present on a sparse index and absent otherwise**, and `total_memory_mb` sums them in. A journaled index carries `journal_` keys the same way; see [Inspect index statistics](#️-inspect-index-statistics).
 
 <br />
 
@@ -1739,7 +1739,7 @@ results = index.search(query_vector, top_k=5)
 - ✅ **Operation timing** on index creation, additions, training, compaction and saves at `info`, and on searches at `debug`
 - ✅ **Cross-platform compatibility**
 
-`save()` and `load()` write their progress here too, at `debug`, so they print nothing on stdout.
+`save()` and `load()` write their progress here too, at `info` and `debug`, so they print nothing on stdout.
 
 ### ⚙️ Intermediate Usage (Environment Variables)
 
@@ -1824,7 +1824,7 @@ print("initialized:", success)
 vdb = zeusdb_vector_database.VectorDatabase()
 ```
 
-**Only the first initializer to run takes effect**, and `zeusdb_vector_database.is_logging_initialized()` reports whether either has run. A file target is flushed when the process exits normally, and `zeusdb_vector_database.shutdown_logging()` flushes it on demand.
+**Only the first initializer to run takes effect**, and `zeusdb_vector_database.is_logging_initialized()` reports whether logging is set up. A file target is flushed when the process exits normally. `zeusdb_vector_database.shutdown_logging()` writes the waiting log records and closes the file, so make it your last ZeusDB call.
 
 ### 🔍 Monitoring and Observability
 

@@ -9,6 +9,7 @@ surface a caller reaches.
 
 import gc
 import json
+import warnings
 
 import numpy as np
 import pytest
@@ -124,6 +125,27 @@ def test_a_backup_refuses_a_directory_with_a_journal_beside_it(tmp_path):
     with pytest.raises(RuntimeError, match="A journal sits beside"):
         build(3).backup(str(target))
     assert manifest(target) == written
+
+
+def test_a_backup_beside_a_journal_that_holds_no_segment_replaces_the_directory(tmp_path):
+    """A folder for a journal that holds no segment holds no record, so
+    backup() replaces the directory beside it, and the copy loads with every
+    record and no warning."""
+    other = build(2)
+    target = tmp_path / "other.zdb"
+    other.journal_to(str(target))
+    del other
+    gc.collect()
+    for segment in (tmp_path / "other.zdb.zdbjournal").glob("*.zdbseg"):
+        segment.unlink()
+    index = build(3)
+    copy = index.backup(str(target))
+    assert "journal" not in manifest(target)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        loaded = VectorDatabase().load(str(target))
+    assert loaded.identity == copy
+    assert everything(loaded) == everything(index)
 
 
 def test_a_backup_and_a_save_refuse_a_path_that_is_not_an_index(tmp_path):

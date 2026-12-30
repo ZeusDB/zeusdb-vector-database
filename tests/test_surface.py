@@ -324,7 +324,7 @@ def test_remove_where_refuses_an_empty_filter():
     # Everywhere else an empty filter matches every record. This is the one
     # method where following that rule destroys the index, so it is refused.
     index = build(5, metadatas=[{"tier": "a"} for _ in range(5)])
-    with pytest.raises(ValueError, match="empty filter"):
+    with pytest.raises(ValueError, match="requires a filter that selects records"):
         index.remove_where({})
     assert len(index) == 5
     # The rule itself is unchanged everywhere it is safe.
@@ -571,8 +571,9 @@ def test_any_and_all_on_a_scalar_field_read_it_as_one_element():
 
 def test_any_and_all_reject_a_non_array_target():
     index = tagged()
-    assert index.count({"tags": {"any": "x"}}) == 0
-    assert index.count({"tags": {"all": "x"}}) == 0
+    for op in ("any", "all"):
+        with pytest.raises(ValueError, match=f'"{op}" takes a list'):
+            index.count({"tags": {op: "x"}})
 
 
 def test_the_array_operators_are_validated_like_the_others():
@@ -745,6 +746,23 @@ def test_delete_refuses_both_arguments_and_neither():
     empty = build(0)
     assert empty.delete(ids=["absent"]) == 0
     assert empty.delete(where={"tier": "gold"}) == 0
+
+
+@pytest.mark.parametrize("everything", [{}, {"$and": []}, {"$not": {"$or": []}}],
+                         ids=["empty", "empty-and", "not-empty-or"])
+def test_a_delete_that_matches_every_record_names_the_call_that_empties_an_index(everything):
+    """delete(where=...) and remove_where() refuse a filter that matches every
+    record in the same words, which name the call that empties an index."""
+    index = build(4, metadatas=tiers(4))
+    for call in (lambda: index.delete(where=everything), lambda: index.remove_where(everything)):
+        with pytest.raises(ValueError) as raised:
+            call()
+        assert str(raised.value) == (
+            "This call requires a filter that selects records, and the one given matches every "
+            "record, so nothing was removed. Pass a filter that selects the records to remove, "
+            "or call clear() to empty the index.")
+        assert len(index) == 4
+    assert index.clear() == 4
 
 
 def test_delete_agrees_with_the_methods_it_aliases():
@@ -1278,23 +1296,30 @@ def _doc(name):
 
 
 @pytest.mark.parametrize("name,says,no_longer_says", [
-    ("HNSWIndex.search", "is the larger of twice `top_k` and 150 under `l1`",
-     "Hnsw::search_filter"),
-    ("HNSWIndex.search", "Omitted, the index chooses the fetch", "default `ef_search` is 100"),
-    ("HNSWIndex.count", "counts the bits of the columns' selection", "scan_candidates"),
-    ("HNSWIndex.count", "reads no metadata", "validate_filter_conditions"),
-    ("HNSWIndex.list", "`clear()` starts them again from 1",
-     "Internal\n    /// ids are unique and are never reissued"),
-    ("HNSWIndex.list", "with an `offset` other than 0 raises", "passing\n    /// both raises"),
-    ("HNSWIndex.get_quantization_info", "0.0 until training fits the", "and once trained"),
-    ("HNSWIndex.shrink_to_fit", "releases the arenas `expected_size` reserved",
-     "`compact()` does not reclaim it"),
-    ("HNSWIndex.compact", "is compacted first whatever the graph holds",
-     "Nothing outside the graph is touched"),
-    ("HNSWIndex.backup", "(FeatureReadOnly)", "on one opened read only."),
-    ("HNSWIndex.query", "refused on a query of one arm too",
-     "It is read where there is more than one arm"),
-    ("AddResult.ids", "takes a generated id once it has been read", "may take a generated id"),
+    ("HNSWIndex.search",
+     'to at least 100 under ``"cosine"`` and ``"dot"``, or 150 under ``"l2"`` and ``"l1"``',
+     "is the larger of twice `top_k` and 150 under `l1`"),
+    ("HNSWIndex.search", "Defaults to ``None``, which lets the index choose the number.",
+     "Omitted, the index chooses the fetch"),
+    ("HNSWIndex.count", "Defaults to ``None``, which counts every record.",
+     "counts the bits of the columns' selection"),
+    ("HNSWIndex.count", "holds an unknown operator, or a value that its operator does not take",
+     "reads no metadata"),
+    ("HNSWIndex.list", "A record that ``add()`` replaces moves to the end",
+     "`clear()` starts them again from 1"),
+    ("HNSWIndex.list", "Each removal moves the later records forward",
+     "with an `offset` other than 0 raises"),
+    ("HNSWIndex.get_quantization_info", "the memory of the two tables that training computes",
+     "0.0 until training fits the"),
+    ("HNSWIndex.shrink_to_fit", "Release the memory that the index reserves for more records",
+     "releases the arenas `expected_size` reserved"),
+    ("HNSWIndex.compact", "drops the postings of those records from a sparse space",
+     "is compacted first whatever the graph holds"),
+    ("HNSWIndex.backup", "is the directory that the index journals", "(FeatureReadOnly)"),
+    ("HNSWIndex.query", "an arm or ``fusion`` holds an unknown key or a wrong value",
+     "refused on a query of one arm too"),
+    ("AddResult.ids", "in the order of the call, with the IDs that the index generated",
+     "takes a generated id once it has been read"),
 ])
 def test_a_docstring_says_what_the_code_does(name, says, no_longer_says):
     doc = " ".join(_doc(name).split())

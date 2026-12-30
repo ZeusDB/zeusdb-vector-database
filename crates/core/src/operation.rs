@@ -416,6 +416,16 @@ impl Operation {
             .saturating_add(sparse)
     }
 
+    /// The bytes [`Operation::encode_remove`] writes for `count` ids whose
+    /// text takes `text` bytes together, so a caller that gathers a removal
+    /// holds it to the journal's ceiling before it encodes one.
+    pub fn remove_size(count: usize, text: usize) -> usize {
+        count
+            .saturating_mul(4)
+            .saturating_add(text)
+            .saturating_add(4)
+    }
+
     /// Encode a removal of `ids`, borrowed, writing the bytes
     /// [`Operation::encode`] writes for an `Operation::Remove` of the same
     /// ids, so a caller records a removal without cloning the ids it names.
@@ -2043,5 +2053,17 @@ mod tests {
         Operation::encode_insert(&parts, &mut out);
         let bound = Operation::insert_size_bound(&parts);
         assert!(bound < out.len() + 64, "{bound} against {}", out.len());
+    }
+
+    /// The size of a removal is the bytes its encoding takes.
+    #[test]
+    fn a_removals_size_is_what_it_encodes_to() {
+        for ids in [vec![], vec!["r1"], vec!["", "r\u{e9}cord-2", "a longer id"]] {
+            let ids: Vec<String> = ids.into_iter().map(str::to_string).collect();
+            let mut out = Vec::new();
+            Operation::encode_remove(&ids, &mut out);
+            let text = ids.iter().map(String::len).sum();
+            assert_eq!(Operation::remove_size(ids.len(), text), out.len());
+        }
     }
 }

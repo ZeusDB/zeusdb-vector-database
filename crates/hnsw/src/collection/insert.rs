@@ -52,10 +52,10 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 use tracing::{debug, error, info, instrument, trace, warn};
 use zeusdb_vector_core::{
-    matches_filter, refuse_unnamable, Bitmap, ColumnParts, ColumnStore, Error, Filter, GraphRoom,
-    IdParts, IdStore, InsertParts, MetadataParts, MetadataStore, Operation, OperationKind,
-    Position, Prepared, RecordId, Selection, SizedMap, SparseVector, VectorGraph, VectorIndex,
-    JOURNAL_MAX_PAYLOAD, MAX_INTERNAL_ID,
+    journal_payload_ceiling, matches_filter, refuse_unnamable, Bitmap, ColumnParts, ColumnStore,
+    Error, Filter, GraphRoom, IdParts, IdStore, InsertParts, MetadataParts, MetadataStore,
+    Operation, OperationKind, Position, Prepared, RecordId, Selection, SizedMap, SparseVector,
+    VectorGraph, VectorIndex, MAX_INTERNAL_ID,
 };
 use zeusdb_vector_sparse::{refuse_forward, PostingsIndex, PostingsParts};
 
@@ -2051,7 +2051,9 @@ impl Collection {
     /// graph; see `segment_limit`. On an index that is not collecting the
     /// whole batch is one segment. The levels are therefore the ones a
     /// build without a sink draws, record for record, and the graph is the
-    /// same graph.
+    /// same graph. The ceiling on a record cuts a batch as well, where the
+    /// batch replaces more held records than one removal can name; see
+    /// `# Replacing a held record`.
     ///
     /// The fault a failed commit left is read at the start of each segment,
     /// and while it stands the rest of the batch is refused with its words,
@@ -2073,9 +2075,17 @@ impl Collection {
     /// failed commit or a crash before it leaves every replaced record
     /// held. An append that fails after admission withdraws the segment and
     /// leaves the fault, as a failed commit does, since the ids and levels
-    /// admission issued stay issued. The order is the same with no sink, so
-    /// a journaled and an unjournaled collection build the same graph. Every
-    /// other batch hands each record over as admission passes it.
+    /// admission issued stay issued. Every other batch hands each record over
+    /// as admission passes it.
+    ///
+    /// With a sink attached, a segment also ends before a record whose id
+    /// would take the removal past the ceiling on a record, and the next one
+    /// has a removal, inserts and a commit of its own. Each removal names only
+    /// ids whose new records follow it under the same commit, so a crash
+    /// between two segments leaves every id its old record or its new one.
+    /// The order is the same with no sink, so a journaled and an unjournaled
+    /// collection build the same graph, except from a batch that the ceiling
+    /// cuts.
     ///
     /// Nothing reachable from here takes a `Python` token or calls into the
     /// interpreter, since this crate does not depend on PyO3. The per-record
@@ -2218,10 +2228,17 @@ impl Collection {
             // in the graph, which each next record is held to.
             let mut taken = self.taken_by_segment();
             // The held ids this segment's admitted records replace, each once,
-            // since a batch admits an id once.
+            // since a batch admits an id once, and the bytes of their text. The
+            // next record's id counts whether it is held or not. The first one
+            // always fits, since its insert holds the id and more.
             let mut replaced: Vec<String> = Vec::new();
-            while let Some(record) = pending.next_if(|_| limit.is_none_or(|limit| admitted < limit))
-            {
+            let mut replaced_text = 0usize;
+            while let Some(record) = pending.next_if(|record| {
+                let removal =
+                    Operation::remove_size(replaced.len() + 1, replaced_text + record.id.len());
+                limit.is_none_or(|limit| admitted < limit)
+                    && (!attached || replaced.is_empty() || removal <= journal_payload_ceiling())
+            }) {
                 let outcome = self
                     .admit(
                         record,
@@ -2234,6 +2251,7 @@ impl Collection {
                     )
                     .map(|(admitted, held)| {
                         if held {
+                            replaced_text += admitted.id.len();
                             replaced.push(admitted.id.clone());
                         }
                         admitted
@@ -2375,8 +2393,8 @@ impl Collection {
         (inserted_ids, errors)
     }
 
-    /// How many records the next segment of a batch may admit, or `None`
-    /// for every record left.
+    /// How many records training lets the next segment of a batch admit, or
+    /// `None` for every record left.
     ///
     /// A segment ends at a record whose install may replace the graph under
     /// the records after it, which is the record that fills the training
@@ -2530,7 +2548,8 @@ impl Collection {
             warn!(target: LOG_TARGET, operation = "add_single_vector",
                 vector_id = %id,
                 reason = "already_exists",
-                "Vector already exists and overwrite=false"
+                overwrite = overwrite,
+                "Vector already exists, so the record is not stored"
             );
             return Err(InsertError::Vector {
                 err: Error::DuplicateId { id: id.clone() },
@@ -2588,12 +2607,13 @@ impl Collection {
                 metadata: &metadata,
                 sparse: sparse.as_ref().map(SparseVector::as_ref),
             };
-            if !defer || Operation::insert_size_bound(&parts) > JOURNAL_MAX_PAYLOAD {
+            let ceiling = journal_payload_ceiling();
+            if !defer || Operation::insert_size_bound(&parts) > ceiling {
                 Operation::encode_insert(&parts, buffer);
-                if buffer.len() > JOURNAL_MAX_PAYLOAD {
+                if buffer.len() > ceiling {
                     let err = Error::JournalRecordTooLarge {
                         bytes: buffer.len(),
-                        ceiling: JOURNAL_MAX_PAYLOAD,
+                        ceiling,
                     };
                     return refuse(err, id);
                 }
@@ -3057,7 +3077,7 @@ impl Collection {
     /// searches the whole index for exactly that reason. This is the one
     /// operation where following that rule destroys every record, so it is
     /// asked of the compiled tree, which also refuses `{"$and": []}` and
-    /// `{"$not": {"$or": []}}`. A caller who does mean it names the records.
+    /// `{"$not": {"$or": []}}`. A caller who does mean it calls `clear`.
     pub fn remove_where(&self, conditions: &Filter) -> Result<usize, Error> {
         if conditions.matches_every_record() {
             return Err(Error::RemoveWhereMatchesEverything);

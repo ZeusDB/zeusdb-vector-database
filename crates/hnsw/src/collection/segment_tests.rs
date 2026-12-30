@@ -20,10 +20,11 @@ use zeusdb_vector_core::{
 };
 
 use super::journal_support::{
-    copy_journaled, expected_of, sink_over, FaultyStorage, Segments, TempDir, SYNC_LIMIT,
+    copy_journaled, expected_of, quarantine_of, set_aside, sink_over, FaultyStorage, Segments,
+    TempDir, SYNC_LIMIT,
 };
 use super::{Collection, Declaration, OperationSink, ParsedRecord};
-use crate::journal::Durability;
+use crate::journal::{Durability, JournalPolicy};
 
 fn declaration() -> Declaration {
     Declaration::validate(2, "l2", 4, 50, 100, vec![]).unwrap()
@@ -413,13 +414,13 @@ fn a_forked_sink_refuses_with_the_fork_while_a_fault_stands() {
     );
 }
 
-/// A load whose resume cannot remove the empty segment a refused checkpoint
-/// left, for a reason other than a refusal of writes, opens with every
-/// record and that segment counted, and the journal takes nothing until the
-/// roll of a checkpoint removes it. The records a checkpoint lets in after
-/// it come back at the next load.
+/// A load whose resume cannot write over the empty segment a refused
+/// checkpoint left, for a reason other than a refusal of writes, opens with
+/// every record and that segment counted, and the journal takes nothing
+/// until the roll of a checkpoint writes it. The records a checkpoint lets in
+/// after it come back at the next load.
 #[test]
-fn a_load_whose_resume_cannot_remove_the_empty_segment_opens_with_it_counted() {
+fn a_load_whose_resume_cannot_write_the_empty_segment_opens_with_it_counted() {
     let temp = TempDir::new("segment-tests");
     let path = temp.at("namesake.zdb");
     let storage = FaultyStorage::at(&path);
@@ -435,14 +436,14 @@ fn a_load_whose_resume_cannot_remove_the_empty_segment_opens_with_it_counted() {
     collection.save(path.to_str().unwrap()).unwrap();
     add(&collection, 4..8);
     collection.checkpoint().unwrap();
-    storage.faults.removes.arm(0, 1);
+    storage.faults.opens.arm(0, 1);
     assert!(
         collection.checkpoint().is_err(),
-        "the checkpoint whose roll cannot remove the empty segment is refused"
+        "the checkpoint whose roll cannot write the empty segment is refused"
     );
     drop(collection);
 
-    storage.faults.removes.arm(0, 2);
+    storage.faults.opens.arm(0, 1);
     let (loaded, _) = crate::persistence::load_from(
         &storage,
         path.to_str().unwrap(),
@@ -464,6 +465,105 @@ fn a_load_whose_resume_cannot_remove_the_empty_segment_opens_with_it_counted() {
     drop(loaded);
     let (recovered, _) = recover(&path);
     assert_eq!(ids(&recovered).len(), 10);
+}
+
+/// A checkpoint whose segment another program removed starts the next one and
+/// goes on, whether the segment held no record, so that the next one takes
+/// its name, or held records, which the checkpoint holds. The journal then
+/// counts its one segment, and the records it takes come back at the next
+/// load. On Windows no other program can remove the segment that takes the
+/// records, which the journal holds open until the next one is created, so
+/// the first case runs on the other systems.
+#[test]
+fn a_checkpoint_goes_on_where_another_program_removed_its_segment() {
+    let cases: &[usize] = if cfg!(windows) { &[2] } else { &[0, 2] };
+    for &appended in cases {
+        let temp = TempDir::new("segment-tests");
+        let path = temp.at("gone.zdb");
+        let storage = FaultyStorage::at(&path);
+        let collection = Collection::build(declaration(), None);
+        let sink = sink_over(
+            &storage,
+            &path,
+            collection.collection_id(),
+            Durability::PerCall,
+        );
+        collection.attach_sink(Box::new(sink));
+        collection.save(path.to_str().unwrap()).unwrap();
+        add(&collection, 0..4);
+        collection.checkpoint().unwrap();
+        if appended > 0 {
+            add(&collection, 4..4 + appended);
+        }
+        storage.faults.gone.arm(0, 1);
+        collection
+            .checkpoint()
+            .unwrap_or_else(|error| panic!("{appended} appended: {error}"));
+        assert!(
+            storage.faults.gone.spent(),
+            "{appended} appended: the segment went before the roll reached it"
+        );
+        assert_eq!(
+            collection.journal_status().unwrap().segments,
+            1,
+            "{appended} appended"
+        );
+        add(&collection, 6..9);
+        let before = ids(&collection);
+        drop(collection);
+        let (recovered, report) = recover(&path);
+        assert_eq!(report.replayed, 3, "{appended} appended");
+        assert_eq!(ids(&recovered), before, "{appended} appended");
+    }
+}
+
+/// A checkpoint with nothing recorded since the last one, and a load that
+/// finds a segment whose creation a crash interrupted, each write a header
+/// over the file that stands. Neither asks for a removal or a creation, so a
+/// storage that refuses both stops neither, and the journal holds that
+/// segment at every step.
+#[test]
+fn a_segment_with_no_record_is_written_over_and_not_created_again() {
+    for by_a_load in [false, true] {
+        let temp = TempDir::new("segment-tests");
+        let path = temp.at("written.zdb");
+        let dir = path.to_str().unwrap();
+        let storage = FaultyStorage::at(&path);
+        let collection = Collection::build(declaration(), None);
+        let sink = sink_over(
+            &storage,
+            &path,
+            collection.collection_id(),
+            Durability::PerCall,
+        );
+        collection.attach_sink(Box::new(sink));
+        collection.save(dir).unwrap();
+        add(&collection, 0..4);
+        collection.checkpoint().unwrap();
+        storage.faults.creates.arm(0, 1);
+        storage.faults.removes.arm(0, 1);
+        let collection = if by_a_load {
+            drop(collection);
+            let segments = Segments::of(&path);
+            std::fs::write(&segments.files[0], &segments.bytes[0][..60]).unwrap();
+            let policy = JournalPolicy::Replay(Durability::PerCall);
+            crate::persistence::load_from(&storage, dir, None, policy)
+                .unwrap()
+                .0
+        } else {
+            collection.checkpoint().unwrap();
+            collection
+        };
+        assert!(!storage.faults.creates.spent() && !storage.faults.removes.spent());
+        add(&collection, 4..6);
+        drop(collection);
+        let segments = Segments::of(&path);
+        assert_eq!(segments.numbers, vec![6], "by a load {by_a_load}");
+        assert!(segments.read(&expected_of(&path)).unwrap().active.is_some());
+        let (recovered, report) = recover(&path);
+        assert_eq!(report.replayed, 2);
+        assert_eq!(ids(&recovered).len(), 6);
+    }
 }
 
 /// A load whose resume cannot open the active segment for writing, for a
@@ -519,18 +619,19 @@ fn a_load_whose_resume_cannot_open_the_active_segment_opens_with_it_counted() {
 }
 
 /// The ids the directory beside the journal `storage` keeps held at the
-/// first removal of a segment that `checkpoint` asks for, read alone from a
-/// copy taken at `copy` before that removal, and what `checkpoint` gave.
-fn held_at_first_removal<T>(
+/// first opening for writing or removal of a segment that `checkpoint` asks
+/// for, read alone from a copy taken at `copy` before it, and what
+/// `checkpoint` gave.
+fn held_at_first_change<T>(
     storage: &FaultyStorage,
     copy: &Path,
     checkpoint: impl FnOnce() -> T,
 ) -> (Vec<String>, T) {
-    *storage.faults.copy_before_removal.lock().unwrap() = Some(copy.to_path_buf());
+    *storage.faults.copy_before_change.lock().unwrap() = Some(copy.to_path_buf());
     let outcome = checkpoint();
     assert!(
-        storage.faults.copy_before_removal.lock().unwrap().is_none(),
-        "the checkpoint asks for the removal of a segment"
+        storage.faults.copy_before_change.lock().unwrap().is_none(),
+        "the checkpoint asks for the opening or the removal of a segment"
     );
     let alone = Collection::load_checkpoint_only(copy.to_str().unwrap(), None).unwrap();
     (ids(&alone), outcome)
@@ -538,15 +639,17 @@ fn held_at_first_removal<T>(
 
 /// A checkpoint while another handle holds the active segment, letting
 /// others read it and nothing more, loses no record, and the first
-/// checkpoint after that handle closes holds every record before it removes
-/// any segment. The handle stops the segment's opening for writing and its
-/// removal, as it does on Windows. With no record after the last checkpoint,
-/// the checkpoint while the handle is held raises, since the segment it rolls
-/// onto takes the held one's name, and the journal takes nothing; with
-/// records, it lands and keeps the held segment counted. At each
-/// checkpoint's first removal of a segment, whether it lands or not, the
-/// directory in place, read alone, holds every record the collection holds,
-/// and a load while the handle is held reads every record.
+/// checkpoint after that handle closes holds every record before it writes
+/// over or removes any segment. The handle stops the segment's opening for
+/// writing and its removal, as it does on Windows. With no record after the
+/// last checkpoint, the checkpoint while the handle is held raises, since the
+/// segment it rolls onto takes the held one's name, and the journal takes
+/// nothing; with records, it lands and keeps the held segment counted. At
+/// each checkpoint's first opening or removal of a segment, whether it lands
+/// or not, the directory in place, read alone, holds every record the
+/// collection holds, and a load while the handle is held reads every record.
+/// A held segment with records, which that load finds stale and cannot move,
+/// stays whole and counted until the next load moves it into the quarantine.
 #[test]
 fn a_checkpoint_while_another_handle_holds_the_active_segment_loses_no_record() {
     for appended in [0usize, 2] {
@@ -591,10 +694,10 @@ fn a_checkpoint_while_another_handle_holds_the_active_segment_loses_no_record() 
         let mut expected = ids(&loaded);
         assert_eq!(expected.len(), 8 + appended);
         let (held, outcome) =
-            held_at_first_removal(&storage, &temp.at("at-held.zdb"), || loaded.checkpoint());
+            held_at_first_change(&storage, &temp.at("at-held.zdb"), || loaded.checkpoint());
         assert_eq!(
             held, expected,
-            "appended {appended}: the directory in place at the removal holds every record"
+            "appended {appended}: the directory in place holds every record by then"
         );
         assert_eq!(
             std::fs::read(&segment).unwrap(),
@@ -624,21 +727,32 @@ fn a_checkpoint_while_another_handle_holds_the_active_segment_loses_no_record() 
         );
         *storage.faults.held.lock().unwrap() = None;
         let (closed, outcome) =
-            held_at_first_removal(&storage, &temp.at("at-closed.zdb"), || loaded.checkpoint());
+            held_at_first_change(&storage, &temp.at("at-closed.zdb"), || loaded.checkpoint());
         outcome.unwrap();
         assert_eq!(
             closed, expected,
-            "appended {appended}: the directory in place before the first removal holds every record"
+            "appended {appended}: the directory in place holds every record by then"
         );
-        assert_eq!(loaded.journal_status().unwrap().segments, 1);
-        assert_ne!(
-            std::fs::read(&segment).ok(),
-            Some(journal.bytes[0].clone()),
-            "appended {appended}: the held segment is gone"
+        let stays = appended > 0;
+        assert_eq!(
+            loaded.journal_status().unwrap().segments,
+            1 + usize::from(stays)
+        );
+        assert_eq!(
+            std::fs::read(&segment).unwrap() == journal.bytes[0],
+            stays,
+            "appended {appended}"
         );
         add(&loaded, 30..32);
         drop(loaded);
         let (recovered, _) = recover(&path);
         assert_eq!(ids(&recovered).len(), expected.len() + 2);
+        assert_eq!(Segments::of(&path).numbers.len(), 1);
+        let held = if stays {
+            set_aside(&journal)
+        } else {
+            Default::default()
+        };
+        assert_eq!(quarantine_of(&path), held, "appended {appended}");
     }
 }

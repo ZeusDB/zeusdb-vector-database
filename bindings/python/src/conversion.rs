@@ -8,7 +8,8 @@
 //! These are free functions rather than methods. Nothing here reads any field
 //! of an index, so nothing here needs one.
 
-use pyo3::intern;
+use crate::{first_use, names};
+use pyo3::conversion::FromPyObjectOwned;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyFloat, PyInt, PyList, PyString, PyType};
@@ -44,8 +45,8 @@ pub(crate) struct Real(pub(crate) f64);
 
 impl Real {
     /// The numbers of `read`.
-    pub(crate) fn values(read: Vec<Real>) -> Vec<f64> {
-        read.into_iter().map(|Real(value)| value).collect()
+    pub(crate) fn values(read: Items<Real>) -> Vec<f64> {
+        read.0.into_iter().map(|Real(value)| value).collect()
     }
 }
 
@@ -64,13 +65,13 @@ pub(crate) struct Real32(pub(crate) f32);
 
 impl Real32 {
     /// The numbers of `read`.
-    pub(crate) fn values(read: Vec<Real32>) -> Vec<f32> {
-        read.into_iter().map(|Real32(value)| value).collect()
+    pub(crate) fn values(read: Items<Real32>) -> Vec<f32> {
+        read.0.into_iter().map(|Real32(value)| value).collect()
     }
 
     /// The numbers of each vector of `read`.
-    pub(crate) fn rows(read: Vec<Vec<Real32>>) -> Vec<Vec<f32>> {
-        read.into_iter().map(Real32::values).collect()
+    pub(crate) fn rows(read: Items<Items<Real32>>) -> Vec<Vec<f32>> {
+        read.0.into_iter().map(Real32::values).collect()
     }
 }
 
@@ -80,6 +81,34 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Real32 {
     fn extract(obj: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
         refuse_numpy_complex(&obj)?;
         f32::extract(obj).map(Real32)
+    }
+}
+
+/// The items of a sequence, read as `Vec` extraction reads them.
+///
+/// `Vec` extraction takes the room of as many items as the sequence says it
+/// has before it reads the first. The room is asked for here first, and a
+/// length that memory does not hold raises `MemoryError`, and one that no
+/// index reaches `OverflowError`, as Python's `list` does.
+pub struct Items<T>(pub(crate) Vec<T>);
+
+impl<'a, 'py, T: FromPyObjectOwned<'py>> FromPyObject<'a, 'py> for Items<T> {
+    type Error = PyErr;
+
+    fn extract(obj: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        let length = match obj.len() {
+            Err(error) if error.is_instance_of::<pyo3::exceptions::PyOverflowError>(obj.py()) => {
+                return Err(error);
+            }
+            length => length.unwrap_or(0),
+        };
+        if Vec::<T>::new().try_reserve_exact(length).is_err() {
+            return Err(PyErr::new::<pyo3::exceptions::PyMemoryError, _>(format!(
+                "there is no room for the {} items of the sequence",
+                length
+            )));
+        }
+        obj.extract().map(Items)
     }
 }
 
@@ -100,16 +129,21 @@ fn refuse_numpy_complex(value: &Bound<PyAny>) -> PyResult<()> {
     if value.is_exact_instance_of::<PyFloat>() || value.is_exact_instance_of::<PyInt>() {
         return Ok(());
     }
-    static COMPLEX: PyOnceLock<Py<PyType>> = PyOnceLock::new();
-    let complex = COMPLEX.import(value.py(), "numpy", "complexfloating")?;
+    first_use::numpy(value.py())?;
     let kind = value.get_type();
-    if kind.is_subclass(complex.as_any())? {
+    if kind.is_subclass(numpy_complex(value.py())?.as_any())? {
         return Err(PyErr::new::<pyo3::exceptions::PyTypeError, _>(format!(
             "must be real number, not {}",
             kind.fully_qualified_name()?
         )));
     }
     Ok(())
+}
+
+/// `numpy.complexfloating`, which the process keeps.
+pub(crate) fn numpy_complex(py: Python<'_>) -> PyResult<&Bound<'_, PyType>> {
+    static COMPLEX: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+    COMPLEX.import(py, "numpy", "complexfloating")
 }
 
 /// How deeply a Python object may nest on the way in.
@@ -133,17 +167,41 @@ fn refuse_numpy_complex(value: &Bound<PyAny>) -> PyResult<()> {
 /// same function.
 pub(crate) const MAX_VALUE_DEPTH: usize = zeusdb_vector_core::METADATA_MAX_DEPTH;
 
+/// The entries of `dict` as it is now. Reading a key or a value can run its
+/// own code, as `__index__` and `__repr__` do, and that code can change the
+/// dict, and PyO3's iterator of a dict reads one that does not change, so
+/// every entry is taken before the first is read.
+fn entries<'py>(dict: &Bound<'py, PyDict>) -> Vec<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+    dict.iter().collect()
+}
+
+/// A dict that holds the entries of `dict` as it is now. Python copies a
+/// subclass that has an `__iter__` of its own through the methods of that
+/// class, which can give other entries than it stores, so the entries of a
+/// subclass are put into the copy one by one.
+pub(crate) fn copy_of<'py>(dict: &Bound<'py, PyDict>) -> PyResult<Bound<'py, PyDict>> {
+    if dict.is_exact_instance_of::<PyDict>() {
+        return dict.copy();
+    }
+    let copy = PyDict::new(dict.py());
+    for (key, value) in entries(dict) {
+        copy.set_item(key, value)?;
+    }
+    Ok(copy)
+}
+
 /// A Python dict as a metadata map, held to the metadata rule.
 ///
 /// A record's metadata, the metadata `update_metadata` replaces and every
 /// filter come through here. Each value is a metadata value, by
-/// [`metadata_value`]'s rule, and a refusal names the key it sits under.
+/// [`metadata_value`]'s rule, and a refusal names the key it sits under. Each
+/// dict and each list is read as it is when the walk comes to it.
 pub(crate) fn python_dict_to_value_map(
     py_dict: &Bound<PyDict>,
 ) -> PyResult<HashMap<String, Value>> {
     let mut map = HashMap::new();
 
-    for (key, value) in py_dict.iter() {
+    for (key, value) in entries(py_dict) {
         let string_key =
             key_of(&key, Rule::Metadata).map_err(|refused| refused.into_error(Rule::Metadata))?;
         // The mapping itself is level one, so its values start at two.
@@ -421,11 +479,10 @@ fn key_of(key: &Bound<PyAny>, rule: Rule) -> Result<String, Refused> {
 /// `numbers.Real` holds and `numbers.Rational` does not, which is how
 /// `numpy`'s float types register, and which leaves out `Fraction`.
 fn is_other_float(py_obj: &Bound<PyAny>) -> PyResult<bool> {
-    let numbers = py_obj.py().import(intern!(py_obj.py(), "numbers"))?;
-    Ok(
-        py_obj.is_instance(&numbers.getattr(intern!(py_obj.py(), "Real"))?)?
-            && !py_obj.is_instance(&numbers.getattr(intern!(py_obj.py(), "Rational"))?)?,
-    )
+    let py = py_obj.py();
+    let numbers = py.import(names::numbers(py))?;
+    Ok(py_obj.is_instance(&numbers.getattr(names::real(py))?)?
+        && !py_obj.is_instance(&numbers.getattr(names::rational(py))?)?)
 }
 
 /// A float as a `Value` under `rule`. A float that is not finite is refused
@@ -446,15 +503,15 @@ fn float_value(py_obj: &Bound<PyAny>, f: f64, rule: Rule) -> Result<Value, Refus
 /// bits where writing it raises `ValueError`, as Python's limit on the digits
 /// of an integer string makes it, so the refusal names the value's place
 /// whatever its size.
-fn integer_text(py_obj: &Bound<PyAny>) -> PyResult<String> {
+pub(crate) fn integer_text(py_obj: &Bound<PyAny>) -> PyResult<String> {
     let py = py_obj.py();
     match py_obj.str() {
         Ok(text) => Ok(text.to_string()),
         Err(error) if error.is_instance_of::<pyo3::exceptions::PyValueError>(py) => {
             let bits: u64 = py
-                .import(intern!(py, "operator"))?
-                .call_method1(intern!(py, "index"), (py_obj,))?
-                .call_method0(intern!(py, "bit_length"))?
+                .import(names::operator(py))?
+                .call_method1(names::index(py), (py_obj,))?
+                .call_method0(names::bit_length(py))?
                 .extract()?;
             Ok(format!("an integer of {} bits", bits))
         }
@@ -509,16 +566,16 @@ fn convert_value(py_obj: &Bound<PyAny>, depth: usize, rule: Rule) -> Result<Valu
     }
     if let Ok(py_list) = py_obj.cast::<PyList>() {
         let mut vec = Vec::new();
-        for (item, value) in py_list.iter().enumerate() {
-            vec.push(
-                convert_value(&value, depth + 1, rule).map_err(|r| r.under(Step::Item(item)))?,
-            );
+        // Taken before the first is read, as the entries of a dict are.
+        let items: Vec<Bound<PyAny>> = py_list.iter().collect();
+        for (item, value) in items.iter().enumerate() {
+            vec.push(convert_value(value, depth + 1, rule).map_err(|r| r.under(Step::Item(item)))?);
         }
         return Ok(Value::Array(vec));
     }
     if let Ok(py_dict) = py_obj.cast::<PyDict>() {
         let mut map = serde_json::Map::new();
-        for (key, value) in py_dict.iter() {
+        for (key, value) in entries(py_dict) {
             let string_key = key_of(&key, rule)?;
             let json_value = convert_value(&value, depth + 1, rule)
                 .map_err(|r| r.under(Step::Key(string_key.clone())))?;
@@ -625,10 +682,10 @@ pub(crate) fn value_to_python_object(value: &Value, py: Python<'_>) -> PyResult<
 /// hands metadata over. The page's names are ranked once, and each hit's
 /// fields are put in rank order before its dict is built.
 pub(crate) fn hits_to_python(hits: QueryHits, py: Python<'_>) -> PyResult<Vec<Py<PyDict>>> {
-    let id_key = intern!(py, "id");
-    let score_key = intern!(py, "score");
-    let metadata_key = intern!(py, "metadata");
-    let vector_key = intern!(py, "vector");
+    let id_key = names::id(py);
+    let score_key = names::score(py);
+    let metadata_key = names::metadata(py);
+    let vector_key = names::vector(py);
     let page_names: Vec<&str> = hits.names().collect();
     let names: Vec<Bound<'_, PyString>> = page_names
         .iter()

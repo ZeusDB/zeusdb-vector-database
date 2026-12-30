@@ -156,10 +156,10 @@ pub(crate) enum Op {
 /// Compile a caller's filter, rejecting anything the engine cannot evaluate.
 ///
 /// Everything that can go wrong with a filter goes wrong here, before any
-/// record is read: an operator name the dispatch does not know, a presence
-/// operator given anything but a boolean, a group whose value is not the
-/// shape that group takes, and a tree past `MAX_FILTER_DEPTH`. What comes
-/// back evaluates against every record without
+/// record is read: an operator name the dispatch does not know, an operand of
+/// a kind its operator does not take, a field given a mapping of no operators,
+/// a group whose value is not the shape that group takes, and a tree past
+/// `MAX_FILTER_DEPTH`. What comes back evaluates against every record without
 /// failing, which is why `matches_filter` has no error channel and the
 /// traversal predicate needs none either.
 pub fn compile_filter(filter: &HashMap<String, Value>) -> Result<Filter, Error> {
@@ -239,7 +239,8 @@ fn compile_negation(condition: &Value, depth: usize) -> Result<Filter, Error> {
 ///
 /// A mapping is always the operator form. Direct equality against a nested
 /// object has no syntax of its own, because the two forms would be
-/// indistinguishable, so it is written `{"eq": {...}}`.
+/// indistinguishable, so it is written `{"eq": {...}}`. A mapping of no
+/// operators asks nothing of the field and is refused.
 ///
 /// The three presence operators are split out here rather than carried through
 /// as operators, because they are answered before the value is looked up and
@@ -253,6 +254,11 @@ fn compile_field(name: &str, condition: &Value) -> Result<Filter, Error> {
             test: FieldTest::Equals(condition.clone()),
         });
     };
+    if operations.is_empty() {
+        return Err(Error::FilterFieldEmpty {
+            name: name.to_string(),
+        });
+    }
 
     let mut nodes: Vec<Filter> = Vec::new();
     let mut tests = Vec::with_capacity(operations.len());
@@ -262,7 +268,11 @@ fn compile_field(name: &str, condition: &Value) -> Result<Filter, Error> {
                 name: name.to_string(),
                 want: kinds[usize::from(!presence_target(name, op, target)?)],
             }),
-            None => tests.push((parse_op(op)?, target.clone())),
+            None => {
+                let parsed = parse_op(op)?;
+                check_operand(name, op, parsed, target)?;
+                tests.push((parsed, target.clone()));
+            }
         }
     }
 
@@ -324,6 +334,29 @@ fn parse_op(op: &str) -> Result<Op, Error> {
         "any" => Op::Any,
         "all" => Op::All,
         _ => return Err(Error::UnknownFilterOperation { op: op.to_string() }),
+    })
+}
+
+/// Refuse an operand that is not of the kind its operator takes.
+///
+/// The filter alone decides it, whatever kind of value a record holds. `eq`,
+/// `ne` and `contains` take an operand of any kind, `contains` because a list
+/// can hold a value of any kind.
+fn check_operand(name: &str, op: &str, parsed: Op, target: &Value) -> Result<(), Error> {
+    let (taken, takes) = match parsed {
+        Op::Eq | Op::Ne | Op::Contains => return Ok(()),
+        Op::Gt | Op::Gte | Op::Lt | Op::Lte => (target.is_number(), "a number"),
+        Op::StartsWith | Op::EndsWith => (target.is_string(), "a string"),
+        Op::In | Op::Nin | Op::Any | Op::All => (target.is_array(), "a list"),
+    };
+    if taken {
+        return Ok(());
+    }
+    Err(Error::FilterOperandKind {
+        name: name.to_string(),
+        op: op.to_string(),
+        takes,
+        found: describe(target),
     })
 }
 
@@ -709,6 +742,100 @@ fn value_contains_all(field: &Value, target: &Value) -> bool {
         Value::Array(held) => held.iter().any(|item| values_equal(item, want)),
         _ => values_equal(field, want),
     })
+}
+
+// ============================================================================
+// WHAT THE COMPILER TAKES
+// ============================================================================
+
+/// What `compile_filter` takes and refuses, which the filter alone decides.
+#[cfg(test)]
+mod compile_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// The words `filter` is refused with, or `None` where it compiles.
+    fn refusal(filter: &Value) -> Option<String> {
+        let filter = filter.as_object().expect("a filter is a mapping");
+        compile_filter(&filter.clone().into_iter().collect())
+            .err()
+            .map(|error| error.to_string())
+    }
+
+    #[test]
+    fn an_operator_takes_an_operand_of_its_own_kind_and_refuses_any_other() {
+        let operands = [
+            ("null", json!(null)),
+            ("a boolean", json!(true)),
+            ("a number", json!(5)),
+            ("a string", json!("x")),
+            ("a list", json!(["x"])),
+            ("a mapping", json!({"a": 1})),
+        ];
+        for op in ["eq", "ne", "contains"] {
+            for (_, operand) in &operands {
+                assert_eq!(
+                    refusal(&json!({"f": {op: operand}})),
+                    None,
+                    "{op} {operand}"
+                );
+            }
+        }
+        for (op, takes) in [
+            ("gt", "a number"),
+            ("gte", "a number"),
+            ("lt", "a number"),
+            ("lte", "a number"),
+            ("startswith", "a string"),
+            ("endswith", "a string"),
+            ("in", "a list"),
+            ("nin", "a list"),
+            ("any", "a list"),
+            ("all", "a list"),
+        ] {
+            for (kind, operand) in &operands {
+                let words = (*kind != takes).then(|| {
+                    format!(
+                        "\"{op}\" takes {takes}, and {{\"f\": {{\"{op}\": ...}}}} was given {kind}."
+                    )
+                });
+                assert_eq!(
+                    refusal(&json!({"f": {op: operand}})),
+                    words,
+                    "{op} {operand}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_mapping_of_no_operators_is_refused_wherever_a_field_is_given_one() {
+        let words = "{\"f\": {}} names no operator. Give the field one, for example \
+                     {\"f\": {\"exists\": True}}, or leave the field out.";
+        for filter in [
+            json!({"f": {}}),
+            json!({"a": 1, "f": {}}),
+            json!({"$and": [{"f": {}}]}),
+            json!({"$or": [{"a": 1}, {"f": {}}]}),
+            json!({"$not": {"f": {}}}),
+        ] {
+            assert_eq!(refusal(&filter).as_deref(), Some(words), "{filter}");
+        }
+        for filter in [
+            json!({}),
+            json!({"$and": []}),
+            json!({"$or": []}),
+            json!({"$and": [{}]}),
+            json!({"$not": {}}),
+            json!({"f": {"in": []}}),
+            json!({"f": {"nin": []}}),
+            json!({"f": {"any": []}}),
+            json!({"f": {"all": []}}),
+            json!({"f": {"eq": {}}}),
+        ] {
+            assert_eq!(refusal(&filter), None, "{filter}");
+        }
+    }
 }
 
 // ============================================================================

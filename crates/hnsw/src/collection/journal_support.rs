@@ -3,7 +3,8 @@
 //! damaged, the journaled directories at older formats kept as fixtures,
 //! faults armed on a journal's directory, a record of the interval thread's
 //! syncs through that directory, a storage on a medium that refuses every
-//! write, and what a thread says while a test holds a write.
+//! write, what a thread says while a test holds a write, and the log records
+//! at `warn` that a call makes.
 //!
 //! A device fault cannot be produced on demand, so a failure is injected
 //! through a storage whose journal directory fails a chosen write, sync,
@@ -15,18 +16,24 @@
 
 #![allow(clippy::disallowed_types)]
 
+use std::fmt::Write as _;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+use tracing::field::{Field, Visit};
+use tracing::span::{Attributes, Id, Record};
+use tracing::subscriber::NoSubscriber;
+use tracing::{Dispatch, Event, Level, Metadata, Subscriber};
 use zeusdb_vector_core::{
-    encode_journal_record, Dir, Error, Expected, FsStorage, InsertParts, JournalContents,
-    JournalDir, JournalFile, LockFailure, LockGuard, LockMode, Locked, Operation, SegmentBase,
-    SegmentBytes, Staged, Storage, JOURNAL_RECORD_HEADER_BYTES, JOURNAL_RECORD_OVERHEAD_BYTES,
-    SEGMENT_HEADER_BYTES, SEGMENT_ROLL_BYTES,
+    encode_journal_record, encode_legacy_header, read_legacy_journal, read_segment_header, Dir,
+    Error, Expected, FsStorage, InsertParts, JournalContents, JournalDir, JournalFile, LockFailure,
+    LockGuard, LockMode, Locked, Operation, OperationKind, SegmentBase, SegmentBytes, Staged,
+    Storage, JOURNAL_RECORD_HEADER_BYTES, JOURNAL_RECORD_OVERHEAD_BYTES, SEGMENT_HEADER_BYTES,
+    SEGMENT_ROLL_BYTES,
 };
 
 use super::{Collection, Declaration, ParsedRecord};
@@ -94,6 +101,38 @@ impl Drop for TempDir {
 }
 
 // ============================================================================
+// THE CEILING ON A RECORD, LOWERED
+// ============================================================================
+
+/// The ceiling on a record's payload, lowered on this thread so that a test
+/// reaches it with a few bytes, and put back when dropped.
+pub(super) struct LoweredPayload(usize);
+
+impl LoweredPayload {
+    pub(super) fn to(ceiling: usize) -> Self {
+        LoweredPayload(zeusdb_vector_core::PAYLOAD_CEILING.with(|held| held.replace(ceiling)))
+    }
+}
+
+impl Drop for LoweredPayload {
+    fn drop(&mut self) {
+        zeusdb_vector_core::PAYLOAD_CEILING.with(|held| held.set(self.0));
+    }
+}
+
+// ============================================================================
+// THE WORDS OF A SAVE WHOSE JOURNAL DID NOT ROLL
+// ============================================================================
+
+/// What a save into `directory` says after the words of a roll that failed.
+pub(super) fn after_a_failed_roll(directory: &Path) -> String {
+    format!(
+        " The index is saved in {} and has a journal. Call checkpoint() before the next change.",
+        directory.display()
+    )
+}
+
+// ============================================================================
 // THE JOURNAL, READ BACK BY HAND
 // ============================================================================
 
@@ -112,6 +151,32 @@ pub(super) fn rewrite_manifest(directory: &Path, edit: impl FnOnce(&mut Value)) 
         serde_json::to_string_pretty(&m).unwrap(),
     )
     .unwrap();
+}
+
+/// Give the `manifest.json` of the directory at `directory` a time against
+/// that of the journal's directory beside it; see [`date_file`].
+pub(super) fn date_manifest(directory: &Path, order: std::cmp::Ordering) {
+    date_file(&directory.join("manifest.json"), directory, order);
+}
+
+/// Give the file at `file` a time an hour before that of the journal's
+/// directory beside `directory`, the same time, or a time an hour after it,
+/// as `order` puts the file's against it.
+pub(super) fn date_file(file: &Path, directory: &Path, order: std::cmp::Ordering) {
+    let journal = crate::journal::journal_path(directory).unwrap();
+    let changed = std::fs::metadata(journal).unwrap().modified().unwrap();
+    let hour = Duration::from_secs(3600);
+    let time = match order {
+        std::cmp::Ordering::Less => changed - hour,
+        std::cmp::Ordering::Equal => changed,
+        std::cmp::Ordering::Greater => changed + hour,
+    };
+    std::fs::File::options()
+        .write(true)
+        .open(file)
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
 }
 
 fn hex(value: &Value) -> u128 {
@@ -443,6 +508,108 @@ pub(super) fn quarantine_of(directory: &Path) -> Quarantine {
     (files, folders, unsealed)
 }
 
+/// The folder of the quarantine that takes the segments of `segments`, being
+/// named for the checkpoint that the last of them follows.
+pub(super) fn aside_folder(segments: &Segments) -> String {
+    let header = read_segment_header(segments.bytes.last().unwrap(), "last").unwrap();
+    format!("{:032x}-aside", header.base.snapshot)
+}
+
+/// The quarantine that holds `segments` alone, whole, in the folder of
+/// [`aside_folder`].
+pub(super) fn set_aside(segments: &Segments) -> Quarantine {
+    let files = segments
+        .numbers
+        .iter()
+        .zip(&segments.bytes)
+        .map(|(number, bytes)| (format!("{number:020}.zdbseg"), bytes.clone()))
+        .collect();
+    (files, vec![aside_folder(segments)], false)
+}
+
+/// Write the files of `segments` into the journal beside `directory`.
+pub(super) fn put_back(directory: &Path, segments: &Segments) {
+    let journal = FsStorage::at(directory).unwrap().journal_dir();
+    for (number, bytes) in segments.numbers.iter().zip(&segments.bytes) {
+        std::fs::write(journal.segment_path(*number), bytes).unwrap();
+    }
+}
+
+/// Checkpoint `collection`, whose directory is at `directory`, twice, drop
+/// it, and leave its journal with one segment, given back, that follows the
+/// first of the two saves and holds part of one record, under the name of the
+/// segment that follows the second, as a call that stopped inside its first
+/// record and a save that stopped leave it.
+pub(super) fn with_a_torn_namesake(collection: Collection, directory: &Path) -> Segments {
+    collection.checkpoint().unwrap();
+    let mut segments = Segments::of(directory);
+    collection.checkpoint().unwrap();
+    drop(collection);
+    segments.bytes[0].extend_from_slice(&[7; 9]);
+    put_back(directory, &segments);
+    date_manifest(directory, std::cmp::Ordering::Greater);
+    segments
+}
+
+/// What `run` gives, with the log records that this thread makes in it going
+/// to `subscriber`.
+///
+/// A second subscriber, which takes nothing, stays registered from the first
+/// call on. While one alone is registered, `tracing` asks only the thread that
+/// reaches a record's place first whether anything takes that record, so a
+/// test on another thread could switch it off for this one.
+pub(super) fn with_log<T>(
+    subscriber: impl Subscriber + Send + Sync + 'static,
+    run: impl FnOnce() -> T,
+) -> T {
+    static SECOND: OnceLock<Dispatch> = OnceLock::new();
+    SECOND.get_or_init(|| Dispatch::new(NoSubscriber::default()));
+    tracing::subscriber::with_default(subscriber, run)
+}
+
+/// What `run` gives, and each log record at `warn` that this thread made in
+/// it, being its fields in one text.
+pub(super) fn warned<T>(run: impl FnOnce() -> T) -> (T, Vec<String>) {
+    let said = Arc::new(Mutex::new(Vec::new()));
+    let ran = with_log(Warned(Arc::clone(&said)), run);
+    let said = std::mem::take(&mut *said.lock().unwrap());
+    (ran, said)
+}
+
+struct Warned(Arc<Mutex<Vec<String>>>);
+
+struct Fields(String);
+
+impl Visit for Fields {
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        write!(self.0, "{}={value:?} ", field.name()).unwrap();
+    }
+}
+
+impl Subscriber for Warned {
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        *metadata.level() == Level::WARN
+    }
+
+    fn event(&self, event: &Event<'_>) {
+        let mut fields = Fields(String::new());
+        event.record(&mut fields);
+        self.0.lock().unwrap().push(fields.0);
+    }
+
+    fn new_span(&self, _: &Attributes<'_>) -> Id {
+        Id::from_u64(1)
+    }
+
+    fn record(&self, _: &Id, _: &Record<'_>) {}
+
+    fn record_follows_from(&self, _: &Id, _: &Id) {}
+
+    fn enter(&self, _: &Id) {}
+
+    fn exit(&self, _: &Id) {}
+}
+
 // ============================================================================
 // THE FIXTURES AT OLDER FORMATS
 // ============================================================================
@@ -476,6 +643,30 @@ pub(super) fn copy_fixture(name: &str, into: &Path) -> PathBuf {
     let target = into.join(name);
     copy_tree(&fixture_folder(name), &target);
     target.join("journaled.zdb")
+}
+
+/// Write the journal of format version 1 beside the directory at `directory`,
+/// a copy of a fixture, with one more record in front, whose sequence the
+/// directory names as the one it holds. A save that stopped before it emptied
+/// the journal leaves such a file. The sequence of every other record goes up
+/// by one, and what follows the last whole one stays as it is.
+pub(super) fn with_an_earlier_record(directory: &Path) {
+    let file = FsStorage::at(directory).unwrap();
+    let file = file.legacy_journal_path();
+    let bytes = std::fs::read(file).unwrap();
+    let contents = read_legacy_journal(&bytes, "the fixture").unwrap();
+    let first = contents.header.first_sequence;
+    let mut out = encode_legacy_header(contents.header.collection_id, first).to_vec();
+    let mut record = Vec::new();
+    encode_journal_record(first, OperationKind::Clear, &[], &mut record);
+    out.extend_from_slice(&record);
+    for r in &contents.records {
+        encode_journal_record(r.sequence + 1, r.kind, r.payload, &mut record);
+        out.extend_from_slice(&record);
+    }
+    out.extend_from_slice(&bytes[contents.good_bytes as usize..]);
+    std::fs::write(file, out).unwrap();
+    rewrite_manifest(directory, |m| m["journal"]["sequence"] = Value::from(first));
 }
 
 /// What the fixture `name` records.
@@ -604,13 +795,19 @@ impl Arm {
 /// permission. `dir_syncs` fails a sync of the journal directory's own
 /// entries, `quarantine_syncs` a sync of a quarantine folder's, and
 /// `in_place_denied` the sync of the directory in place with the system's
-/// refusal of a missing permission, `removes` the removal of a segment, and
-/// `opens` the opening of a segment for writing. `held` names a segment
-/// another handle holds, letting others read it and nothing more, so its
-/// opening for writing and its removal fail, as that handle makes them fail
-/// on Windows. `copy_before_removal` names where the next removal of a
-/// segment, whether it lands or not, first copies the directory the journal
-/// sits beside, for a test that reads what that directory held then.
+/// refusal of a missing permission, `removes` the removal of a segment,
+/// `asides` its move into the quarantine, and `opens` the opening of a
+/// segment for writing. `opens_denied` fails that opening, and
+/// `permits_denied` a change of a segment's permissions, with the system's
+/// refusal of a missing permission. `gone` fails nothing: it removes the
+/// segment first, as another program can, so the opening or the removal it
+/// is armed on finds no file.
+/// `held` names a segment another handle holds, letting others read it and
+/// nothing more, so its opening for writing, its removal and its move fail,
+/// as that handle makes them fail on Windows. `copy_before_change` names
+/// where the next opening for writing or removal of a segment, whether it
+/// lands or not, first copies the directory the journal sits beside, for a
+/// test that reads what that directory held then.
 #[derive(Debug, Default)]
 pub(super) struct Faults {
     pub(super) writes: Arm,
@@ -623,9 +820,13 @@ pub(super) struct Faults {
     pub(super) quarantine_syncs: Arm,
     pub(super) in_place_denied: Arm,
     pub(super) removes: Arm,
+    pub(super) asides: Arm,
+    pub(super) gone: Arm,
     pub(super) opens: Arm,
+    pub(super) opens_denied: Arm,
+    pub(super) permits_denied: Arm,
     pub(super) held: Mutex<Option<u64>>,
-    pub(super) copy_before_removal: Mutex<Option<PathBuf>>,
+    pub(super) copy_before_change: Mutex<Option<PathBuf>>,
     /// Every sync the interval thread made through this directory.
     pub(super) thread_syncs: ThreadSyncs,
 }
@@ -637,10 +838,10 @@ impl Faults {
     }
 
     /// Copy the directory the journal at `journal` sits beside to where
-    /// `copy_before_removal` names, where it names a place, which this takes.
+    /// `copy_before_change` names, where it names a place, which this takes.
     fn copy_if_asked(&self, journal: &Path) {
         let asked = self
-            .copy_before_removal
+            .copy_before_change
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
@@ -654,6 +855,12 @@ impl Faults {
 
 fn injected() -> io::Error {
     io::Error::other("injected: the device refused it")
+}
+
+/// The system's refusal of a missing permission to write a file.
+fn denied() -> io::Error {
+    let cause = "injected: the file may not be written";
+    io::Error::new(io::ErrorKind::PermissionDenied, cause)
 }
 
 /// The name `Flusher::start` gives the interval policy's thread, by which a
@@ -823,8 +1030,15 @@ impl JournalDir for FaultyDir {
         }))
     }
     fn open_segment(&self, number: u64) -> io::Result<Box<dyn JournalFile>> {
+        self.faults.copy_if_asked(self.inner.path());
+        if self.faults.opens_denied.trips() {
+            return Err(denied());
+        }
         if self.faults.opens.trips() || self.faults.holds(number) {
             return Err(injected());
+        }
+        if self.faults.gone.trips() {
+            std::fs::remove_file(self.inner.segment_path(number))?;
         }
         Ok(Box::new(FaultyFile {
             inner: self.inner.open_segment(number)?,
@@ -832,12 +1046,30 @@ impl JournalDir for FaultyDir {
             number,
         }))
     }
+    fn permit_writes(&self, number: u64, permitted: bool) -> io::Result<bool> {
+        if self.faults.permits_denied.trips() {
+            return Err(denied());
+        }
+        self.inner.permit_writes(number, permitted)
+    }
+    fn mark_changed(&self, number: u64) -> io::Result<()> {
+        self.inner.mark_changed(number)
+    }
     fn remove_segment(&self, number: u64) -> io::Result<()> {
         self.faults.copy_if_asked(self.inner.path());
         if self.faults.removes.trips() || self.faults.holds(number) {
             return Err(injected());
         }
+        if self.faults.gone.trips() {
+            std::fs::remove_file(self.inner.segment_path(number))?;
+        }
         self.inner.remove_segment(number)
+    }
+    fn set_segment_aside(&self, number: u64, folder: &str) -> io::Result<()> {
+        if self.faults.asides.trips() || self.faults.holds(number) {
+            return Err(injected());
+        }
+        self.inner.set_segment_aside(number, folder)
     }
     fn sync(&self) -> io::Result<()> {
         if self.faults.dir_syncs.trips() {
@@ -964,6 +1196,12 @@ impl Storage for FaultyStorage {
     fn journal_exists(&self) -> bool {
         self.inner.journal_exists()
     }
+    fn journal_changed_since_save(&self) -> bool {
+        self.inner.journal_changed_since_save()
+    }
+    fn journal_changed_since_segment(&self, number: u64) -> bool {
+        self.inner.journal_changed_since_segment(number)
+    }
     fn create_journal(&self) -> io::Result<()> {
         self.inner.create_journal()
     }
@@ -987,6 +1225,9 @@ impl Storage for FaultyStorage {
     }
     fn remove_legacy_journal(&self) -> io::Result<()> {
         self.inner.remove_legacy_journal()
+    }
+    fn set_legacy_journal_aside(&self, folder: &str) -> io::Result<()> {
+        self.inner.set_legacy_journal_aside(folder)
     }
     fn sync_in_place(&self) -> io::Result<()> {
         if self.faults.in_place_denied.trips() {
@@ -1072,6 +1313,9 @@ impl JournalDir for RefusingDir {
     fn remove_segment(&self, _number: u64) -> io::Result<()> {
         Err(io::Error::new(self.kind, "the medium refuses writes"))
     }
+    fn set_segment_aside(&self, _number: u64, _folder: &str) -> io::Result<()> {
+        Err(io::Error::new(self.kind, "the medium refuses writes"))
+    }
     /// A medium that refuses every write has nothing of its own to sync.
     fn sync(&self) -> io::Result<()> {
         Ok(())
@@ -1137,6 +1381,12 @@ impl Storage for RefusingStorage {
     fn journal_exists(&self) -> bool {
         self.inner.journal_exists()
     }
+    fn journal_changed_since_save(&self) -> bool {
+        self.inner.journal_changed_since_save()
+    }
+    fn journal_changed_since_segment(&self, number: u64) -> bool {
+        self.inner.journal_changed_since_segment(number)
+    }
     fn create_journal(&self) -> io::Result<()> {
         Err(self.refusal())
     }
@@ -1159,6 +1409,9 @@ impl Storage for RefusingStorage {
         self.inner.read_legacy_journal()
     }
     fn remove_legacy_journal(&self) -> io::Result<()> {
+        Err(self.refusal())
+    }
+    fn set_legacy_journal_aside(&self, _folder: &str) -> io::Result<()> {
         Err(self.refusal())
     }
     /// A medium that refuses every write has nothing of its own to sync.

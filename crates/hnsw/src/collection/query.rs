@@ -69,7 +69,8 @@ use zeusdb_vector_text::{count_query, TermDictionary};
 pub const MAX_ARMS: usize = 8;
 
 /// Candidates each arm of a query over several arms contributes, per unit
-/// of `k`, where the query names no fetch depth.
+/// of `k`, where the query names no fetch depth. That default ends at
+/// `MAX_TOP_K`, the largest fetch a query takes.
 ///
 /// A fused page is cut from the union of the arms' pages, so a record just
 /// outside one arm's page cannot be lifted by its rank on the other, and
@@ -136,7 +137,8 @@ pub struct Query<'a> {
     pub k: usize,
     /// Candidates each arm contributes to the fusion. Unset, it is `k` for
     /// a one arm query, whose page is the arm's own, and [`DEFAULT_FETCH_PER_K`]
-    /// times `k` for a query over several arms; see that constant.
+    /// times `k`, up to the largest fetch, for a query over several arms; see
+    /// that constant.
     pub fetch: Option<usize>,
     /// How the arms' pages become one. Read where there is more than one
     /// arm.
@@ -397,7 +399,7 @@ impl Collection {
             });
         }
         let fetch = query.fetch.unwrap_or(if query.arms.len() > 1 {
-            query.k.saturating_mul(DEFAULT_FETCH_PER_K)
+            query.k.saturating_mul(DEFAULT_FETCH_PER_K).min(MAX_TOP_K)
         } else {
             query.k
         });

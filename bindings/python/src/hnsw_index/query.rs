@@ -8,15 +8,16 @@
 //! held and no engine guard taken, and what the arm carries into the engine
 //! is its terms; see the crate's `tokenizer` module.
 
-use super::input::extract_sparse_vector;
+use super::input::{extract_sparse_vector, text_of};
 use super::HNSWIndex;
 use crate::conversion::{
-    count_if_given, python_dict_to_value_map, value_map_to_python, Real, Real32,
+    copy_of, count_if_given, integer_text, python_dict_to_value_map, value_map_to_python, Items,
+    Real, Real32,
 };
-use crate::PyEngineError;
-use numpy::{PyArray1, PyArrayMethods};
+use crate::{first_use, PyEngineError};
+use numpy::PyArray1;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList};
+use pyo3::types::{PyDict, PyList, PyString};
 use zeusdb_vector_core::{compile_filter, Error, Filter, Fusion, IdfScope, SparseVector};
 use zeusdb_vector_hnsw::{AdmitShape, Arm, Plan, Query, QueryHit, DEFAULT_RRF_K};
 
@@ -108,17 +109,67 @@ fn type_name(value: &Bound<PyAny>) -> String {
         .unwrap_or_else(|_| "an object".to_string())
 }
 
-/// The keys a mapping carries, each as a string.
-fn keys_of(dict: &Bound<PyDict>) -> PyResult<Vec<String>> {
-    dict.keys()
-        .iter()
-        .map(|key| key.extract::<String>())
-        .collect()
+/// The first key of `dict` that is none of `read`, as Python writes it. A key
+/// that is not a `str` is refused with `TypeError`, naming the mapping as
+/// `place`.
+fn unread_key(dict: &Bound<PyDict>, read: &[&str], place: &str) -> PyResult<Option<String>> {
+    for key in dict.keys() {
+        if !key.is_instance_of::<PyString>() {
+            return Err(PyErr::new::<pyo3::exceptions::PyTypeError, _>(format!(
+                "{} keys must be strings, got {}",
+                place,
+                type_name(&key)
+            )));
+        }
+        // A key that does not extract holds a lone surrogate, which none of
+        // `read` holds.
+        if !key
+            .extract::<String>()
+            .is_ok_and(|key| read.contains(&key.as_str()))
+        {
+            return Ok(Some(key.repr()?.to_string()));
+        }
+    }
+    Ok(None)
 }
 
 /// A value under `key`, treating `None` as absent.
 fn present<'py>(dict: &Bound<'py, PyDict>, key: &str) -> PyResult<Option<Bound<'py, PyAny>>> {
     Ok(dict.get_item(key)?.filter(|value| !value.is_none()))
+}
+
+/// The count an arm carries under `key`, where it carries one, refused by
+/// name where it is not an integer or 64 bits do not hold it.
+fn arm_count(
+    dict: &Bound<PyDict>,
+    position: usize,
+    key: &'static str,
+) -> Result<Option<usize>, PyEngineError> {
+    let Some(value) = present(dict, key)? else {
+        return Ok(None);
+    };
+    let py = value.py();
+    match value.extract::<i64>() {
+        Ok(given) => Ok(count_if_given(Some(given), key)?),
+        Err(error) if error.is_instance_of::<pyo3::exceptions::PyTypeError>(py) => {
+            Err(type_error(format!(
+                "arms[{}]['{}'] must be an integer, got {}",
+                position,
+                key,
+                type_name(&value)
+            )))
+        }
+        Err(error) if error.is_instance_of::<pyo3::exceptions::PyOverflowError>(py) => {
+            Err(PyErr::new::<pyo3::exceptions::PyOverflowError, _>(format!(
+                "arms[{}]['{}'] must be an integer that fits in 64 bits, got {}",
+                position,
+                key,
+                integer_text(&value)?
+            ))
+            .into())
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 impl HNSWIndex {
@@ -135,7 +186,7 @@ impl HNSWIndex {
         fetch: Option<usize>,
         fusion: Option<&Bound<PyAny>>,
     ) -> Result<ParsedQuery, PyEngineError> {
-        let arms: Vec<Bound<PyAny>> = arms.extract().map_err(|_| {
+        let Items(arms) = arms.extract::<Items<Bound<PyAny>>>().map_err(|_| {
             type_error(format!(
                 "arms must be a list of dicts, one per arm, got {}",
                 type_name(arms)
@@ -163,7 +214,8 @@ impl HNSWIndex {
     }
 
     /// One arm: a dict naming exactly one of `vector`, `sparse` or
-    /// `text`, with the options that query takes and nothing else.
+    /// `text`, with the options that query takes and nothing else. It is read
+    /// from a copy, since reading a value can run code that changes the dict.
     fn parse_arm(&self, arm: &Bound<PyAny>, position: usize) -> Result<ParsedArm, PyEngineError> {
         let dict = arm.cast::<PyDict>().map_err(|_| {
             type_error(format!(
@@ -173,12 +225,13 @@ impl HNSWIndex {
                 type_name(arm)
             ))
         })?;
-        let named: Vec<&str> = ["vector", "sparse", "text"]
+        let dict = &copy_of(dict)?;
+        let named: Vec<(&str, Bound<PyAny>)> = ["vector", "sparse", "text"]
             .into_iter()
-            .filter(|key| present(dict, key).ok().flatten().is_some())
+            .filter_map(|key| Some((key, present(dict, key).ok().flatten()?)))
             .collect();
-        let kind = match named.as_slice() {
-            [kind] => *kind,
+        let (kind, value) = match named.as_slice() {
+            [(kind, value)] => (*kind, value),
             [] => {
                 return Err(value_error(format!(
                     "arms[{}] names none of 'vector', 'sparse' or 'text'. An arm asks one \
@@ -194,7 +247,7 @@ impl HNSWIndex {
                     position,
                     several
                         .iter()
-                        .map(|key| format!("'{}'", key))
+                        .map(|(key, _)| format!("'{}'", key))
                         .collect::<Vec<String>>()
                         .join(" and ")
                 )))
@@ -205,40 +258,30 @@ impl HNSWIndex {
             "sparse" => &SPARSE_KEYS,
             _ => &TEXT_KEYS,
         };
-        for key in keys_of(dict)? {
-            if !allowed.contains(&key.as_str()) {
-                return Err(value_error(format!(
-                    "arms[{}] carries '{}', which a '{}' arm does not take. It takes {}.",
-                    position,
-                    key,
-                    kind,
-                    allowed
-                        .iter()
-                        .map(|key| format!("'{}'", key))
-                        .collect::<Vec<String>>()
-                        .join(", ")
-                )));
-            }
+        if let Some(key) = unread_key(dict, allowed, &format!("arms[{}]", position))? {
+            return Err(value_error(format!(
+                "arms[{}] carries {}, which a '{}' arm does not take. It takes {}.",
+                position,
+                key,
+                kind,
+                allowed
+                    .iter()
+                    .map(|key| format!("'{}'", key))
+                    .collect::<Vec<String>>()
+                    .join(", ")
+            )));
         }
-        let value = present(dict, kind)?.expect("the arm names the key");
+        if kind != "text" {
+            first_use::numpy(arm.py())?;
+        }
         match kind {
             "vector" => Ok(ParsedArm::Dense {
-                vector: dense_vector(&value, position)?,
-                ef: count_if_given(
-                    present(dict, "ef_search")?
-                        .map(|ef| ef.extract::<i64>())
-                        .transpose()?,
-                    "ef_search",
-                )?,
-                rerank: count_if_given(
-                    present(dict, "rerank")?
-                        .map(|rerank| rerank.extract::<i64>())
-                        .transpose()?,
-                    "rerank",
-                )?,
+                vector: dense_vector(value, position)?,
+                ef: arm_count(dict, position, "ef_search")?,
+                rerank: arm_count(dict, position, "rerank")?,
             }),
             "sparse" => {
-                let vector = extract_sparse_vector(&value)
+                let vector = extract_sparse_vector(value)
                     .map_err(|detail| value_error(format!("arms[{}] {}", position, detail)))?;
                 let idf = parse_idf(dict, position)?;
                 // A space with a text layer takes text alone, since its
@@ -254,12 +297,13 @@ impl HNSWIndex {
                 Ok(ParsedArm::Sparse { vector, idf })
             }
             _ => {
-                let text = value.extract::<String>().map_err(|_| {
-                    type_error(format!(
-                        "arms[{}]['text'] must be a str, got {}",
-                        position,
-                        type_name(&value)
-                    ))
+                let text = text_of(value).map_err(|words| {
+                    let words = format!("arms[{}]['text'] {}", position, words);
+                    if value.is_instance_of::<PyString>() {
+                        value_error(words)
+                    } else {
+                        type_error(words)
+                    }
                 })?;
                 // The tokenizer runs here, under the interpreter lock the
                 // caller holds and under no engine guard. Its own failure
@@ -278,10 +322,7 @@ impl HNSWIndex {
 /// integer or floating dtype.
 fn dense_vector(value: &Bound<PyAny>, position: usize) -> Result<Vec<f32>, PyEngineError> {
     if let Ok(array) = value.cast::<PyArray1<f32>>() {
-        return Ok(super::input::c_ordered(array)?
-            .readonly()
-            .as_slice()?
-            .to_vec());
+        return Ok(super::input::c_ordered(array)?.as_slice()?.to_vec());
     }
     if let Ok(array) = value.cast::<PyArray1<f64>>() {
         #[expect(
@@ -289,7 +330,6 @@ fn dense_vector(value: &Bound<PyAny>, position: usize) -> Result<Vec<f32>, PyEng
             reason = "a value narrowed to the f32 the index stores, not an offset, a count, an index or an id"
         )]
         return Ok(super::input::c_ordered(array)?
-            .readonly()
             .as_slice()?
             .iter()
             .map(|&component| component as f32)
@@ -305,14 +345,14 @@ fn dense_vector(value: &Bound<PyAny>, position: usize) -> Result<Vec<f32>, PyEng
         )));
     }
     value
-        .extract::<Vec<Real32>>()
+        .extract::<Items<Real32>>()
         .map(Real32::values)
-        .map_err(|_| {
-            type_error(format!(
-                "arms[{}]['vector'] must be a list of numbers or a one dimensional array, got {}",
-                position,
-                type_name(value)
-            ))
+        .map_err(|error| {
+            let expected = format!(
+                "arms[{}]['vector'] must be a list of numbers or a one dimensional array",
+                position
+            );
+            super::input::refused_vector(error, value, &expected, 1).into()
         })
 }
 
@@ -348,24 +388,37 @@ fn parse_fusion(value: Option<&Bound<PyAny>>) -> Result<Fusion, PyEngineError> {
     let (kind, k) = if let Ok(name) = value.extract::<String>() {
         (name, None)
     } else if let Ok(dict) = value.cast::<PyDict>() {
-        for key in keys_of(dict)? {
-            if !FUSION_KEYS.contains(&key.as_str()) {
-                return Err(value_error(format!(
-                    "fusion carries '{}', and a fusion is {{'type': 'rrf', 'k': 60.0}}.",
-                    key
-                )));
-            }
+        if let Some(key) = unread_key(dict, &FUSION_KEYS, "fusion")? {
+            return Err(value_error(format!(
+                "fusion carries {}, and a fusion is {{'type': 'rrf', 'k': 60.0}}.",
+                key
+            )));
         }
-        let kind = present(dict, "type")?
-            .ok_or_else(|| {
-                value_error("fusion is missing 'type', which names the rule; 'rrf' is the one this build has.".to_string())
-            })?
-            .extract::<String>()
-            .map_err(|_| type_error("fusion['type'] must be a str".to_string()))?;
+        let kind = present(dict, "type")?.ok_or_else(|| {
+            value_error(
+                "fusion is missing 'type', which names the rule; 'rrf' is the one this build has."
+                    .to_string(),
+            )
+        })?;
+        let Ok(kind) = kind.cast::<PyString>() else {
+            return Err(type_error(format!(
+                "fusion['type'] must be a str, got {}",
+                type_name(&kind)
+            )));
+        };
+        // A name holding a lone surrogate is the name of no fusion, and is
+        // refused below with what UTF-8 cannot encode replaced.
+        let kind = kind.to_string_lossy().into_owned();
         let k = present(dict, "k")?
-            .map(|k| k.extract::<Real>().map(|Real(k)| k))
-            .transpose()
-            .map_err(|_| type_error("fusion['k'] must be a number".to_string()))?
+            .map(|k| {
+                k.extract::<Real>().map(|Real(k)| k).map_err(|_| {
+                    type_error(format!(
+                        "fusion['k'] must be a number, got {}",
+                        type_name(&k)
+                    ))
+                })
+            })
+            .transpose()?
             .map(|k| {
                 super::input::narrowed_finite(&[k])
                     .map(|held| held[0])

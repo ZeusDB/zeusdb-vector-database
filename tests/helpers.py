@@ -537,8 +537,137 @@ def refusal(call):
 def as_python_complex_is(words, value):
     """`words`, a refusal of a Python complex, as it reads for `value`, a
     NumPy complex value: naming its type by its module and its qualified name
-    where Python's float protocol names a type, and by its name where a
-    sparse declaration names one."""
+    where Python's float protocol names a type, and by its name where the
+    engine names one."""
+    import re
     kind = type(value)
-    return (words.replace("not complex", f"not {kind.__module__}.{kind.__qualname__}")
-            .replace("of type complex,", f"of type {kind.__name__},"))
+    words = words.replace("not complex", f"not {kind.__module__}.{kind.__qualname__}")
+    return re.sub(r"\bcomplex\b", kind.__name__, words)
+
+
+# The start of a program that reads its own stderr or stdout, whichever
+# ZEUSDB_LOG_TARGET names. beside_a_full_pipe() puts a pipe in place of the
+# stream, fills it, and makes `call`. A thread of the program then calls
+# `meanwhile`, reads the pipe to its end, and the lines are returned. The
+# interpreter goes from one thread to another only where a thread releases it,
+# so a call that waits for the pipe with the interpreter held never ends. A
+# limit that needs no interpreter ends the program then, and says in stdout
+# where each thread is.
+OWN_PIPE = r"""
+import faulthandler, os, sys, threading
+stream = {"stdout": 1, "stderr": 2}[os.environ["ZEUSDB_LOG_TARGET"]]
+said = open(os.dup(1), "w", buffering=1)
+faulthandler.dump_traceback_later(60, exit=True, file=said)
+sys.setswitchinterval(1000)
+
+
+def beside_a_full_pipe(call, meanwhile=lambda: None):
+    kept = os.dup(stream)
+    reads, writes = os.pipe()
+    os.dup2(writes, stream)
+    os.close(writes)
+    fill = threading.Thread(target=os.write, args=(stream, b"\n" * 200_000))
+    fill.start()
+    os.read(reads, 1)
+    parts, begin = [], threading.Lock()
+
+    def read():
+        with begin:
+            meanwhile()
+            while part := os.read(reads, 1000):
+                parts.append(part)
+
+    begin.acquire()
+    reader = threading.Thread(target=read)
+    reader.start()
+    begin.release()
+    call()
+    fill.join()
+    os.dup2(kept, stream)
+    reader.join()
+    os.close(kept)
+    os.close(reads)
+    return b"".join(parts).decode().split("\n")
+"""
+
+
+# ============================================================================
+# A THREAD THAT WAITS AT A LOCK OF AN INDEX
+# ============================================================================
+#
+# The start of a program. `wait_at_a_lock` takes an index of dim 64 and searches
+# it a thousand times while two threads add to it, so the thread that calls it
+# waits at a lock of the index many times.
+WAIT_AT_A_LOCK = """
+import threading
+
+
+def wait_at_a_lock(index):
+    rows = [[float((row * 31 + at * 7) % 97) for at in range(64)] for row in range(200)]
+    index.add({"ids": [str(row) for row in range(200)], "vectors": rows})
+    over = threading.Event()
+
+    def add(row):
+        while not over.is_set():
+            index.add({"ids": [str(row)], "vectors": [rows[row]]})
+            row = (row + 2) % 200
+
+    threads = [threading.Thread(target=add, args=(first,)) for first in (0, 1)]
+    for thread in threads:
+        thread.start()
+    for search in range(1000):
+        assert len(index.search(rows[search % 200], top_k=3)) == 3
+    over.set()
+    for thread in threads:
+        thread.join()
+
+
+"""
+
+
+# ============================================================================
+# A LOG FILE THAT IS READ
+# ============================================================================
+#
+# A call of the engine gives up where the system holds one write of the log file
+# for a second. A close then returns while records wait, and a later close goes on
+# from there.
+#
+# The start of a program. in_full() makes `close`, and makes it again until it
+# closes the file where it lasted a second, for a minute at most. `waited` says
+# whether an earlier call lasted a second, after which a close can return at once.
+IN_FULL = """
+import time
+
+
+def in_full(close, waited=False):
+    began = time.perf_counter()
+    while not (closed := close()):
+        lasted = time.perf_counter() - began
+        if lasted >= 60 or not (waited or lasted >= 1):
+            break
+        time.sleep(0.01)
+    return closed
+
+
+"""
+
+_EXIT_IN_FULL = IN_FULL + """
+import atexit
+register = atexit.register
+
+
+def register_in_full(hook, *args, **named):
+    if getattr(hook, "__name__", None) == "_close_log_file":
+        return register(in_full, lambda: hook() is not None)
+    return register(hook, *args, **named)
+
+
+atexit.register = register_in_full
+"""
+
+
+def ends_in_full(script):
+    """`script`, as a program whose hook at exit closes the log file with
+    in_full(). Each line of `script` keeps its number."""
+    return f"exec({_EXIT_IN_FULL!r}, {{}});{script}"

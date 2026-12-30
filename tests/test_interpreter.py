@@ -11,26 +11,32 @@ another Python thread release it there. Every method of a Python class runs
 with the interpreter held, so a release that finds the stopped thread waiting
 shows that the call it stopped did not hold the interpreter at that point.
 Where the call holds it, the releasing thread cannot run until the pause gives
-up at its limit, and the release then finds no thread waiting. Every wait in
-this module ends at a pause's limit, at a join's or at a forked child's alarm,
-so no check hangs the suite.
+up at its limit, and the release then finds no thread waiting. The last
+checks make a log record or a span with a private function of `_engine`, in a
+program of their own. Every wait in this module ends at a pause's limit, at a
+join's, at a forked child's alarm or at the limit of such a program, so no
+check hangs the suite.
 
-`_Pause` exists only in an extension built with the binding's `test-support`
-feature,
+`_Pause` and those functions exist only in an extension built with the
+binding's `test-support` feature,
 
     maturin develop --release --features test-support
 
 and on any other build every check here fails with words that say so.
 """
 
+import json
 import os
 import signal
+import subprocess
+import sys
 import threading
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
+from helpers import OWN_PIPE
 from zeusdb_vector_database import VectorDatabase, _engine
 
 Pause = getattr(_engine, "_Pause", None)
@@ -539,3 +545,191 @@ def test_a_generated_id_moves_past_a_vec_id_installed_while_its_add_waited():
                                                               return_vector=False)}
     assert held == {"vec_1": {"who": "named"}, "vec_2": {"who": "generated"}}, held
     assert len(index) == 2
+
+
+# ============================================================================
+# The creation and the drop of an index
+# ============================================================================
+
+
+@pytest.mark.parametrize("quantization", [None, PQ, {"type": "int8"}], ids=["raw", "pq", "int8"])
+def test_create_builds_the_index_with_the_interpreter_released(quantization):
+    """`create()` builds the index in the released part of its call. The main
+    thread stops there, and a second Python thread runs and releases it while
+    it waits, then the call returns the index."""
+    pause = new_pause()
+    releaser = Worker(lambda: release_once_reached(pause)).start()
+    try:
+        pause.arm_next_call()
+        index = VectorDatabase().create("hnsw", dim=DIM, quantization_config=quantization)
+    finally:
+        Pause.disarm()
+        pause.release()
+        releaser.finish()
+    assert releaser.result() == ("create()", True)
+    assert index.dim == DIM
+
+
+def test_an_index_drops_with_the_interpreter_released():
+    """The drop of an index waits for the thread that syncs its journal, so
+    other Python threads run beside it."""
+    pause = new_pause()
+    held = [plain_index()]
+    releaser = Worker(lambda: release_once_reached(pause)).start()
+    try:
+        pause.arm_next_call()
+        held.clear()
+    finally:
+        Pause.disarm()
+        pause.release()
+        releaser.finish()
+    assert releaser.result() == ("drop", True)
+
+
+# ============================================================================
+# A log record of a thread that has released the interpreter
+# ============================================================================
+
+
+def run_beside_its_own_pipe(script, cwd):
+    """Run `script` after `OWN_PIPE` in a fresh interpreter in `cwd`, with the
+    engine's records on stderr."""
+    if Pause is None:
+        pytest.fail(MISSING, pytrace=False)
+    env = {name: value for name, value in os.environ.items()
+           if not name.startswith("ZEUSDB_") and name != "RUST_LOG"}
+    env.update(ZEUSDB_LOG_LEVEL="error", ZEUSDB_LOG_TARGET="stderr", ZEUSDB_LOG_FORMAT="human")
+    program = subprocess.run([sys.executable, "-c", OWN_PIPE + script], cwd=cwd, env=env,
+                             capture_output=True, text=True, timeout=JOIN_LIMIT + LIMIT)
+    assert program.returncode == 0, (program.stdout, program.stderr[-2000:])
+
+
+def test_a_record_is_written_where_the_interpreter_was_released_without_a_mark(tmp_path):
+    """The writer of a record asks Python whether its thread holds the
+    interpreter, and neither ends the process nor waits for the interpreter
+    where the thread released it by itself."""
+    run_beside_its_own_pipe("""
+from zeusdb_vector_database import _engine
+lines = beside_a_full_pipe(_engine._record_beside_release)
+assert sum("A record beside the release" in line for line in lines) == 1, lines
+os._exit(0)
+""", tmp_path)
+
+
+def test_a_record_is_written_where_a_released_call_took_the_interpreter_back(tmp_path):
+    """A released part of a call can take the interpreter back, and a record
+    that it makes then is written with the interpreter released."""
+    run_beside_its_own_pipe("""
+from zeusdb_vector_database import _engine
+lines = beside_a_full_pipe(_engine._record_in_attach)
+assert sum("A record in an attach" in line for line in lines) == 1, lines
+os._exit(0)
+""", tmp_path)
+
+
+# ============================================================================
+# A fork while a thread is inside the log filter, or at its end
+# ============================================================================
+
+
+_BESIDE_A_THREAD = """
+import ctypes, os, signal, sys, threading
+import numpy as np
+from zeusdb_vector_database import VectorDatabase, _engine
+index = VectorDatabase().create("hnsw", dim=2, expected_size=10)
+index.add({"ids": ["a", "b"], "embeddings": np.eye(2, dtype=np.float32)})
+
+def search(top_k):
+    index.search(np.eye(2, dtype=np.float32), top_k=top_k)
+
+def fork():
+    child = os.fork()
+    if child == 0:
+        signal.signal(signal.SIGALRM, signal.SIG_DFL)
+        signal.alarm(20)
+    return child
+
+def code_of(child):
+    return os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
+
+"""
+
+
+def searches_logged(script, cwd):
+    """Run `script` in a program whose log filter names the span of the pause, by
+    a pattern for its field, and the one of a search for several vectors. Return
+    what it prints, and the `top_k` of each such search that the log says is
+    complete."""
+    if Pause is None:
+        pytest.fail(MISSING, pytrace=False)
+    env = {name: value for name, value in os.environ.items() if not name.startswith("ZEUSDB_")}
+    env.update(RUST_LOG="[with_a_pause{value=pau.*}]=error,[search_batch]=debug",
+               ZEUSDB_LOG_TARGET="stderr", ZEUSDB_LOG_FORMAT="json")
+    program = subprocess.run([sys.executable, "-W", "ignore", "-c", _BESIDE_A_THREAD + script], cwd=cwd, env=env,
+                             capture_output=True, text=True, timeout=JOIN_LIMIT + LIMIT)
+    assert program.returncode == 0, (program.stdout, program.stderr[-2000:])
+    return program.stdout, [record["span"]["top_k"] for record in map(json.loads, program.stderr.splitlines())
+                            if record["fields"].get("operation") == "batch_search_complete"]
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="os.fork exists on POSIX alone")
+@pytest.mark.parametrize("later, in_a_child", [(False, False), (True, False), (True, True)],
+                         ids=["as-made", "after-that", "in-a-child"])
+def test_a_search_goes_on_while_a_thread_is_inside_a_filter_that_names_a_span(tmp_path, later, in_a_child):
+    """A thread is inside the log filter where the filter reads a field of a
+    span, as the span is made or after that. It stays there while the program
+    forks and the child searches, writes its record and ends, and while the
+    parent searches. In the second and the third case the parent has searched
+    before, and in the third the program is itself a forked child."""
+    printed, logged = searches_logged(f"""
+if {in_a_child}:
+    first = fork()
+    if first:
+        os._exit(code_of(first))
+if {later}:
+    search(3)
+pause = _engine._Pause({LIMIT})
+def inside():
+    pause.arm_next_call()
+    _engine._span_with_a_pause({later})
+thread = threading.Thread(target=inside)
+thread.start()
+assert pause.wait_reached() == "a field of a span"
+child = fork()
+if child == 0:
+    search(1)
+    sys.exit()
+ended = code_of(child)
+search(2)
+print("the child ended with", ended, "and the thread was inside", pause.release(), flush=True)
+thread.join()
+os._exit(0)
+""", tmp_path)
+    assert printed == "the child ended with 0 and the thread was inside True\n"
+    assert logged == [3] * later + [1, 2]
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="os.fork exists on POSIX alone")
+@pytest.mark.parametrize("end", ["os._exit(0)", "sys.exit()", "ctypes.CDLL(None).exit(0)"],
+                         ids=["at-once", "python", "exit"])
+def test_a_child_logs_and_ends_while_a_thread_of_its_parent_ends(tmp_path, end):
+    """A thread that has logged is at its end, and waits there if it asks for
+    memory. The program forks, and a new thread of the child searches and writes
+    its record. Then the child ends, at once, as a Python program does or by
+    `exit()` of the C library."""
+    printed, logged = searches_logged(f"""
+search(3)
+_engine._end_a_thread()
+child = fork()
+if child == 0:
+    thread = threading.Thread(target=search, args=(1,))
+    thread.start()
+    thread.join()
+    {end}
+print("the child ended with", code_of(child), flush=True)
+_engine._let_it_end()
+search(2)
+os._exit(0)
+""", tmp_path)
+    assert printed == "the child ended with 0\n"
+    assert logged == [3, 1, 2]

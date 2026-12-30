@@ -124,9 +124,13 @@ mod lock_tests;
 mod mutation_tests;
 #[cfg(test)]
 mod numbering_tests;
+#[cfg(test)]
+mod overwrite_tests;
 mod page;
 mod persist;
-pub(crate) use persist::{BoundSources, DumpOutcome};
+pub(crate) use persist::{
+    holds_a_segment, journal_beside, BoundSources, CheckpointKind, DumpOutcome,
+};
 #[cfg(test)]
 mod persist_tests;
 #[cfg(test)]
@@ -330,6 +334,13 @@ pub trait OperationSink: Send + std::fmt::Debug {
     /// before.
     fn roll(&mut self, base: SegmentBase) -> Result<(), Error> {
         let _ = base;
+        Ok(())
+    }
+
+    /// Delete what a load leaves until its caller has the load's report,
+    /// being the segment of another save that the load passed over. Called
+    /// before any mutation. The default has nothing to delete.
+    fn end_load(&mut self) -> Result<(), Error> {
         Ok(())
     }
 
@@ -1282,11 +1293,11 @@ pub(crate) struct TextLayer {
 /// below it, and each is taken alone.
 ///
 /// Taking the same guard twice on one thread is forbidden even for reads.
-/// The standard library queues readers behind a waiting writer, so a second
-/// read on the thread already holding one deadlocks the moment a writer lands
-/// between them. The registry asserts this on every acquisition in a debug build,
-/// so it fires in an ordinary single threaded test rather than waiting for a
-/// writer to land in the window.
+/// A reader queues behind a waiting writer, so a second read on the thread
+/// already holding one deadlocks the moment a writer lands between them. The
+/// registry asserts this on every acquisition in a debug build, so it fires in
+/// an ordinary single threaded test rather than waiting for a writer to land in
+/// the window.
 pub struct Collection {
     /// The vector spaces, in declaration order, which is their lock order.
     /// The first is always the dense space the binding declares; see
@@ -1978,6 +1989,27 @@ impl Collection {
         }
     }
 
+    /// End the load that gave this collection, once the caller has given the
+    /// warnings of its [`crate::Recovery`] and before it changes the
+    /// collection. The load leaves the last segment of another save where it
+    /// is if that holds no record, since nothing else on the disk shows that
+    /// save, and this deletes it. A process that stops before that finds the
+    /// segment at the next load, which gives the same warning. One that will
+    /// not go is tried again by the next save of the caller's into the
+    /// directory of its journal.
+    pub fn end_load(&self) -> Result<(), Error> {
+        let _writers = self.writers.lock().unwrap();
+        self.end_load_locked()
+    }
+
+    /// [`Collection::end_load`], with the mutation guard already held.
+    pub(crate) fn end_load_locked(&self) -> Result<(), Error> {
+        match self.sink.lock().unwrap().attached.as_mut() {
+            Some(sink) => sink.end_load(),
+            None => Ok(()),
+        }
+    }
+
     /// The refusal a collection read only meets for a mutation, a checkpoint
     /// and a journal, where its sink takes nothing.
     pub(crate) fn sink_refusal(&self) -> Option<Error> {
@@ -2404,10 +2436,11 @@ impl Collection {
     // The reads a caller holding the interpreter makes without waiting.
     // Each is the accessor of its name without the `try_` prefix, taking
     // every guard it takes without waiting, and gives `None` where a writer
-    // holds one of them or a panic poisoned one. The binding asks one of
-    // these with the interpreter held, and asks the waiting accessor with
-    // the interpreter released only where it gives `None`, so a cheap call
-    // pays no hand-off of the interpreter and never waits with it held.
+    // holds one of them, a thread waits for one or a panic poisoned one. The
+    // binding asks one of these with the interpreter held, and asks the
+    // waiting accessor with the interpreter released only where it gives
+    // `None`, so a cheap call pays no hand-off of the interpreter and never
+    // waits with it held.
     // ------------------------------------------------------------------
 
     /// [`Collection::len`] without waiting.
@@ -3069,6 +3102,16 @@ mod tests {
             || {
                 assert_eq!(collecting.try_training_progress(), None);
                 assert_eq!(collecting.try_training_vectors_needed(), None);
+            },
+        );
+        while_held(
+            |tx, rx| {
+                let _training = trained.training_ids.write().unwrap();
+                held(tx, rx);
+            },
+            || {
+                assert_eq!(trained.try_training_progress(), None);
+                assert_eq!(trained.try_training_vectors_needed(), None);
             },
         );
 

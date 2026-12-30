@@ -40,6 +40,7 @@ use pyo3::types::PyString;
 use zeusdb_vector_core::Error;
 use zeusdb_vector_hnsw::{SimpleTokenizer, Tokenizer, TokenizerConfig};
 
+use crate::interpreter::attach;
 use crate::PyEngineError;
 
 /// A Python callable as the engine's tokenizer. Declared `external`, which
@@ -50,7 +51,7 @@ pub(crate) struct PyTokenizer {
 
 impl Tokenizer for PyTokenizer {
     fn tokenize(&self, text: &str, term: &mut dyn FnMut(&str)) -> Result<(), Error> {
-        Python::attach(|py| {
+        attach(|py| {
             let terms = self.callable.bind(py).call1((text,)).map_err(failed)?;
             for item in terms.try_iter().map_err(failed)? {
                 let item = item.map_err(failed)?;

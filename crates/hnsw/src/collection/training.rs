@@ -326,7 +326,6 @@ impl Collection {
                 // The one point where the scales go from absent to fitted,
                 // stamped as the codebook's path is.
                 *self.dense().training_completed_at.write().unwrap() = Some(completed_at);
-                self.release_training_ids();
                 // The codec becomes the space's, and its presence is the
                 // trained flag every reader asks; see the field.
                 if self.dense().install_int8_codec(Arc::new(codec)).is_err() {
@@ -335,6 +334,7 @@ impl Collection {
                     );
                     return Err("The scalar codec was already fitted".to_string());
                 }
+                self.release_training_ids();
                 debug!(target: LOG_TARGET, operation = "int8_rebuild_start",
                     "Rebuilding index over scalar rows"
                 );
@@ -364,6 +364,10 @@ impl Collection {
     /// 10,000 the buffer has grown to 16,384 slots of a 24 byte `String`
     /// header by then, being 393,216 bytes inside `index_bookkeeping_memory_mb`
     /// that the release gives back.
+    ///
+    /// The training installs the quantizer before it calls this. A reader
+    /// that takes the ids first and then asks whether the quantizer is fitted
+    /// finds it fitted wherever a training has cleared them.
     fn release_training_ids(&self) {
         let mut training_ids = self.training_ids.write().unwrap();
         training_ids.clear();
@@ -911,11 +915,12 @@ impl Collection {
     /// quantization.
     pub fn training_progress(&self) -> f32 {
         if let Some(config) = &self.dense().quantization_config {
+            // The ids are held first; see `release_training_ids`.
+            let training_ids = self.training_ids.read().unwrap();
             // If the quantizer is fitted, always return 100%
             if self.can_use_quantization() {
                 return 100.0;
             }
-            let training_ids = self.training_ids.read().unwrap();
             (training_ids.len() as f32 / config.training_size as f32 * 100.0).min(100.0)
         } else {
             0.0
@@ -928,20 +933,22 @@ impl Collection {
         let Some(config) = &self.dense().quantization_config else {
             return Some(0.0);
         };
+        // The ids are held first; see `release_training_ids`.
+        let training_ids = self.training_ids.try_read()?;
         if self.dense().try_can_use_quantization()? {
             return Some(100.0);
         }
-        let training_ids = self.training_ids.try_read()?;
         Some((training_ids.len() as f32 / config.training_size as f32 * 100.0).min(100.0))
     }
 
     /// Get number of training vectors still needed
     pub fn training_vectors_needed(&self) -> usize {
         if let Some(config) = &self.dense().quantization_config {
+            // The ids are held first; see `release_training_ids`.
+            let training_ids = self.training_ids.read().unwrap();
             if self.training_threshold_reached.load(Ordering::Acquire) {
                 0
             } else {
-                let training_ids = self.training_ids.read().unwrap();
                 config.training_size.saturating_sub(training_ids.len())
             }
         } else {
@@ -955,10 +962,11 @@ impl Collection {
         let Some(config) = &self.dense().quantization_config else {
             return Some(0);
         };
+        // The ids are held first; see `release_training_ids`.
+        let training_ids = self.training_ids.try_read()?;
         if self.training_threshold_reached.load(Ordering::Acquire) {
             return Some(0);
         }
-        let training_ids = self.training_ids.try_read()?;
         Some(config.training_size.saturating_sub(training_ids.len()))
     }
 

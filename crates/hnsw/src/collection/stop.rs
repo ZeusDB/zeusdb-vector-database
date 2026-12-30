@@ -83,16 +83,21 @@ impl Collection {
         match panic::catch_unwind(AssertUnwindSafe(call)) {
             Ok(result) => result,
             Err(payload) => {
+                let mut stops = false;
                 let stop = self.stopped.get_or_init(|| {
+                    stops = true;
                     let cause = panic_words(&*payload);
+                    Stop { operation, cause }
+                });
+                // The index is stopped, and no lock is held, at its record.
+                if stops {
                     error!(
                         target: LOG_TARGET,
                         operation = operation,
-                        cause = %cause,
+                        cause = %stop.cause,
                         "A call failed inside the engine and stopped the index, which refuses every call from now on"
                     );
-                    Stop { operation, cause }
-                });
+                }
                 Err(stop.refusal().into())
             }
         }

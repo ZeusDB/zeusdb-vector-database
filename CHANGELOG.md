@@ -7,7 +7,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [Unreleased]
+## [0.15.2] - 2027-01-03
+
+### Added
+
+- **`load()` raises `FileNotFoundError` for a directory whose journal has no segment file left, and `RuntimeError` for one of an earlier format beside a journal of segments, or for an earlier copy beside a damaged journal of a later save.** `load(checkpoint_only=True)` opens each of them as of its last save.
+
+- **`load()` gives a `RuntimeWarning` where a journal may hold changes that the index does not.** The warning names the journal and says what to do.
+
+- **`load()` moves the journal files that an earlier save or upgrade left beside a directory into the `quarantine` folder of the journal.** A `RuntimeWarning` or a log record names the folder and says when you can delete it.
+
+- **`save()` raises `RuntimeError` beside a journal that the index does not record to, before it writes anything.** The error names the journal and the ways to go on.
+
+- **A filter raises `ValueError` for an operand that its operator does not take, and for a field with an empty `dict`.** The rule is the same in `search()`, `query()`, `explain()`, `count()`, `delete()` and `remove_where()`.
+
+- **`add()` gives one `UserWarning` for each call with keys that it does not read.** The warning names the keys, and the records are stored.
+
+- **`create()` raises `ValueError` for a `lazy_threshold_percent` above 100.** A saved directory with a larger value opens.
+
+- **The import gives a `UserWarning` for each log setting in the environment whose value it does not know, and uses the default.** An empty value counts as unset, and so does an empty `RUST_LOG` or `level`.
+
+- **A child process that `fork()` or `multiprocessing` starts writes the engine's records where the settings name.** After `fork()` it searches, trains and loads on threads of its own.
+
+### Changed
+
+- **An error of `create()`, `add()`, `search()` or `query()` about a vector, a record, an arm or a key names what was given and what to pass.** For a filter without a condition, the error of `delete()` and `remove_where()` names `clear()`.
+
+- **On a journaled index, a removal whose IDs take more than 65 MiB raises `ValueError`, and so does `update_metadata()` or `add_metadata()` with that much metadata.** The error says to use several calls or less metadata.
+
+- **`create()` lists its arguments and their defaults in its signature, and reads an integer of any type, such as a NumPy integer, as the Python integer.**
+
+- **The memory warning of `create()` for `quantized_only` names a record count from which the index takes less memory than one without quantization.** Where there is no such count, it names the setting to use.
+
+- **With several arms, `fetch` in `query()` and `explain()` defaults to five times `top_k`, up to 65,536.**
+
+- **The import leaves the warnings setup, the environment of the process, and each logger to which the program gave a handler as they are.**
+
+- **The log file holds each record of the engine and of `get_logger()` whole and in UTF-8, and each JSON record on one line.** A relative `ZEUSDB_LOG_FILE` names one folder for the life of the process.
+
+- **Other Python threads run while the engine writes a log record to stderr or stdout, or waits for the log file.** A record waits for its place in the file, for up to one second where the file takes nothing.
+
+- **The records of `get_logger()` hold their fields in both formats, with the `str()` of a value that JSON has no type for.** In JSON, a field with the name of a part of the record gets an underscore after its name, and `stack_info` holds the stack of a record that is made with `stack_info=True`.
+
+- **A record of `get_logger()` goes to stderr where no log file is open, in the format that is set.** `ZEUSDB_LOG_CONSOLE=false` keeps records off stderr while a log file is open.
+
+- **`shutdown_logging()` writes the waiting records and closes the log file for the engine and for `get_logger()`.**
+
+- **Each public name has a docstring with its arguments, its result and its errors, and `HNSWIndex` and `AddResult` name `zeusdb_vector_database` as their module.**
 
 ### Internal
 

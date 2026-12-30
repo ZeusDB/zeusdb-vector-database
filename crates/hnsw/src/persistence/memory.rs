@@ -235,6 +235,14 @@ impl Storage for MemStorage {
         false
     }
 
+    fn journal_changed_since_save(&self) -> bool {
+        false
+    }
+
+    fn journal_changed_since_segment(&self, _number: u64) -> bool {
+        false
+    }
+
     fn create_journal(&self) -> io::Result<()> {
         Err(Self::unsupported("journal"))
     }
@@ -263,6 +271,10 @@ impl Storage for MemStorage {
 
     fn remove_legacy_journal(&self) -> io::Result<()> {
         Ok(())
+    }
+
+    fn set_legacy_journal_aside(&self, _folder: &str) -> io::Result<()> {
+        Err(Self::unsupported("journal"))
     }
 
     fn sync_in_place(&self) -> io::Result<()> {
@@ -346,6 +358,10 @@ impl JournalDir for NoJournal {
     }
 
     fn remove_segment(&self, _number: u64) -> io::Result<()> {
+        Err(Self::refused())
+    }
+
+    fn set_segment_aside(&self, _number: u64, _folder: &str) -> io::Result<()> {
         Err(Self::refused())
     }
 

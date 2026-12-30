@@ -12,17 +12,18 @@ use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use serde_json::json;
+use serde_json::{json, Value};
 use zeusdb_vector_core::{
     Dir, Error, FsStorage, JournalDir, LockFailure, LockMode, Locked, Staged, Storage,
 };
 
 use super::journal_support::{
-    copy_fixture, files_under, fixture_expected, holds_fixture, manifest, RefusingStorage, TempDir,
-    FIXTURES,
+    copy_fixture, copy_tree, date_manifest, files_under, fixture_expected, holds_fixture, manifest,
+    put_back, quarantine_of, rewrite_manifest, set_aside, with_a_torn_namesake, FaultyStorage,
+    RefusingStorage, Segments, TempDir, FIXTURES,
 };
 use super::{Collection, Declaration, ParsedRecord};
-use crate::journal::{Durability, JournalPolicy};
+use crate::journal::{journal_path, Durability, JournalPolicy, Note};
 
 const KINDS: [io::ErrorKind; 2] = [
     io::ErrorKind::ReadOnlyFilesystem,
@@ -226,6 +227,343 @@ fn a_journal_of_segments_with_a_torn_tail_and_a_torn_roll_opens_read_only() {
     unchanged(&files_under(&[&path, &journal]));
 }
 
+/// A journal that holds no segment is noted, or its directory refused, on
+/// such a medium as on any other, and nothing on the medium changes.
+#[test]
+fn a_journal_that_holds_no_segment_is_noted_or_refused_as_on_any_other_medium() {
+    use std::cmp::Ordering::{Greater, Less};
+    for kind in KINDS {
+        let temp = TempDir::new("read-only-tests");
+        let path = temp.at("empty.zdb");
+        let declaration = Declaration::validate(2, "l2", 4, 50, 100, vec![]).unwrap();
+        let collection = Collection::build(declaration, None);
+        collection.add_records(vec![record(0, 2)], vec![], false);
+        collection
+            .journal_to(path.to_str().unwrap(), Durability::PerCall)
+            .unwrap();
+        drop(collection);
+        for segment in Segments::of(&path).files {
+            std::fs::remove_file(segment).unwrap();
+        }
+        let before = files_under(&[&temp.0]);
+        let storage = RefusingStorage::at(&path, kind);
+
+        date_manifest(&path, Greater);
+        let (opened, report) = load_through(&storage, &path, replay()).unwrap();
+        assert_eq!(opened.len(), 1);
+        assert!(report.read_only.is_some());
+        assert!(matches!(report.notes[..], [Note::JournalEmpty(_)]));
+        drop(opened);
+
+        date_manifest(&path, Less);
+        assert!(matches!(
+            load_through(&storage, &path, replay()),
+            Err(Error::JournalSegmentsMissing { .. })
+        ));
+        assert_eq!(files_under(&[&temp.0]), before);
+    }
+}
+
+/// A journal beside the directory that the load does not read is noted on
+/// such a medium as on any other, and nothing on the medium changes.
+#[test]
+fn a_journal_the_load_does_not_read_is_noted_as_on_any_other_medium() {
+    for kind in KINDS {
+        let temp = TempDir::new("read-only-tests");
+        let source = copy_fixture(FIXTURES[0], &temp.0);
+        let held = Collection::load_checkpoint_only(source.to_str().unwrap(), None).unwrap();
+        let plain = temp.at("plain.zdb");
+        held.save(plain.to_str().unwrap()).unwrap();
+        let journaled = temp.at("segments.zdb");
+        held.journal_to(journaled.to_str().unwrap(), Durability::PerCall)
+            .unwrap();
+        drop(held);
+        let version_1 = FsStorage::at(&source).unwrap();
+        let states = [(&plain, false), (&journaled, true)];
+        for (path, read_only) in states {
+            let storage = RefusingStorage::at(path, kind);
+            let beside = storage.legacy_journal_path();
+            std::fs::copy(version_1.legacy_journal_path(), beside).unwrap();
+            let before = files_under(&[&temp.0]);
+            let (_, report) = load_through(&storage, path, replay()).unwrap();
+            assert_eq!(report.read_only.is_some(), read_only);
+            let journal = beside.display().to_string();
+            let note = if read_only {
+                Note::LegacyJournalLeft(journal)
+            } else {
+                Note::JournalBeside(journal)
+            };
+            assert_eq!(report.notes, [note]);
+            assert_eq!(files_under(&[&temp.0]), before);
+        }
+    }
+}
+
+/// Files that a load that writes moves into the quarantine stay where they
+/// are on such a medium: the segments of a save that stopped, a journal of
+/// format version 1 that ends below the directory's sequence, which the load
+/// notes, and a stale segment under the name of the one a load begins. The
+/// directory opens read only with every record, and no file changes.
+#[test]
+fn a_read_only_load_moves_no_journal_file() {
+    for kind in KINDS {
+        let temp = TempDir::new("read-only-tests");
+        let path = copy_fixture(FIXTURES[0], &temp.0);
+        let storage = RefusingStorage::at(&path, kind);
+        let beside = storage.legacy_journal_path().to_path_buf();
+        let version_1 = std::fs::read(&beside).unwrap();
+        let open = |policy| Collection::recover_with(path.to_str().unwrap(), None, policy);
+        let (upgraded, _) = open(replay()).unwrap();
+        let owner = [("owner".to_string(), "test".to_string())];
+        upgraded.add_metadata(owner.into()).unwrap();
+        let old = Segments::of(&path);
+        upgraded.checkpoint().unwrap();
+        drop(upgraded);
+        put_back(&path, &old);
+        std::fs::write(&beside, &version_1).unwrap();
+        let before = files_under(&[&temp.0]);
+        let (opened, report) = load_through(&storage, &path, replay()).unwrap();
+        holds_fixture(&opened, FIXTURES[0]).unwrap();
+        assert!(report.read_only.is_some());
+        let journal = beside.display().to_string();
+        assert_eq!(report.notes, [Note::LegacyJournalLeft(journal)]);
+        assert_eq!(files_under(&[&temp.0]), before);
+        drop(opened);
+
+        std::fs::remove_dir_all(journal_path(&path).unwrap().join("quarantine")).ok();
+        std::fs::remove_file(&beside).unwrap();
+        let (carried, _) = open(replay()).unwrap();
+        with_a_torn_namesake(carried, &path);
+        let before = files_under(&[&temp.0]);
+        let (opened, report) = load_through(&storage, &path, replay()).unwrap();
+        holds_fixture(&opened, FIXTURES[0]).unwrap();
+        assert!(report.read_only.is_some());
+        assert!(report.notes.is_empty(), "{:?}", report.notes);
+        assert_eq!(files_under(&[&temp.0]), before);
+    }
+}
+
+/// The files of the directory at `path` and the segments beside it, each with
+/// its bytes and its permissions.
+fn files_and_permissions(path: &Path) -> Vec<(PathBuf, Vec<u8>, std::fs::Permissions)> {
+    let mut files = files_under(&[path]);
+    let segments = Segments::of(path);
+    let named = segments.files.into_iter().map(PathBuf::from);
+    files.extend(named.zip(segments.bytes));
+    let permissions = |file: &Path| std::fs::metadata(file).unwrap().permissions();
+    files
+        .into_iter()
+        .map(|(file, bytes)| (file.clone(), bytes, permissions(&file)))
+        .collect()
+}
+
+/// Let the segments of the journal beside `directory` take writes, or none.
+fn permit_writes(directory: &Path, permitted: bool) {
+    for file in Segments::of(directory).files {
+        let mut permissions = std::fs::metadata(&file).unwrap().permissions();
+        permissions.set_readonly(!permitted);
+        std::fs::set_permissions(&file, permissions).unwrap();
+    }
+}
+
+/// A journaled directory at `path` that holds three records, all of them in
+/// its last save, beside one segment that follows the save before, under the
+/// name of the one a load begins. It takes no write, and is given back. It
+/// holds part of a record, or its header alone.
+fn beside_a_namesake_that_takes_no_write(path: &Path, header_alone: bool) -> Segments {
+    let declaration = Declaration::validate(2, "l2", 4, 50, 100, vec![]).unwrap();
+    let collection = Collection::build(declaration, None);
+    let dir = path.to_str().unwrap();
+    collection.journal_to(dir, Durability::PerCall).unwrap();
+    let added = collection.add_records((0..3).map(|i| record(i, 2)).collect(), vec![], false);
+    assert_eq!(added.total_errors, 0);
+    let mut stale = with_a_torn_namesake(collection, path);
+    if header_alone {
+        stale.bytes[0].truncate(128);
+        put_back(path, &stale);
+    }
+    permit_writes(path, false);
+    stale
+}
+
+/// A stale segment that takes no write, under the name of the one a load
+/// begins, is given the permission of its owner. One with a byte past its
+/// header is whole in the quarantine. The load stays writable and holds every
+/// record.
+#[test]
+fn a_load_beside_a_stale_segment_that_takes_no_write_stays_writable() {
+    for header_alone in [false, true] {
+        let temp = TempDir::new("read-only-tests");
+        let path = temp.at("index.zdb");
+        let stale = beside_a_namesake_that_takes_no_write(&path, header_alone);
+        let held = match header_alone {
+            true => Default::default(),
+            false => set_aside(&stale),
+        };
+        let open = || Collection::recover_with(path.to_str().unwrap(), None, replay()).unwrap();
+        let (opened, report) = open();
+        assert_eq!(report.read_only, None, "{header_alone}");
+        assert_eq!(opened.len(), 3, "{header_alone}");
+        assert_eq!(quarantine_of(&path), held, "{header_alone}");
+        let added = opened.add_records(vec![record(3, 2)], vec![], false);
+        assert_eq!(added.total_errors, 0, "{header_alone}: {:?}", added.errors);
+        drop(opened);
+        assert_eq!(open().0.len(), 4, "{header_alone}");
+    }
+}
+
+/// A checkpoint with nothing recorded since the last one goes on where the
+/// empty segment that one left takes no write.
+#[test]
+fn a_checkpoint_goes_on_where_its_empty_segment_takes_no_write() {
+    let temp = TempDir::new("read-only-tests");
+    let path = temp.at("index.zdb");
+    let declaration = Declaration::validate(2, "l2", 4, 50, 100, vec![]).unwrap();
+    let collection = Collection::build(declaration, None);
+    collection
+        .journal_to(path.to_str().unwrap(), Durability::PerCall)
+        .unwrap();
+    collection.checkpoint().unwrap();
+    permit_writes(&path, false);
+    collection.checkpoint().unwrap();
+    let added = collection.add_records(vec![record(0, 2)], vec![], false);
+    assert_eq!(added.total_errors, 0, "{:?}", added.errors);
+    drop(collection);
+    let (opened, report) =
+        Collection::recover_with(path.to_str().unwrap(), None, replay()).unwrap();
+    assert_eq!((opened.len(), report.read_only), (1, None));
+}
+
+/// Where a stale segment under the name of the one a load begins takes no
+/// write, and the system refuses its owner's permission or the write that
+/// follows it, the directory opens read only with every record. Every file
+/// keeps its bytes and its permissions, and the quarantine holds nothing.
+#[test]
+fn a_stale_segment_that_never_takes_a_write_leaves_the_load_read_only() {
+    for refused in [1, 2] {
+        let temp = TempDir::new("read-only-tests");
+        let path = temp.at("index.zdb");
+        beside_a_namesake_that_takes_no_write(&path, false);
+        let before = files_and_permissions(&path);
+        let storage = FaultyStorage::at(&path);
+        storage.faults.opens_denied.arm(0, refused);
+        storage.faults.permits_denied.arm(0, 2 - refused);
+        let (opened, report) = load_through(&storage, &path, replay()).unwrap();
+        assert!(report.read_only.is_some(), "{refused}");
+        assert_eq!(opened.len(), 3, "{refused}");
+        assert!(storage.faults.opens_denied.spent(), "{refused}");
+        assert!(storage.faults.permits_denied.spent(), "{refused}");
+        assert_eq!(files_and_permissions(&path), before, "{refused}");
+        assert_eq!(quarantine_of(&path), Default::default(), "{refused}");
+        permit_writes(&path, true);
+    }
+}
+
+/// Where the copy of a stale segment fails after the segment was given its
+/// owner's permission, the directory opens read only, and every file keeps
+/// its bytes and its permissions. The next load reads the same signs, so it
+/// notes a loss where the first one did and nowhere else.
+#[test]
+fn a_copy_that_fails_leaves_a_stale_segment_as_it_was() {
+    use std::cmp::Ordering::{Equal, Less};
+    for (saved, lost) in [(Less, true), (Equal, false)] {
+        for fault in ["the folder", "its sync", "the sync of the copy"] {
+            let temp = TempDir::new("read-only-tests");
+            let path = temp.at("index.zdb");
+            let stale = beside_a_namesake_that_takes_no_write(&path, false);
+            date_manifest(&path, saved);
+            let before = files_and_permissions(&path);
+            let journal = journal_path(&path).unwrap().display().to_string();
+            let state = format!("{fault}, {saved:?}");
+            for load in 0..2 {
+                let storage = FaultyStorage::at(&path);
+                storage.faults.opens_denied.arm(0, 1);
+                match fault {
+                    "the folder" => storage.faults.quarantines.arm(0, 1),
+                    "its sync" => storage.faults.quarantine_syncs.arm(0, 1),
+                    _ => storage.faults.quarantine_syncs.arm(1, 1),
+                }
+                let (opened, report) = load_through(&storage, &path, replay()).unwrap();
+                assert!(report.read_only.is_some(), "{state}, load {load}");
+                assert_eq!(opened.len(), 3, "{state}, load {load}");
+                let noted = lost.then(|| Note::JournalEarlier(journal.clone()));
+                assert_eq!(report.notes, Vec::from_iter(noted), "{state}, load {load}");
+                assert_eq!(files_and_permissions(&path), before, "{state}, load {load}");
+            }
+            let (opened, report) =
+                Collection::recover_with(path.to_str().unwrap(), None, replay()).unwrap();
+            assert_eq!((opened.len(), report.read_only), (3, None), "{state}");
+            assert_eq!(report.notes.len(), usize::from(lost), "{state}");
+            assert_eq!(quarantine_of(&path), set_aside(&stale), "{state}");
+        }
+    }
+}
+
+/// A directory below format 5.0.0 beside a journal that holds a segment opens
+/// where the load writes nothing: on such a medium, where the medium refuses
+/// the upgrade's first write alone, at the largest generation, and with a
+/// feature that this build does not know and its manifest marks `read_only`.
+/// A load and a repair hold the records of the directory's own journal and
+/// note the other one, and no file changes. Where the load can write, it is
+/// refused.
+#[test]
+fn a_directory_below_5_0_0_beside_a_journal_with_a_segment_opens_read_only() {
+    let name = FIXTURES[2];
+    let temp = TempDir::new("read-only-tests");
+    let path = copy_fixture(name, &temp.at("beside"));
+    let dir = path.to_str().unwrap();
+    let journal = journal_path(&path).unwrap();
+    let upgraded = copy_fixture(name, &temp.at("upgraded"));
+    drop(Collection::recover(upgraded.to_str().unwrap(), None, Durability::PerCall).unwrap());
+    copy_tree(&journal_path(&upgraded).unwrap(), &journal);
+    let files = || {
+        let mut files = files_under(&[path.parent().unwrap()]);
+        files.retain(|(file, _)| file.extension().is_none_or(|kind| kind != "zdblock"));
+        files
+    };
+    let opens = |storage: &dyn Storage| {
+        let before = files();
+        for policy in [replay(), JournalPolicy::Repair(Durability::PerCall)] {
+            let (opened, report) = load_through(storage, &path, policy).unwrap();
+            holds_fixture(&opened, name).unwrap();
+            drop(opened);
+            assert!(report.read_only.is_some());
+            let journal = journal.display().to_string();
+            assert_eq!(report.notes[0], Note::SegmentsBeside(journal.clone()));
+            let [warning]: [String; 1] = report.journal_warnings(dir).try_into().unwrap();
+            let named = format!(
+                "The directory {dir} is at format 4.0.0, and the journal beside it at {journal} \
+                 belongs to another directory that was at that path. The index holds the changes \
+                 of the directory and of its own journal, and none of the others."
+            );
+            assert!(warning.starts_with(&named), "{warning}");
+            assert_eq!(files(), before);
+        }
+    };
+    for kind in KINDS {
+        opens(&RefusingStorage::at(&path, kind));
+        opens(&Fails {
+            inner: FsStorage::at(&path).unwrap(),
+            at: FailAt::Probe(kind),
+        });
+    }
+    let storage = FsStorage::at(&path).unwrap();
+    let saved = std::fs::read(path.join("manifest.json")).unwrap();
+    let edits: [fn(&mut Value); 2] = [
+        |manifest| manifest["identity"]["generation"] = json!(u64::MAX),
+        |manifest| manifest["features"]["probe"] = json!("read_only"),
+    ];
+    for edit in edits {
+        rewrite_manifest(&path, edit);
+        opens(&storage);
+        std::fs::write(path.join("manifest.json"), &saved).unwrap();
+    }
+    assert!(matches!(
+        load_through(&storage, &path, replay()),
+        Err(Error::UpgradeBesideJournal { .. })
+    ));
+}
+
 /// The checkpoint alone of each fixture, and a directory with no journal,
 /// open on such a medium as on any other: nothing ties their collection to
 /// the directory, so it is not read only.
@@ -322,6 +660,9 @@ impl JournalDir for OpenFails {
     fn sync(&self) -> io::Result<()> {
         self.inner.sync()
     }
+    fn set_segment_aside(&self, number: u64, folder: &str) -> io::Result<()> {
+        self.inner.set_segment_aside(number, folder)
+    }
     fn segment_path(&self, number: u64) -> PathBuf {
         self.inner.segment_path(number)
     }
@@ -376,6 +717,12 @@ impl Storage for Fails {
     fn journal_exists(&self) -> bool {
         self.inner.journal_exists()
     }
+    fn journal_changed_since_save(&self) -> bool {
+        self.inner.journal_changed_since_save()
+    }
+    fn journal_changed_since_segment(&self, number: u64) -> bool {
+        self.inner.journal_changed_since_segment(number)
+    }
     fn create_journal(&self) -> io::Result<()> {
         match self.at {
             FailAt::CreateJournal(kind) => Err(failure(kind)),
@@ -407,6 +754,12 @@ impl Storage for Fails {
         match self.at {
             FailAt::RemoveLegacy(kind) => Err(failure(kind)),
             _ => self.inner.remove_legacy_journal(),
+        }
+    }
+    fn set_legacy_journal_aside(&self, folder: &str) -> io::Result<()> {
+        match self.at {
+            FailAt::RemoveLegacy(kind) => Err(failure(kind)),
+            _ => self.inner.set_legacy_journal_aside(folder),
         }
     }
     fn sync_in_place(&self) -> io::Result<()> {

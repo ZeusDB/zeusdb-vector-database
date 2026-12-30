@@ -6,19 +6,22 @@
 //! to the rule the `stop` module states: the call that panicked and every
 //! call after it are refused with the refusal naming the first call, none of
 //! them runs, the stopped collection drops and lets its directory go, and a
-//! journaled directory reopens with every call its journal committed. The
-//! last two hold a call that does not panic, which passes through and stops
+//! journaled directory reopens with every call its journal committed. One
+//! asks at the log record of a stop whether the index is stopped. The last
+//! two hold a call that does not panic, which passes through and stops
 //! nothing, and a call with no index, which is refused where it panics.
 
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::sync::Barrier;
+use std::sync::{mpsc, Arc, Barrier};
 
 use serde_json::{json, Value};
+use tracing::span::{Attributes, Id, Record};
+use tracing::{Event, Metadata, Subscriber};
 use zeusdb_vector_core::{compile_filter, panic_arm, Error, IdfScope, PanicPoint, SparseVector};
 use zeusdb_vector_sparse::SparseConfig;
 
-use super::journal_support::TempDir;
+use super::journal_support::{with_log, TempDir};
 use super::{
     run_without_index, Arm, Collection, Declaration, ParsedRecord, Query, SparseHalf, StorageMode,
 };
@@ -501,6 +504,53 @@ fn the_first_panic_names_every_refusal() {
     );
     let later = collection.run("len()", || Ok::<_, Error>(collection.len()));
     assert_stopped(later, "add()", "the first panic", "a later call");
+}
+
+/// Asks, at each record of a stop, whether the collection is stopped.
+struct AtTheRecord {
+    collection: Arc<Collection>,
+    answers: mpsc::Sender<bool>,
+}
+
+impl Subscriber for AtTheRecord {
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        metadata.target() == "zeusdb_vector_database::hnsw_index::stop"
+    }
+
+    fn event(&self, _: &Event<'_>) {
+        self.answers.send(self.collection.is_stopped()).unwrap();
+    }
+
+    fn new_span(&self, _: &Attributes<'_>) -> Id {
+        Id::from_u64(1)
+    }
+
+    fn record(&self, _: &Id, _: &Record<'_>) {}
+
+    fn record_follows_from(&self, _: &Id, _: &Id) {}
+
+    fn enter(&self, _: &Id) {}
+
+    fn exit(&self, _: &Id) {}
+}
+
+/// The first call to panic makes the one record of the stop, and the index
+/// is stopped by then, so no call waits for the record to be written.
+#[test]
+fn an_index_is_stopped_at_the_record_of_its_stop() {
+    let collection = Arc::new(Collection::build(declaration(), None));
+    let (answers, answered) = mpsc::channel();
+    let subscriber = AtTheRecord {
+        collection: Arc::clone(&collection),
+        answers,
+    };
+    with_log(subscriber, || {
+        for cause in ["the first panic", "the second panic"] {
+            let refused: Result<(), Error> = collection.run("add()", || panic!("{cause}"));
+            assert_stopped(refused, "add()", "the first panic", cause);
+        }
+    });
+    assert_eq!(answered.try_iter().collect::<Vec<_>>(), [true]);
 }
 
 /// A call that does not panic returns what it returns, a refusal of its

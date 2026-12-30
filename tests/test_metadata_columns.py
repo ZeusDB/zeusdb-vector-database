@@ -617,8 +617,8 @@ def test_a_declared_index_survives_a_concurrent_insert():
     **The warning is what this test exists for.** It asks whether anything is
     declared, and it asks the guard the caller already holds: a second read of
     ``self.columns`` on a thread holding one blocks forever the moment the
-    inserter below lands between the two, since ``std::sync::RwLock`` queues
-    readers behind a waiting writer.
+    inserter below lands between the two, since a reader queues behind a waiting
+    writer.
     """
     import threading
     import time

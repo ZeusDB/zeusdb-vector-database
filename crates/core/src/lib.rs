@@ -12,7 +12,9 @@
 //! several indexes' pages into one, the write-ahead journal's format with
 //! its reader and the operations it records, the storage a saved collection
 //! is kept in with its one implementation over the filesystem, the size of a
-//! standard hash table for the memory a structure prices, the abort hook a
+//! standard hash table for the memory a structure prices, the process that the
+//! engine runs in with the threads of its parallel loops, the read-write lock
+//! that the locks of an index and of its codec wrap, the abort hook a
 //! crash test kills a process at, and the hook a test panics or pauses at
 //! inside a mutation.
 //! The binding takes this crate as a path
@@ -72,10 +74,13 @@ mod metadata_value;
 mod operation;
 mod panic_point;
 mod pq;
+mod process;
 mod rng;
+mod rwlock;
 mod space;
 mod storage;
 mod table;
+mod threads;
 // Test data several test modules measure against, so it is defined once.
 #[cfg(any(test, feature = "test-support"))]
 mod test_vectors;
@@ -125,21 +130,24 @@ pub use journal::encode_legacy_header;
 // reach a roll. Compiled away when `debug_assertions` are off.
 #[cfg(debug_assertions)]
 pub use journal::set_segment_roll_bytes;
+#[cfg(any(test, feature = "test-support"))]
+pub use journal::PAYLOAD_CEILING;
 pub use journal::{
-    encode_journal_record, encode_segment_header, read_legacy_journal, read_segment_header,
-    read_segments, read_segments_for_repair, unknown_kind_at, whole_records_from, CommitMode, Cut,
-    Expected, JournalContents, JournalDamage, JournalKind, JournalRecord, JournalSyncHandle,
-    JournalWriter, LegacyContents, LegacyHeader, LiveRecord, OperationKind, RecordState,
-    ResumeFailure, SegmentBase, SegmentBytes, SegmentHeader, SegmentReport, StaleSegment,
-    Withdrawal, JOURNAL_MAGIC, JOURNAL_MAX_PAYLOAD, JOURNAL_RECORD_CHECKSUM_BYTES,
-    JOURNAL_RECORD_HEADER_BYTES, JOURNAL_RECORD_OVERHEAD_BYTES, LEGACY_HEADER_BYTES,
-    SEGMENT_HEADER_BYTES, SEGMENT_ROLL_BYTES,
+    encode_journal_record, encode_segment_header, payload_ceiling as journal_payload_ceiling,
+    read_legacy_journal, read_segment_header, read_segments, read_segments_for_repair,
+    unknown_kind_at, whole_records_from, CommitMode, Cut, Expected, JournalContents, JournalDamage,
+    JournalKind, JournalRecord, JournalSyncHandle, JournalWriter, LegacyContents, LegacyHeader,
+    LiveRecord, OperationKind, RecordState, ResumeFailure, SegmentBase, SegmentBytes,
+    SegmentHeader, SegmentReport, StaleSegment, Withdrawal, JOURNAL_MAGIC, JOURNAL_MAX_PAYLOAD,
+    JOURNAL_RECORD_CHECKSUM_BYTES, JOURNAL_RECORD_HEADER_BYTES, JOURNAL_RECORD_OVERHEAD_BYTES,
+    LEGACY_HEADER_BYTES, SEGMENT_HEADER_BYTES, SEGMENT_ROLL_BYTES,
 };
 // The abort hook the crash tests kill a process at. Compiled away when
 // `debug_assertions` are off, which is every profile the wheel is built
 // with; see `kill`.
 pub use kill::{
-    arm as kill_arm, armed_at as kill_armed_at, at as kill_at, disarm as kill_disarm, KillPoint,
+    arm as kill_arm, arm_after as kill_arm_after, armed_at as kill_armed_at, at as kill_at,
+    disarm as kill_disarm, KillPoint,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use metadata::{MetadataCopy, MoveHook, METADATA_MOVE_HOOK};
@@ -158,7 +166,12 @@ pub use panic_point::{
 };
 pub use panic_point::{at as panic_at, PanicPoint};
 pub use pq::PQ;
+pub use process::{see_forked_child, Process};
 pub use rng::SeededRng;
+// `clippy.toml` disallows the standard lock by name, which this is on every
+// system but macOS.
+#[allow(clippy::disallowed_types)]
+pub use rwlock::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 pub use space::{
     magnitude_bits, read_artefact, write_artefact, ArtefactRecord, Bounds, Budget, CorpusStats,
     Cost, Dense, Hit, Hits, IdfScope, Inventory, Kind, Ledger, Persist, Position, PositionWalk,
@@ -171,11 +184,14 @@ pub use space::{
 pub use storage::directory_sync_faults;
 pub use storage::{
     close_lock_files_in_forked_child, hold_lock_files_for_fork, refuses_writes,
-    release_lock_files_after_fork, ArtefactWriter, Dir, FsDir, FsStorage, JournalDir, JournalFile,
-    LockFailure, LockGuard, LockMode, Locked, Staged, Storage, JOURNAL_SUFFIX,
-    LEGACY_JOURNAL_SUFFIX, LOCK_SUFFIX, SEGMENT_SUFFIX,
+    release_lock_files_after_fork, wait_for_fork, ArtefactWriter, Dir, FsDir, FsStorage,
+    JournalDir, JournalFile, LockFailure, LockGuard, LockMode, Locked, Staged, Storage,
+    JOURNAL_SUFFIX, LEGACY_JOURNAL_SUFFIX, LOCK_SUFFIX, SEGMENT_SUFFIX,
 };
 pub use table::{bucket_capacity, table_buckets, table_bytes_of, SizedMap, HASH_CONTROL_TAIL};
+pub use threads::{
+    find_call_spans_with, make_shared_values, on_threads, thread_count, CallSpan, InCallSpan,
+};
 
 /// What a test in another crate measures against.
 ///

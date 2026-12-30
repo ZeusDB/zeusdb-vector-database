@@ -9,7 +9,8 @@
 //! `add_metadata` takes the guard as every other durable mutation does. And
 //! the stamp training records is a parameter, read from the clock at the
 //! trigger and handed down. A reader that takes no mutation guard finds the
-//! two live sets agree wherever an insertion lets its guards go.
+//! two live sets agree wherever an insertion lets its guards go, and finds a
+//! training complete wherever the training has cleared the ids it collected.
 //!
 //! A thread that must wait for a guard another thread holds is shown to
 //! reach that wait by the registry's wait hook, which hears the wait only
@@ -35,9 +36,12 @@ use zeusdb_vector_text::SimpleTokenizer;
 use crate::locks::held_now;
 
 use super::insert::{ClearPoint, CLEAR_HOOK};
-use super::journal_support::{say_waits, wait_among, waited_among, Said};
+use super::journal_support::{answer_after, say_waits, wait_among, waited_among, Said};
 use super::query::AFTER_RESOLVE;
-use super::{Collection, Declaration, ParsedRecord, SparseHalf, StorageMode};
+use super::training::Trained;
+use super::{
+    Collection, Declaration, Int8Scale, ParsedRecord, QuantizationConfig, SparseHalf, StorageMode,
+};
 
 /// What this thread holds by the lock registry's count, which a build with
 /// debug assertions keeps. A build without them counts nothing, so this reads
@@ -739,6 +743,135 @@ fn training_is_stamped_with_the_stamp_it_is_handed() {
     assert_eq!(handed.training_completed_at(), Some(given));
     assert_eq!(handed.storage_mode(), "quantized_active");
     assert_eq!(handed.len(), 1000);
+}
+
+/// The two quantizers a space can declare, each trained on a thousand records
+/// of width eight.
+fn quantizers() -> [(&'static str, QuantizationConfig); 2] {
+    let declaration = Declaration::validate(8, "l2", 8, 50, 2000, vec![]).unwrap();
+    let mode = StorageMode::QuantizedOnly;
+    [
+        (
+            "the codebook",
+            declaration
+                .quantization(4, 4, 1000, None, mode.clone())
+                .unwrap(),
+        ),
+        (
+            "the scales",
+            declaration
+                .scalar_quantization(Int8Scale::PER_DIMENSION, 1000, None, mode)
+                .unwrap(),
+        ),
+    ]
+}
+
+/// A thousand records held raw, each collected for a training that has not
+/// run, on a space quantized as `config` declares.
+fn ready_to_train(config: &QuantizationConfig) -> Collection {
+    let declaration = Declaration::validate(8, "l2", 8, 50, 2000, vec![]).unwrap();
+    let mut collection = Collection::build(declaration, None);
+    let added = collection.add_records(training_records(), vec![], false);
+    assert_eq!(added.total_errors, 0, "{:?}", added.errors);
+    collection.set_quantization_config(Some(config.clone()));
+    if !config.is_int8() {
+        collection.set_pq(Some(Arc::new(PQ::new(8, 4, 4, 1000, None))));
+    }
+    collection.set_training_ids((0..1000).map(|i| format!("r{i}")).collect());
+    collection
+}
+
+/// A training installs its quantizer and then clears the ids it collected.
+/// The check holds the ids, so the training waits to clear them, and the
+/// quantizer is in place by then.
+#[test]
+fn a_training_installs_its_quantizer_before_it_clears_the_collected_ids() {
+    for (quantizer, config) in quantizers() {
+        let collection = ready_to_train(&config);
+        let (said_tx, said) = mpsc::channel::<Said<Result<(), String>>>();
+        thread::scope(|scope| {
+            let ids = collection.training_ids.read().unwrap();
+            let held_here = held_now();
+            let (collection, config) = (&collection, &config);
+            scope.spawn(move || {
+                say_waits(&said_tx);
+                let writers = collection.hold_writers();
+                let installed = collection.fit_training(config).and_then(|trained| {
+                    collection.install_training(&writers, trained, "stamp".to_string())
+                });
+                let _ = said_tx.send(Said::Done(installed));
+            });
+            waited_among(
+                &said,
+                LIMIT,
+                &held_here,
+                "the training waits at the collected ids another thread holds",
+            );
+            assert!(
+                collection.can_use_quantization(),
+                "the training waits to clear the ids with {quantizer} in place"
+            );
+            assert_eq!(ids.len(), 1000);
+            drop(ids);
+            answer_after(&said, LIMIT, "the training ends once the ids are free").unwrap();
+        });
+        assert!(collection.training_ids.read().unwrap().is_empty());
+        assert!(collection.is_quantized(), "{quantizer}");
+    }
+}
+
+/// A reader of the training's progress counts the collected ids and then asks
+/// for the quantizer or for the threshold. One that waits at the ids while the
+/// threshold is reached, the quantizer is installed and the ids are cleared
+/// finds the training complete, and no vector still needed.
+#[test]
+fn a_progress_read_while_the_collected_ids_are_cleared_finds_the_training_complete() {
+    type Read = fn(&Collection) -> String;
+    let progress: Read = |collection| format!("{:.1}", collection.training_progress());
+    let stats: Read = |collection| collection.stats()["training_progress"].clone();
+    let needed: Read = |collection| collection.training_vectors_needed().to_string();
+    for (quantizer, config) in quantizers() {
+        for (reader, read, complete) in [
+            ("training_progress", progress, "100.0"),
+            ("stats", stats, "1000/1000 (100.0%)"),
+            ("training_vectors_needed", needed, "0"),
+        ] {
+            let collection = ready_to_train(&config);
+            let trained = collection.fit_training(&config).unwrap();
+            let (said_tx, said) = mpsc::channel::<Said<String>>();
+            thread::scope(|scope| {
+                let mut ids = collection.training_ids.write().unwrap();
+                let held_here = held_now();
+                let collection = &collection;
+                scope.spawn(move || {
+                    say_waits(&said_tx);
+                    let _ = said_tx.send(Said::Done(read(collection)));
+                });
+                waited_among(
+                    &said,
+                    LIMIT,
+                    &held_here,
+                    "the reader waits at the collected ids another thread holds",
+                );
+                let dense = collection.dense();
+                collection
+                    .training_threshold_reached
+                    .store(true, Ordering::Release);
+                match trained {
+                    Trained::Codebook { centroids, .. } => {
+                        dense.pq.as_ref().unwrap().install(centroids).unwrap();
+                    }
+                    Trained::Scales(codec) => {
+                        assert!(dense.install_int8_codec(Arc::new(codec)).is_ok());
+                    }
+                }
+                ids.clear();
+                drop(ids);
+                let read = answer_after(&said, LIMIT, "the reader answers once the ids are free");
+                assert_eq!(read, complete, "{reader} over {quantizer}");
+            });
+        }
+    }
 }
 
 /// A clear keeps the training of a quantizer that is fitted while the graph

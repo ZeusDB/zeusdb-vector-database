@@ -42,9 +42,11 @@
 /// Every point a process can be aborted at.
 ///
 /// Eleven inside an `add`, three of them reached only where its commit
-/// fails and one only in an overwrite, two in a roll by size, ten inside a
-/// checkpoint, five inside a backup, four inside the upgrade of a journal of
-/// format version 1, three inside a repair, one with the lock held, and one
+/// fails and one only in an overwrite, two in a roll by size, eleven inside
+/// a checkpoint, five inside a backup, four inside the upgrade of a journal
+/// of format version 1, three inside a repair, nine where a load sets a
+/// journal's files aside, two where a segment is created, two where a load
+/// deletes the segment it passed over, one with the lock held, and one
 /// inside the close-up on removal, each named for the step it follows,
 /// precedes or falls inside.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,6 +94,9 @@ pub enum KillPoint {
     SaveAfterCommit,
     /// After the save and before the journal rolls onto a segment naming it.
     CheckpointAfterSaveBeforeRoll,
+    /// After the header naming the checkpoint is written over that of the
+    /// segment that stood under the new one's name, and before its sync.
+    CheckpointAfterHeader,
     /// After the segment naming the checkpoint is created and synced, and
     /// before any segment the checkpoint holds is deleted.
     CheckpointAfterRoll,
@@ -130,6 +135,35 @@ pub enum KillPoint {
     /// After a repair's checkpoint has committed and rolled the journal, and
     /// before the repair is marked finished.
     RepairAfterCheckpoint,
+    /// After the folder that takes stale segments is made, and before the
+    /// one whose name the new segment takes is copied there.
+    AsideBeforeCopy,
+    /// After that copy is synced, and before the segment is cut.
+    AsideAfterCopy,
+    /// After that segment is cut to its header, and before the new header is
+    /// written over it.
+    AsideAfterCut,
+    /// Before the first stale segment is moved.
+    AsideBeforeMove,
+    /// After a stale segment is moved.
+    AsideMidMove,
+    /// After the last stale segment is moved, and before the sync.
+    AsideAfterMove,
+    /// After that sync.
+    AsideAfterSync,
+    /// Before a journal of format version 1 is moved.
+    AsideLegacyBeforeMove,
+    /// After it is moved, and before the sync.
+    AsideLegacyAfterMove,
+    /// After a segment's file is created, and before its header is written.
+    SegmentAfterCreate,
+    /// After that header is written, and before its sync.
+    SegmentAfterHeader,
+    /// After a load has given its report, and before the segment it passed
+    /// over is deleted.
+    PassedOverBeforeDelete,
+    /// After that segment is deleted, and before the sync.
+    PassedOverAfterDelete,
     /// After `journal_to` takes the collection's lock and before anything is
     /// written.
     LockHeld,
@@ -163,6 +197,7 @@ impl KillPoint {
         KillPoint::SaveBetweenRenames,
         KillPoint::SaveAfterCommit,
         KillPoint::CheckpointAfterSaveBeforeRoll,
+        KillPoint::CheckpointAfterHeader,
         KillPoint::CheckpointAfterRoll,
         KillPoint::CheckpointMidDelete,
         KillPoint::CheckpointAfterDelete,
@@ -178,6 +213,19 @@ impl KillPoint {
         KillPoint::RepairAfterQuarantine,
         KillPoint::RepairAfterCut,
         KillPoint::RepairAfterCheckpoint,
+        KillPoint::AsideBeforeCopy,
+        KillPoint::AsideAfterCopy,
+        KillPoint::AsideAfterCut,
+        KillPoint::AsideBeforeMove,
+        KillPoint::AsideMidMove,
+        KillPoint::AsideAfterMove,
+        KillPoint::AsideAfterSync,
+        KillPoint::AsideLegacyBeforeMove,
+        KillPoint::AsideLegacyAfterMove,
+        KillPoint::SegmentAfterCreate,
+        KillPoint::SegmentAfterHeader,
+        KillPoint::PassedOverBeforeDelete,
+        KillPoint::PassedOverAfterDelete,
         KillPoint::LockHeld,
         KillPoint::RemovalMidCloseUp,
     ];
@@ -206,6 +254,7 @@ impl KillPoint {
             KillPoint::SaveBetweenRenames => "save:between_renames",
             KillPoint::SaveAfterCommit => "save:after_commit",
             KillPoint::CheckpointAfterSaveBeforeRoll => "checkpoint:after_save_before_roll",
+            KillPoint::CheckpointAfterHeader => "checkpoint:after_header",
             KillPoint::CheckpointAfterRoll => "checkpoint:after_roll",
             KillPoint::CheckpointMidDelete => "checkpoint:mid_delete",
             KillPoint::CheckpointAfterDelete => "checkpoint:after_delete",
@@ -221,6 +270,19 @@ impl KillPoint {
             KillPoint::RepairAfterQuarantine => "repair:after_quarantine",
             KillPoint::RepairAfterCut => "repair:after_cut",
             KillPoint::RepairAfterCheckpoint => "repair:after_checkpoint",
+            KillPoint::AsideBeforeCopy => "aside:before_copy",
+            KillPoint::AsideAfterCopy => "aside:after_copy",
+            KillPoint::AsideAfterCut => "aside:after_cut",
+            KillPoint::AsideBeforeMove => "aside:before_move",
+            KillPoint::AsideMidMove => "aside:mid_move",
+            KillPoint::AsideAfterMove => "aside:after_move",
+            KillPoint::AsideAfterSync => "aside:after_sync",
+            KillPoint::AsideLegacyBeforeMove => "aside:legacy_before_move",
+            KillPoint::AsideLegacyAfterMove => "aside:legacy_after_move",
+            KillPoint::SegmentAfterCreate => "segment:after_create",
+            KillPoint::SegmentAfterHeader => "segment:after_header",
+            KillPoint::PassedOverBeforeDelete => "passed_over:before_delete",
+            KillPoint::PassedOverAfterDelete => "passed_over:after_delete",
             KillPoint::LockHeld => "lock:held",
             KillPoint::RemovalMidCloseUp => "removal:mid_close_up",
         }
@@ -248,6 +310,9 @@ mod live {
     /// No point, which is every process but a crash test's child.
     const NONE: usize = usize::MAX;
 
+    /// How many more times this process goes on past the armed point.
+    static PASSES: AtomicUsize = AtomicUsize::new(0);
+
     /// The file a kill writes before it aborts, so the parent knows the point
     /// was reached. Set once, because a process is spawned for one case.
     static MARKER: OnceLock<PathBuf> = OnceLock::new();
@@ -255,7 +320,13 @@ mod live {
     /// Abort the next time this process reaches `point`, writing `marker`
     /// before it does.
     pub fn arm(point: KillPoint, marker: &Path) {
+        arm_after(point, 0, marker);
+    }
+
+    /// [`arm`], once this process has gone past `point` `passes` times.
+    pub fn arm_after(point: KillPoint, passes: usize, marker: &Path) {
         let _ = MARKER.set(marker.to_path_buf());
+        PASSES.store(passes, Ordering::Relaxed);
         ARMED.store(point as usize, Ordering::Relaxed);
     }
 
@@ -264,10 +335,16 @@ mod live {
         ARMED.store(NONE, Ordering::Relaxed);
     }
 
-    /// Whether this process is armed at `point`, for a caller that has to do
-    /// something before the abort, such as write half a record.
+    /// Whether this process aborts at `point` this time, for a caller that
+    /// has to do something before the abort, such as write half a record. An
+    /// answer of `false` at the armed point is one pass of it.
     pub fn armed_at(point: KillPoint) -> bool {
         ARMED.load(Ordering::Relaxed) == point as usize
+            && PASSES
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                    left.checked_sub(1)
+                })
+                .is_err()
     }
 
     /// Abort where this process is armed at `point`, and do nothing where it
@@ -303,6 +380,9 @@ mod live {
     pub fn arm(_point: KillPoint, _marker: &Path) {}
 
     #[inline(always)]
+    pub fn arm_after(_point: KillPoint, _passes: usize, _marker: &Path) {}
+
+    #[inline(always)]
     pub fn disarm() {}
 
     #[inline(always)]
@@ -319,7 +399,7 @@ mod live {
     }
 }
 
-pub use live::{arm, armed_at, at, disarm};
+pub use live::{arm, arm_after, armed_at, at, disarm};
 
 #[cfg(test)]
 mod tests {

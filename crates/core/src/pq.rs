@@ -6,9 +6,10 @@
 #![allow(clippy::disallowed_types)]
 
 use crate::rng::SeededRng;
+use crate::rwlock::RwLock;
+use crate::threads::on_threads;
 use rand::{seq::SliceRandom, RngExt, SeedableRng};
 use rayon::prelude::*;
-use std::sync::RwLock;
 
 /// Seed driving every draw training makes.
 ///
@@ -189,7 +190,8 @@ impl PQ {
     }
 
     /// [`PQ::is_trained`] where its lock is free now, read without waiting,
-    /// and `None` where a writer holds the lock or a panic poisoned it.
+    /// and `None` where a writer holds the lock, a thread waits for it or a
+    /// panic poisoned it.
     pub fn try_is_trained(&self) -> Option<bool> {
         self.is_trained.try_read().ok().map(|trained| *trained)
     }
@@ -360,19 +362,21 @@ impl PQ {
     fn compute_sdc_table(centroids: &[Vec<Vec<f32>>], num_centroids: usize) -> Vec<f32> {
         let plane = Self::sdc_plane(num_centroids);
 
-        centroids
-            .par_iter()
-            .flat_map(|sub| {
-                let mut rows = Vec::with_capacity(plane);
-                for i in 0..num_centroids {
-                    for j in (i + 1)..num_centroids {
-                        rows.push(l2_distance_squared(&sub[i], &sub[j]));
+        on_threads(|| {
+            centroids
+                .par_iter()
+                .flat_map(|sub| {
+                    let mut rows = Vec::with_capacity(plane);
+                    for i in 0..num_centroids {
+                        for j in (i + 1)..num_centroids {
+                            rows.push(l2_distance_squared(&sub[i], &sub[j]));
+                        }
                     }
-                }
-                debug_assert_eq!(rows.len(), plane);
-                rows
-            })
-            .collect()
+                    debug_assert_eq!(rows.len(), plane);
+                    rows
+                })
+                .collect()
+        })
     }
 
     /// Compute the squared norm of every centroid
@@ -659,29 +663,31 @@ impl PQ {
         };
 
         // Train each subvector independently using parallel processing
-        (0..self.subvectors)
-            .into_par_iter()
-            .map(|s| {
-                let start_idx = s * self.sub_dim;
-                let end_idx = start_idx + self.sub_dim;
+        on_threads(|| {
+            (0..self.subvectors)
+                .into_par_iter()
+                .map(|s| {
+                    let start_idx = s * self.sub_dim;
+                    let end_idx = start_idx + self.sub_dim;
 
-                // Extract subvectors for this subspace
-                let subvectors: Vec<Vec<f32>> = training_vectors
-                    .iter()
-                    .map(|vec| vec[start_idx..end_idx].to_vec())
-                    .collect();
+                    // Extract subvectors for this subspace
+                    let subvectors: Vec<Vec<f32>> = training_vectors
+                        .iter()
+                        .map(|vec| vec[start_idx..end_idx].to_vec())
+                        .collect();
 
-                // Perform k-means clustering with adaptive max_iter
-                let max_iter = if training_vectors.len() > 50000 {
-                    50
-                } else {
-                    100
-                };
-                // This subvector's own stream; see `PQ_TRAINING_SEED`.
-                let mut rng = SeededRng::seed_from_u64(PQ_TRAINING_SEED ^ (s as u64 + 1));
-                self.kmeans(&subvectors, self.num_centroids, max_iter, &mut rng)
-            })
-            .collect()
+                    // Perform k-means clustering with adaptive max_iter
+                    let max_iter = if training_vectors.len() > 50000 {
+                        50
+                    } else {
+                        100
+                    };
+                    // This subvector's own stream; see `PQ_TRAINING_SEED`.
+                    let mut rng = SeededRng::seed_from_u64(PQ_TRAINING_SEED ^ (s as u64 + 1));
+                    self.kmeans(&subvectors, self.num_centroids, max_iter, &mut rng)
+                })
+                .collect()
+        })
     }
 
     /// Quantize a vector into PQ codes
@@ -753,37 +759,39 @@ impl PQ {
         let centroids = self.centroids.read().unwrap();
 
         // Parallel batch quantization
-        let codes: Vec<Vec<u8>> = vectors
-            .par_iter()
-            .map(|vector| {
-                let mut codes = vec![0u8; self.subvectors];
+        let codes: Vec<Vec<u8>> = on_threads(|| {
+            vectors
+                .par_iter()
+                .map(|vector| {
+                    let mut codes = vec![0u8; self.subvectors];
 
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "a centroid's index, below 2^bits, at most 256"
-                )]
-                for s in 0..self.subvectors {
-                    let start_idx = s * self.sub_dim;
-                    let end_idx = start_idx + self.sub_dim;
-                    let subvector = &vector[start_idx..end_idx];
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "a centroid's index, below 2^bits, at most 256"
+                    )]
+                    for s in 0..self.subvectors {
+                        let start_idx = s * self.sub_dim;
+                        let end_idx = start_idx + self.sub_dim;
+                        let subvector = &vector[start_idx..end_idx];
 
-                    let mut best_distance = f32::INFINITY;
-                    let mut best_centroid_idx = 0;
+                        let mut best_distance = f32::INFINITY;
+                        let mut best_centroid_idx = 0;
 
-                    for (centroid_idx, centroid) in centroids[s].iter().enumerate() {
-                        let distance = l2_distance_squared(subvector, centroid);
-                        if distance < best_distance {
-                            best_distance = distance;
-                            best_centroid_idx = centroid_idx;
+                        for (centroid_idx, centroid) in centroids[s].iter().enumerate() {
+                            let distance = l2_distance_squared(subvector, centroid);
+                            if distance < best_distance {
+                                best_distance = distance;
+                                best_centroid_idx = centroid_idx;
+                            }
                         }
+
+                        codes[s] = best_centroid_idx as u8;
                     }
 
-                    codes[s] = best_centroid_idx as u8;
-                }
-
-                codes
-            })
-            .collect();
+                    codes
+                })
+                .collect()
+        });
 
         Ok(codes)
     }

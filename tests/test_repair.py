@@ -121,6 +121,36 @@ def test_repair_keeps_every_call_before_the_damage_and_says_so(tmp_path):
     assert again.recovery["repair"] is None
 
 
+def test_a_load_after_a_repair_that_stopped_names_what_it_set_aside(tmp_path):
+    """A repair that stopped after its save, before it marked its folder as
+    finished, leaves every call that it kept. The next load() gives the
+    repair's own RuntimeWarning, with the folder and the call that finishes
+    the repair, and load(repair=True) finishes it."""
+    path = journaled(tmp_path)
+    damage(path)
+    with pytest.warns(RuntimeWarning, match="set aside") as warned:
+        index = VectorDatabase().load(str(path), repair=True)
+    kept = len(index)
+    folder = Path(index.recovery["repair"]["quarantine"])
+    [said] = [str(w.message).split(" set aside in ")[0] for w in warned]
+    del index
+    gc.collect()
+    (folder / "UNSEALED").write_bytes(b"")
+    for repair, ending in ((False, "load(repair=True) finishes that repair."),
+                           (True, "This load finished that repair.")):
+        with pytest.warns(RuntimeWarning) as warned:
+            index = VectorDatabase().load(str(path), repair=repair)
+        assert [str(w.message) for w in warned] == [
+            f"{said} set aside in {folder} by a repair that stopped before it finished. {ending}"]
+        assert len(index) == kept
+        assert (folder / "UNSEALED").exists() is not repair
+        del index
+        gc.collect()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert len(VectorDatabase().load(str(path))) == kept
+
+
 def test_a_stale_segment_whose_header_does_not_read_is_set_aside_alone(tmp_path):
     """A segment a checkpoint deleted, put back as a crash inside that
     deletion leaves it, with its header damaged: named at or below the

@@ -57,11 +57,14 @@ impl BoundSources<'_> {
     }
 }
 
-/// What a checkpoint is for, which decides the kill points it passes.
+/// What a checkpoint is for, which decides the kill points it passes and what
+/// it says of a journal that did not roll.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CheckpointKind {
     /// A save, or the checkpoint of a journaled collection.
     Save,
+    /// The checkpoint a load takes after a repair or an abort.
+    Load,
     /// The checkpoint that writes a directory read at an older format again
     /// at this build's, with a journal of segments.
     Upgrade,
@@ -127,13 +130,9 @@ fn refuse_foreign_target(storage: &dyn Storage, path: &str) -> Result<(), Error>
     }
 }
 
-/// Refuse a target with a journal beside it that holds a segment, or with a
-/// journal of format version 1 beside it, whose records a journal opened
-/// there would lose: the journal's directory is emptied of its segments, and
-/// the checkpoint replaces the directory whole. A journal's directory that
-/// holds no segment holds no record, and is taken.
-fn refuse_journaled_target(storage: &dyn Storage, path: &str) -> Result<(), Error> {
-    let holds_a_segment = storage.journal_exists()
+/// Whether the journal's directory beside the directory holds a segment.
+pub(crate) fn holds_a_segment(storage: &dyn Storage) -> Result<bool, Error> {
+    Ok(storage.journal_exists()
         && !storage
             .journal_dir()
             .segments()
@@ -142,18 +141,64 @@ fn refuse_journaled_target(storage: &dyn Storage, path: &str) -> Result<(), Erro
                 what: "read",
                 error: error.to_string(),
             })?
-            .is_empty();
-    let journal = if holds_a_segment {
+            .is_empty())
+}
+
+/// The journal beside the directory, by path, where it holds a segment or is
+/// one of format version 1. A call that replaces the directory would lose its
+/// records, and a load of a directory whose manifest names no journal replays
+/// none of them. A journal's directory that holds no segment holds no record,
+/// and is not named.
+pub(crate) fn journal_beside(storage: &dyn Storage) -> Result<Option<String>, Error> {
+    let journal = if holds_a_segment(storage)? {
         storage.journal_path()
     } else if storage.legacy_journal_exists() {
         storage.legacy_journal_path()
     } else {
-        return Ok(());
+        return Ok(None);
     };
-    Err(Error::JournalTargetJournaled {
-        path: path.to_string(),
-        journal: journal.display().to_string(),
-    })
+    Ok(Some(journal.display().to_string()))
+}
+
+/// Refuse a target with a journal beside it to a journal opened there, which
+/// would lose the records of the one there: the journal's directory is
+/// emptied of its segments, and the checkpoint replaces the directory whole.
+/// See [`journal_beside`].
+fn refuse_journaled_target(storage: &dyn Storage, path: &str) -> Result<(), Error> {
+    match journal_beside(storage)? {
+        Some(journal) => Err(Error::JournalTargetJournaled {
+            path: path.to_string(),
+            journal,
+        }),
+        None => Ok(()),
+    }
+}
+
+/// Refuse a target with a journal beside it to a save by a collection that
+/// does not record to that journal: the save replaces the directory whole
+/// with one whose manifest names no journal, so no load would replay the one
+/// there. See [`journal_beside`].
+fn refuse_save_beside_journal(storage: &dyn Storage, path: &str) -> Result<(), Error> {
+    match journal_beside(storage)? {
+        Some(journal) => Err(Error::SaveTargetJournaled {
+            path: path.to_string(),
+            journal,
+        }),
+        None => Ok(()),
+    }
+}
+
+/// Refuse a target with a journal beside it to a backup: the backup replaces
+/// the directory whole with a copy whose manifest names no journal, so no
+/// load would replay the one there. See [`journal_beside`].
+fn refuse_backup_beside_journal(storage: &dyn Storage, path: &str) -> Result<(), Error> {
+    match journal_beside(storage)? {
+        Some(journal) => Err(Error::BackupTargetJournaled {
+            path: path.to_string(),
+            journal,
+        }),
+        None => Ok(()),
+    }
 }
 use zeusdb_vector_sparse::{PostingsIndex, Weighting};
 use zeusdb_vector_text::{TermDictionary, Tokenizer, TokenizerConfig};
@@ -573,7 +618,11 @@ impl Collection {
     ///
     /// On a collection with no journal this is the four phases under the
     /// directory's lock, held exclusive for the save, and the directory it
-    /// writes is the directory the four phases write.
+    /// writes is the directory the four phases write. A target with a journal
+    /// beside it that holds a segment, or with a journal of format version 1
+    /// beside it, is refused with [`Error::SaveTargetJournaled`] before the
+    /// lock and again under it, since the directory would not name that
+    /// journal and no load would replay it.
     ///
     /// On a journaled collection three things wrap them, under the lock the
     /// journal already holds.
@@ -597,16 +646,24 @@ impl Collection {
     /// committed and deletes every segment that directory holds where the
     /// system allows. A crash before the roll leaves segments naming the
     /// previous directory, every record of which the new one holds, so a load
-    /// finds them stale, creates the segment the roll would have and deletes
-    /// them. A crash in the deletion leaves some of them, which a load
-    /// deletes. The commit of the roll clears a fault a failed commit left.
+    /// finds them stale, begins the segment the roll would have and moves them
+    /// into the journal's quarantine. A crash in the deletion leaves some of
+    /// them, which a load moves. The commit of the roll clears a fault a
+    /// failed commit left. A roll that fails is returned as
+    /// [`Error::JournalNotRolled`], since the directory is in place and the
+    /// journal takes nothing until a checkpoint rolls it. A segment that the
+    /// load passed over and could not delete goes after the roll. A sync that
+    /// fails there is returned as the same error, and the journal takes
+    /// records.
     pub(crate) fn save_locked(&self, path: &str) -> Result<(), Error> {
         self.save_locked_as(path, CheckpointKind::Save)
     }
 
-    /// [`Collection::save_locked`], as the save or as the checkpoint that
-    /// upgrades a directory read at an older format, which passes two kill
-    /// points of its own besides the save's.
+    /// [`Collection::save_locked`], as the save or as a checkpoint a load
+    /// takes. The one that upgrades a directory read at an older format passes
+    /// two kill points of its own besides the save's. A roll that fails inside
+    /// a load is returned as it is, since that load hands its caller no
+    /// collection to checkpoint.
     pub(crate) fn save_locked_as(&self, path: &str, kind: CheckpointKind) -> Result<(), Error> {
         let storage = FsStorage::at(Path::new(path))?;
         // A collection read only for features its directory holds saves
@@ -652,6 +709,11 @@ impl Collection {
             }
         }
         refuse_foreign_target(&storage, path)?;
+        // A collection whose sink names no journal writes a manifest that
+        // names none, so no load would replay a journal beside the target.
+        if journal.is_none() {
+            refuse_save_beside_journal(&storage, path)?;
+        }
         // A collection read only for a value past the bound, one at the
         // largest generation and one whose sparse space's name leads outside
         // the directory a save writes write nothing into any directory, so
@@ -676,7 +738,13 @@ impl Collection {
             );
         }
         zeusdb_vector_core::kill_at(zeusdb_vector_core::KillPoint::CheckpointBeforeSave);
-        if let Err(error) = self.save_phases(&storage, path) {
+        // Asked again under the lock, since another holder may have opened a
+        // journal there and let it go after the first asking.
+        let asked = match journal {
+            Some(_) => Ok(()),
+            None => refuse_save_beside_journal(&storage, path),
+        };
+        if let Err(mut error) = asked.and_then(|()| self.save_phases(&storage, path)) {
             // The journal still follows the checkpoint the collection last
             // committed, so the collection names that checkpoint's sequence
             // again. A save that moved its directory into place and could
@@ -688,11 +756,13 @@ impl Collection {
             if let Error::SaveMoveNotDurable {
                 target,
                 error: cause,
+                journaled,
                 ..
-            } = &error
+            } = &mut error
             {
                 if journal.is_some() {
                     self.fault_after_move(&target.display().to_string(), cause);
+                    *journaled = kind == CheckpointKind::Save;
                 }
             }
             return Err(error);
@@ -713,7 +783,19 @@ impl Collection {
                 generation: identity.generation,
                 parent: identity.parent.unwrap_or(0),
             };
-            self.roll_sink_locked(base)?;
+            let rolled = self.roll_sink_locked(base).and_then(|()| match kind {
+                CheckpointKind::Save => self.end_load_locked(),
+                // A checkpoint that a load takes leaves the segment that the
+                // load passed over, since that load has given no warning yet.
+                CheckpointKind::Load | CheckpointKind::Upgrade => Ok(()),
+            });
+            rolled.map_err(|error| match kind {
+                CheckpointKind::Save => Error::JournalNotRolled {
+                    directory: path.to_string(),
+                    error: error.to_string(),
+                },
+                CheckpointKind::Load | CheckpointKind::Upgrade => error,
+            })?;
             if kind == CheckpointKind::Upgrade {
                 zeusdb_vector_core::kill_at(zeusdb_vector_core::KillPoint::UpgradeAfterSegment);
             }
@@ -835,7 +917,8 @@ impl Collection {
     /// [`Error::FeatureReadOnly`]. Five targets are refused
     /// before anything is written: the directory the collection's journal
     /// sits beside or a read-only collection was read from, a directory with
-    /// a journal of either version beside it, a path that is not an index
+    /// a journal beside it that holds a segment or is of format version 1,
+    /// asked before the lock and again under it, a path that is not an index
     /// directory, and a directory another holder locks. A collection read
     /// only for a value past the bound, one at the largest generation, one
     /// whose sparse space's name leads outside the directory a save writes and
@@ -862,28 +945,21 @@ impl Collection {
                 .expect("a sink naming read-only features refuses"));
         }
         let storage = FsStorage::at(Path::new(path))?;
-        let own = self
+        let journaled = self
             .sink_journal_path()
-            .and_then(|journal| crate::journal::directory_of(&journal))
-            .or_else(|| self.sink_read_only_directory());
+            .and_then(|journal| crate::journal::directory_of(&journal));
+        let read_only = journaled.is_none();
+        let own = journaled.or_else(|| self.sink_read_only_directory());
         if own.is_some_and(|own| crate::journal::same_directory(&own, Path::new(path))) {
+            // A collection that no directory takes a copy of is refused in
+            // the words that hold for every one.
+            self.refuse_every_directory()?;
             return Err(Error::BackupIntoOwnDirectory {
                 path: path.to_string(),
+                read_only,
             });
         }
-        let journal = if storage.journal_exists() {
-            Some(storage.journal_path())
-        } else if storage.legacy_journal_exists() {
-            Some(storage.legacy_journal_path())
-        } else {
-            None
-        };
-        if let Some(journal) = journal {
-            return Err(Error::BackupTargetJournaled {
-                path: path.to_string(),
-                journal: journal.display().to_string(),
-            });
-        }
+        refuse_backup_beside_journal(&storage, path)?;
         refuse_foreign_target(&storage, path)?;
         // The refusals that hold whatever the target, and a forked child's,
         // are asked before the target's lock, which a backup into a new
@@ -898,6 +974,9 @@ impl Collection {
             None => self.journal_sequence(),
         };
         zeusdb_vector_core::kill_at(KillPoint::BackupAfterSync);
+        // Asked again under the lock, since another holder may have opened a
+        // journal there and let it go after the first asking.
+        refuse_backup_beside_journal(&storage, path)?;
         let start_time = Instant::now();
         info!(target: LOG_TARGET, operation = "backup_start", path = path, "Starting backup");
         let record = self.save_to(&storage, Written::Copy { sequence })?;
@@ -1068,7 +1147,8 @@ impl Collection {
 
     /// [`Collection::recover`] under any of the three policies, being a
     /// replay, a repair or the checkpoint alone, with the report of what the
-    /// load did. See [`JournalPolicy`].
+    /// load did. See [`JournalPolicy`]. A caller that gives the warnings of
+    /// that report ends the load with [`Collection::end_load`] after them.
     pub fn recover_with(
         path: &str,
         tokenizer: Option<Arc<dyn Tokenizer>>,
@@ -1149,7 +1229,8 @@ impl Collection {
     /// holds nothing, and the lock is let go, so the collection takes changes
     /// as it did before and a later call can journal it. One that fails after
     /// that keeps the journal, which takes nothing until a checkpoint
-    /// commits.
+    /// commits. A journal whose first segment cannot be created fails there,
+    /// with [`Error::JournalNotRolled`].
     ///
     /// A directory with a journal beside it that holds a segment, or with a
     /// journal of format version 1 beside it, is refused with
@@ -1160,10 +1241,20 @@ impl Collection {
     /// lose that journal's records. A journal's directory that holds no
     /// segment, which a call killed before its save leaves, holds no record,
     /// and is taken.
+    ///
+    /// A collection that has a journal is refused, whatever `dir` names.
     pub fn journal_to(&self, dir: &str, durability: Durability) -> Result<(), Error> {
         let _writers = self.writers.lock().unwrap();
         if let Some(refusal) = self.sink_refusal() {
             return Err(refusal);
+        }
+        if let Some(journal) = self.sink_journal_path() {
+            return Err(Error::Engine(format!(
+                "This index already has a journal at {}, so journal_to() does not open a second \
+                 one. Call checkpoint() to save the index, or backup() to write a copy into \
+                 another directory.",
+                journal.display()
+            )));
         }
         if self.sink_attached() {
             return Err(Error::Engine(
@@ -1238,6 +1329,11 @@ impl Collection {
     /// After a commit that failed, this is also what lets the collection
     /// take mutations again; see `SinkSlot`.
     pub fn checkpoint(&self) -> Result<(), Error> {
+        self.checkpoint_as(CheckpointKind::Save)
+    }
+
+    /// [`Collection::checkpoint`], as the caller's or as the one a load takes.
+    pub(crate) fn checkpoint_as(&self, kind: CheckpointKind) -> Result<(), Error> {
         let _writers = self.writers.lock().unwrap();
         if let Some(refusal) = self.sink_refusal() {
             return Err(refusal);
@@ -1248,7 +1344,7 @@ impl Collection {
         let dir = crate::journal::directory_of(&journal).ok_or_else(|| Error::TargetHasNoName {
             target: journal.clone(),
         })?;
-        self.save_locked(&dir.to_string_lossy())
+        self.save_locked_as(&dir.to_string_lossy(), kind)
     }
 
     /// Install the sparse space's index read back from its artefact, under

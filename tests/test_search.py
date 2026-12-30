@@ -607,26 +607,51 @@ def test_search_empty_list_query():
             index.search(empty)
 
 # ------------------------------------------------------------
-# Test 63: None as a query
+# Test 63: A query that is no vector and no list of vectors
 # ------------------------------------------------------------
-def test_search_none_query():
+@pytest.mark.parametrize("query, given", [
+    (None, "NoneType"),
+    ("abcd", "str"),
+    (5, "int"),
+    ({"vector": [1.0, 0.0, 0.0, 0.0]}, "dict"),
+    (collections.defaultdict(list), "defaultdict"),
+    ([1.0, 0.0, "c", 0.0], "a list whose item 2 is str"),
+    ((1.0, None), "a tuple whose item 1 is NoneType"),
+    ([[1.0, 0.0, 0.0, 0.0], 5.0], "a list whose item 1 is float"),
+    ([[1.0, 0.0, 0.0, 0.0], [1.0, "b"]], "a list whose item 1 is a list whose item 1 is str"),
+    ([np.ones((1, 4))], "a list whose item 0 is an array of 2 dimensions and dtype float64"),
+    (np.array(1.0), "an array of 0 dimensions and dtype float64"),
+    (np.ones((2, 1, 4), dtype=np.float32), "an array of 3 dimensions and dtype float32"),
+], ids=["none", "str", "int", "dict", "defaultdict", "str-in-list", "none-in-tuple", "vector-and-float",
+        "str-in-batch", "rows-in-batch", "no-dimension", "three-dimensions"])
+def test_a_query_that_search_cannot_read_is_refused_by_name(query, given):
+    """search() takes one vector or a batch of them. Anything else raises
+    TypeError naming the argument, what it takes and what was given, a list
+    or a tuple by its first item that does not read, and leaves the query as
+    it was."""
     index = build_validation_index()
+    before = repr(query)
+    with pytest.raises(TypeError) as raised:
+        index.search(query)
+    assert repr(query) == before
+    assert str(raised.value) == (
+        "search expected 'vector' to be a list of numbers, a list of vectors or an array of "
+        f"one or two dimensions, got {given}")
 
-    # Current behaviour, asserted rather than expected. None fails every
-    # extraction attempt and surfaces as the PyO3 conversion TypeError rather
-    # than as a ValueError raised by the index. The message names the offending
-    # value but not the parameter. The expectation this violates is that search
-    # validates its query argument the way add validates its data argument,
-    # which rejects None with an explicit message.
-    #
-    # PyO3 owns this wording. The rejection comes from the extract to
-    # Vec<Real32> that follows the failed casts to a one dimensional array.
-    with pytest.raises(TypeError, match="'None' is not an instance of 'Sequence'"):
-        index.search(None)
 
-    # For contrast, add does reject None explicitly.
-    with pytest.raises(ValueError, match="Data cannot be None"):
-        index.add(None)
+def test_an_exception_of_a_query_value_reaches_the_caller():
+    """What a value of a query raises while search(), query() or explain()
+    reads it, other than a TypeError, is raised as it is."""
+    class Refuses:
+        def __float__(self):
+            raise RuntimeError("no value yet")
+
+    index = build_validation_index()
+    vector = [Refuses(), 0.0, 0.0, 0.0]
+    for call in (lambda: index.search(vector), lambda: index.query([{"vector": vector}]),
+                 lambda: index.explain([{"vector": vector}])):
+        with pytest.raises(RuntimeError, match="^no value yet$"):
+            call()
 
 # ------------------------------------------------------------
 # Test 64: An empty batch

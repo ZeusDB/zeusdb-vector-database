@@ -1,9 +1,4 @@
-"""
-vector_database.py
-
-Factory for creating vector indexes, with optional quantization.
-HNSW (Hierarchical Navigable Small World) is the one index type it builds.
-"""
+"""The ``VectorDatabase`` class, which makes and opens an index."""
 import operator
 from typing import Dict, Any, Optional
 from ._engine import _create_hnsw_index
@@ -82,10 +77,32 @@ def _setting_text(value: Any) -> str:
         return _integer_text(value)
 
 
+def _is_numpy_bool(value: Any) -> bool:
+    """Whether `value` is a NumPy bool, told by the name of its type. This
+    module does not import NumPy."""
+    kind = type(value)
+    return kind.__module__ == "numpy" and kind.__name__ == "bool"
+
+
+def _as_integer(value: Any) -> Any:
+    """`value` as the engine reads an integer argument: the int that its
+    `__index__` gives, or `value` itself where it is an int already, is a
+    NumPy bool or gives none, so that a refusal names it as the caller gave
+    it."""
+    # A NumPy release that gives its bool an `__index__` warns at each call of it.
+    if isinstance(value, int) or _is_numpy_bool(value):
+        return value
+    try:
+        return operator.index(value)
+    except TypeError:
+        return value
+
+
 class VectorDatabase:
-    """
-    Factory for creating vector indexes with optional quantization.
-    Each index type is registered in _index_types and built in _build_index.
+    """The entry point, whose ``create()`` and ``load()`` return an index.
+
+    ``VectorDatabase()`` takes no argument, and one object serves every
+    index that you make or open.
     """
 
     # Index type name to a one line description. Deliberately not a mapping to
@@ -108,17 +125,16 @@ class VectorDatabase:
 
     @staticmethod
     def _engine_takes(value: Any, ceiling: int) -> bool:
-        """Whether the engine takes `value` for an argument from 1 to `ceiling`.
+        """Whether the engine takes `value`, as `_as_integer` gives it, for an
+        argument from 1 to `ceiling`.
 
-        The engine reads the argument through `__index__`, as
-        `operator.index` does, and refuses a value below zero, zero and one
-        above `ceiling`, before it reads the quantization config.
+        The engine reads the argument through `__index__`, and refuses a value
+        that has none, one below zero, zero and one above `ceiling`, before it
+        reads the quantization config.
         """
-        try:
-            number = operator.index(value)
-        except TypeError:
-            return False
-        return 1 <= number <= ceiling
+        if _is_numpy_bool(value) and hasattr(value, "__index__"):
+            value = int(value)
+        return isinstance(value, int) and 1 <= value <= ceiling
 
     @staticmethod
     def _build_index(index_type: str, **kwargs) -> Any:
@@ -213,7 +229,6 @@ class VectorDatabase:
         )
 
     def __init__(self):
-        """Initialize the vector database factory."""
         pass
 
     @staticmethod
@@ -253,233 +268,110 @@ class VectorDatabase:
                 )
         return names
 
-    def create(self, index_type: str = "hnsw", quantization_config: Optional[Dict[str, Any]] = None, **kwargs) -> Any:
-        """
-        Create a vector index of the specified type with optional quantization.
+    def create(self, index_type: str = "hnsw", quantization_config: Optional[Dict[str, Any]] = None, *,
+               dim: Optional[int] = None, space: str = "cosine", m: Optional[int] = None,
+               ef_construction: int = 200, expected_size: int = 10000,
+               indexed_fields: Optional[list[str]] = None,
+               sparse: Optional[Dict[str, Any]] = None) -> Any:
+        """Create an empty index for vectors of one width.
+
+        ``dim`` is required, and every other argument has a default. For how to
+        choose the settings, see
+        https://docs.zeusdb.com/en/latest/vector_database/usage/create.html.
 
         Args:
-            index_type: The type of index to create. Case insensitive, and
-                "hnsw" is the only one, which available_index_types() reports.
-            quantization_config: Optional quantization configuration dictionary
-            **kwargs: Parameters specific to the chosen index type (validated by Rust backend)
+            index_type (str, optional): The type of the index, one that
+                ``available_index_types()`` lists. Defaults to ``"hnsw"``.
+            dim (int): The number of values in each vector, from 1 to 65,536.
+                Required.
+            space (str, optional): The distance metric, ``"cosine"``,
+                ``"l2"``, ``"l1"``, or ``"dot"``. Defaults to ``"cosine"``.
+            m (int, optional): Sets how many links each record keeps in the
+                graph, from 2 to 256. Defaults to ``16``, or to ``32`` for an
+                ``expected_size`` above 25,000.
+            ef_construction (int, optional): The number of candidates that the
+                index weighs to link a new record, from 1 to 4,096. Keep it
+                above twice ``m``. Defaults to ``200``.
+            expected_size (int, optional): The number of records that you plan
+                to add, from 1 to 100,000,000. The index accepts more.
+                Defaults to ``10000``.
+            quantization_config (dict, optional): Stores each vector as a
+                shorter code, once the index holds enough records to train.
+                Defaults to ``None``, which keeps full-precision vectors. The
+                keys are:
 
-            For "hnsw", supported parameters are:
-                - dim (int): Vector dimension. **Required**, and the only
-                  required parameter. It has to equal the width of the vectors
-                  you will add, since an index built at any other width rejects
-                  every one of them.
-                - space (str): Distance metric, one of 'cosine', 'l2', 'l1' or
-                  'dot' (default: 'cosine'). 'dot' is the inner product, and
-                  search() reports it as 1 - dot so that lower stays better;
-                  see the README. It does not normalise what you add. Neither
-                  'dot' nor 'l1' can be combined with a quantization_config of
-                  type 'pq', and create() raises ValueError for either, with
-                  the reason and the settings to use instead. 'cosine' and
-                  'l2' are served, and a quantized index of either reports a
-                  score on the same scale a raw index of that space reports.
-                  A quantization_config of type 'int8' takes all four spaces,
-                  since its kernel applies the space's own arithmetic to the
-                  decoded values with no table between them.
-                - m (int): The most links a node keeps per layer, twice that at
-                  layer zero (min: 2, max: 256). Defaults
-                  to 16 up to an expected_size of 25,000 and 32 above it. A graph
-                  too sparse for the record count loses recall that no search
-                  width recovers and no add() revises m, so set expected_size
-                  honestly or set m directly. index.rebuild(m=...) changes it
-                  afterwards, at the cost of a full rebuild. The floor is 2
-                  because at 1 the layer scale is infinite and the graph is
-                  degenerate.
-                - ef_construction (int): Width of the candidate search each
-                  insertion runs (default: 200, max: 4,096). It sets the supply the
-                  neighbour selection draws from, and m caps how much of it is
-                  kept. Build time grows with it. create() warns where this is
-                  at or below 2 * m.
-                  index.rebuild(ef_construction=...) changes it afterwards, at
-                  the cost of a full rebuild.
-                - expected_size (int): Expected number of vectors (default: 10000,
-                  max: 100,000,000). Also selects the default m, see above. It is
-                  a capacity hint rather than a limit, and an index that grows
-                  past twice its declaration logs a warning.
-                - indexed_fields (list[str]): Metadata fields this index builds a
-                  column for, so that a search filtering on them does not have to
-                  read every record. Empty by default. Up to 32 names, each a
-                  metadata field name that is not empty, no duplicates, and none
-                  of "$and", "$or" or "$not", which are filter keys rather than
-                  fields.
-                - sparse (dict): A sparse vector space beside the dense one,
-                  which a record fills under `sparse` in add() with term ids
-                  and weights, or, where the space has a text layer, under
-                  `text` with a string and under nothing else, and which
-                  query() asks with a sparse or a text arm the same way. None
-                  by default, which is an index holding the dense space alone.
-                  The mapping's keys are the fields a saved directory records
-                  for the space, so a declaration and its config.json spell
-                  them the same way:
-                    - name (str): The space's name, which is the directory its
-                      artefacts are saved under. Default "sparse". It is one
-                      folder name every system holds: not empty, not "." or
-                      "..", with no slash or backslash, none of : * ? " < > |
-                      and no character below U+0020 or lone surrogate, no
-                      dot or space at its end, at most 255 bytes in UTF-8,
-                      and not a name Windows keeps for a device, such as
-                      "nul" or "con".
-                    - weighting: The scoring rule. "dot" scores the product of
-                      the stored weight and the query weight summed over the
-                      shared term ids, and is the default where the space takes
-                      term ids alone. "bm25" reads every stored weight as a
-                      term frequency and weights a query term by its rarity
-                      over the corpus at the moment of the query, so it takes
-                      whole numbers above zero alone, and is the default where
-                      a tokenizer is declared, since a text layer stores term
-                      counts; as a dict, {"type": "bm25", "k1": 1.2,
-                      "b": 0.75} sets its two parameters, k1 finite, at least
-                      zero and at most 2^40, and b between zero and one. A
-                      key the weighting does not read is refused, naming the
-                      keys it reads.
-                    - unlink: What a removal does to the record's postings,
-                      "lazy" (default), "strand" or "eager".
-                    - lazy_threshold_percent (int): The dead share of a
-                      postings list above which a lazy unlink rewrites it.
-                      Default 10.
-                    - tokenizer: Declares the text layer. "simple" is the
-                      built-in tokenizer, which splits where a character is
-                      neither a letter nor a digit and lowercases, and knows no
-                      language. A callable is a tokenizer of your own, taking
-                      the text as a str and returning an iterable of str, one
-                      per term in order with every repeat. A directory saved
-                      from such an index records the tokenizer as external and
-                      opens only through load(path, tokenizer=<the callable>).
-                  A directory saved from an index holding a sparse space
-                  lists sparse among the features its manifest records, and
-                  text as well where the space takes text.
+                - ``type`` (str): ``"int8"`` for scalar quantization, with any
+                  ``space``, or ``"pq"`` for product quantization, with
+                  ``"cosine"`` or ``"l2"``. Required.
+                - ``training_size`` (int): The number of records that train
+                  the index, 1,000 or more. Defaults to ``10000``.
+                - ``storage_mode`` (str): ``"quantized_only"``, or, with
+                  ``"pq"``, ``"quantized_with_raw"``, which also keeps the
+                  full-precision vectors. Defaults to ``"quantized_only"``.
+                - ``subvectors`` (int): With ``"pq"``, the number of groups
+                  that a vector splits into, a divisor of ``dim``. Defaults to
+                  the divisor from 8 to 192 closest to ``round(dim / 32)``, or
+                  to the largest one below 8 where ``dim`` has none in that
+                  range.
+                - ``bits`` (int): With ``"pq"``, from 1 to 8. The codebook
+                  holds 2^bits patterns for each group. Defaults to ``8``.
+                - ``scale`` (str): With ``"int8"``, how the scales are fitted.
+                  Defaults to ``"per_dimension"``, one scale for each
+                  dimension.
 
-                  A filter naming only fields declared in indexed_fields is
-                  answered from the columns. A filter naming anything else
-                  returns exactly the same records and reads records' metadata
-                  to do it. Declaring a field is not required and nothing
-                  becomes unfilterable by being left out.
+            indexed_fields (list[str], optional): The metadata fields that
+                filters read from columns, up to 32. A filter can name any
+                other field too. Defaults to ``None``, which declares none.
+            sparse (dict, optional): Declares a sparse space, for text or
+                sparse vectors beside the dense ones. ``query()`` searches it.
+                Defaults to ``None``, which declares none. Every key is
+                optional:
 
-                  What a declared field costs is four bytes a record for a
-                  field with few distinct values. A field whose value differs on
-                  nearly every record is held a second time in full, so declare
-                  the fields you filter on rather than every field you store.
-
-            Quantization config format, product quantization:
-                {
-                    'type': 'pq',              # 'pq' (Product Quantization) or 'int8' (scalar), see below
-                    'subvectors': 24,          # Number of subvectors (must divide dim evenly).
-                                               # Default: dim / 32 clamped to 8..192 and snapped to
-                                               # a divisor of dim
-                    'bits': 8,                 # Bits per subvector (1-8, controls centroids, default: 8)
-                    'training_size': None,     # Records collected before training (default 10000)
-                    'max_training_vectors': None,  # Optional, at least training_size; training uses training_size records
-                    'storage_mode': 'quantized_only' # 'quantized_only' for memory, 'quantized_with_raw' for accuracy
-                }
-
-            Quantization config format, scalar quantization:
-                {
-                    'type': 'int8',
-                    'scale': 'per_dimension',  # The one scale rule this build fits (default)
-                    'training_size': None,     # Records collected before the scales are fitted (default 10000)
-                    'max_training_vectors': None,  # Optional, at least training_size; fitting uses training_size records
-                    'storage_mode': 'quantized_only' # The one mode a scalar index takes
-                }
-
-            Note on 'int8': once its scales are fitted, every value is held as
-            one signed byte, decoded through one scale per dimension, so a
-            record costs dim bytes, plus four under 'cosine', against dim * 4
-            raw. The graph scores against the decoded values inside the
-            distance, so all four spaces are served. A value its byte cannot
-            hold is clipped rather than refused; get_stats() counts such
-            values under quantization_saturated_values.
-            'quantized_with_raw' is refused for it, and 'subvectors' and
-            'bits' are refused under it as 'scale' is refused under 'pq'.
-            get_records() returns the decoded vector once fitted, at unit
-            length under 'cosine'.
-
-            Note: Product quantization replaces each vector with a code of one byte per
-            subvector, so the code is dim * 4 / subvectors smaller than the vector.
-            'quantized_only' is the memory mode and 'quantized_with_raw' is the
-            accuracy mode. A raw vector is held once, in a store the graph is
-            handed rather than owns. 'quantized_only' replaces it with a code and
-            holds a second code in the map keyed by external id, saving
-            dim * 4 - 2 * subvectors bytes a record against a codebook and a
-            centroid distance table held whatever the record count.
-            'quantized_with_raw' keeps the raw vector and adds both codes and
-            both tables to it, so it holds more than an unquantized index at
-            every record count and has no break even.
-            Under 'quantized_only' the records collected for training are held at
-            full width only until training completes, then released. get_stats()
-            reports the codes, the raw vectors, the codebook, the centroid
-            distance table, the table of centroid norms, the graph, the
-            bookkeeping that holds the hash tables that find a record and,
-            where one is declared, the sparse space, and sums them under
-            total_memory_mb. Every one of those keys prices
-            the capacity its structure asked the allocator for, so the sum is
-            the request rather than what the process holds, and either can be
-            the larger. reserved_memory_mb is the part of the request no record
-            has been written into, which is committed and not resident, so
-            total_memory_mb minus reserved_memory_mb is what the index has
-            written and the resident set sits above that by whatever the
-            allocator adds per block. reserved_memory_mb is also exactly what
-            shrink_to_fit() would hand back. Recall falls sharply,
-            not slightly. Only 'quantized_with_raw' can recover it, by reranking
-            against the raw vectors it keeps, and that rerank costs query time
-            in proportion to the record count. Training triggers automatically
-            on the first .add() call that reaches the training_size threshold,
-            and for 'quantized_with_raw' it also measures how far a search has
-            to over-fetch before reranking, on the training records themselves.
-            get_stats() reports that measurement under the rerank_ keys, the
-            fetch it asks for at the current record count under
-            rerank_requested_fetch, the bound that request is held under as
-            rerank_fetch_ceiling, whether the bound changed it as
-            rerank_fetch_capped, and the fetch a search actually performs under
-            rerank_default_fetch.
+                - ``tokenizer`` (str or callable): Makes the space take text.
+                  ``"simple"`` lowercases a text, and makes a term of each run
+                  of letters and digits. A callable takes a ``str`` and
+                  returns its terms. Without a tokenizer, the space takes
+                  sparse vectors.
+                - ``weighting`` (str or dict): ``"bm25"``, the default for
+                  text, or ``"dot"``, the default for sparse vectors.
+                  ``{"type": "bm25", "k1": 1.2, "b": 0.75}`` sets the
+                  parameters, and shows their defaults. ``k1`` is from 0 to
+                  2^40, and ``b`` is from 0 to 1.
+                - ``name`` (str): The name of the space, and of its folder in
+                  a saved directory, so pass a folder name, other than
+                  ``"default"``, that is valid on every system. Defaults to
+                  ``"sparse"``.
+                - ``unlink`` (str): When the index drops the postings of a
+                  removed record, one for each of its terms: ``"eager"`` at
+                  once, ``"lazy"`` when they pass ``lazy_threshold_percent``
+                  of the postings of a term, and ``"strand"`` in
+                  ``compact()``. Defaults to ``"lazy"``.
+                - ``lazy_threshold_percent`` (int): With ``"lazy"``, from 0 to
+                  100. Defaults to ``10``.
 
         Returns:
-            An instance of the created vector index.
-
-        Examples:
-            # HNSW index with defaults (no quantization)
-            vdb = VectorDatabase()
-            index = vdb.create("hnsw", dim=1536)
-            
-            # HNSW index with Product Quantization (default training size)
-            quantization_config = {
-                'type': 'pq',
-                'subvectors': 8,
-                'bits': 8
-            }
-            index = vdb.create(
-                index_type="hnsw", 
-                dim=1536, 
-                quantization_config=quantization_config
-            )
-            
-            # Accuracy-weighted configuration with manual training size
-            longer_code_config = {
-                'type': 'pq',
-                'subvectors': 16,         # More subvectors = longer code, lower ratio, better accuracy
-                'bits': 6,                # Fewer bits = fewer centroids, smaller codebook and table
-                'training_size': 75000,    # Override the default
-                'storage_mode': 'quantized_only'  # Drop raw vectors once training completes
-            }
-            index = vdb.create(
-                index_type="hnsw",
-                dim=1536,
-                quantization_config=longer_code_config,
-                expected_size=1000000     # Large dataset
-            )
+            HNSWIndex: The new index.
 
         Raises:
-            TypeError: If dim is missing, a parameter is of the wrong type, or a
-                keyword is not one the index type takes.
-            ValueError: If index_type is not supported, a parameter breaks the
-                rules above, or the quantization config is invalid.
-            OverflowError: If dim, m, ef_construction or expected_size lies
-                outside the signed 64 bit range, or training_size or
-                max_training_vectors is 2^64 or more.
-            RuntimeError: If the call fails inside the engine.
+            OverflowError: If an integer argument does not fit in 64 bits.
+            TypeError: If ``dim`` is missing, an argument has another name or
+                type, or a ``dict`` holds a key, a ``name``, or a
+                ``tokenizer`` of another type.
+            ValueError: If a value is outside its range, a ``dict`` holds an
+                unknown key or another wrong value, or two settings do not go
+                together.
+
+        Warns:
+            UserWarning: If a setting is likely to cost recall, memory, or
+                search time, such as an ``ef_construction`` at or below twice
+                ``m``. The message says what to change.
+
+        Example:
+            >>> from zeusdb_vector_database import VectorDatabase
+            >>> vdb = VectorDatabase()
+            >>> index = vdb.create("hnsw", dim=384, expected_size=50000)
+            >>> index.dim, index.space, index.m, len(index)
+            (384, 'cosine', 32, 0)
         """
         # A wrong type is a TypeError, as the docstring says, before the
         # name is read. None is not a str either.
@@ -506,7 +398,7 @@ class VectorDatabase:
         # majority of callers, and a width is right only for the models that
         # produce it. TypeError rather than ValueError, because this is a
         # missing argument and that is what Python raises for one.
-        if index_type == "hnsw" and 'dim' not in kwargs:
+        if index_type == "hnsw" and dim is None:
             raise TypeError(
                 "create() requires 'dim', the width of the vectors this index will hold. "
                 "There is no default because dim has to equal the width your embedding "
@@ -515,47 +407,35 @@ class VectorDatabase:
                 "pass the width your model documents."
             )
 
-        # Centralize dim early to ensure consistency
-        dim = kwargs['dim']
+        # Every rule below reads the integers that the engine reads.
+        dim = _as_integer(dim)
+        m = _as_integer(m)
+        ef_construction = _as_integer(ef_construction)
+        expected_size = _as_integer(expected_size)
 
         # The declared filterable fields, checked against the caller's argument
-        # before anything else runs. Absent and None both mean no declaration.
-        if kwargs.get("indexed_fields") is None:
-            kwargs.pop("indexed_fields", None)
-        else:
-            kwargs["indexed_fields"] = self._validate_indexed_fields(kwargs["indexed_fields"])
+        # before anything else runs. None means no declaration.
+        if indexed_fields is not None:
+            indexed_fields = self._validate_indexed_fields(indexed_fields)
 
         # Every warning this call gives waits in `pending` until the engine has
         # built the index, so a call the engine refuses raises its refusal and
         # gives no warning.
         pending = []
         
-        # Apply index-specific defaults
-        #
-        # Before the quantization validation rather than after it, because that
-        # validation needs expected_size to decide whether the fixed memory
-        # quantization costs can be repaid. The default of 10,000 has to be in
-        # place by then, since an unset expected_size is the case where the
-        # answer is most often no.
         if index_type == "hnsw":
-            # No dim default here. It is required above, and `space` keeps its
-            # default because cosine is right for every normalised text
-            # embedding, which is the dominant case, where no single dimension
-            # is right for more than one model family.
-            kwargs.setdefault("space", "cosine")
-            kwargs.setdefault("ef_construction", 200)
-            kwargs.setdefault("expected_size", 10000)
-            # After expected_size, since the graph degree is derived from it.
-            kwargs.setdefault("m", self._default_m(kwargs["expected_size"]))
-            # After both, since the pair is what decides it. No default
-            # combination reaches it: the default m is 16 or 32, so the budget
-            # is 32 or 64, and the default ef_construction of 200 clears both.
-            self._warn_if_selection_disabled(kwargs["m"], kwargs["ef_construction"], pending)
+            # An m that is not given is derived from expected_size.
+            if m is None:
+                m = self._default_m(expected_size)
+            # No default combination reaches the warning: the default m is 16 or
+            # 32, so the budget is 32 or 64, and the default ef_construction of
+            # 200 clears both.
+            self._warn_if_selection_disabled(m, ef_construction, pending)
 
         # Validate and process quantization config
         if quantization_config is not None:
             quantization_config = self._validate_quantization_config(
-                quantization_config, dim, kwargs.get("expected_size"), pending=pending
+                quantization_config, dim, expected_size, m=m, pending=pending
             )
 
         # Always pass quantization_config parameter
@@ -566,9 +446,19 @@ class VectorDatabase:
             clean_config = None
 
         # What the builder raises reaches the caller as it is: ValueError for a
-        # value its rules refuse and TypeError for a value of the wrong type or
-        # a keyword it does not take, in the engine's words.
-        index = self._build_index(index_type, quantization_config=clean_config, **kwargs)
+        # value its rules refuse and TypeError for a value of the wrong type, in
+        # the engine's words.
+        index = self._build_index(
+            index_type,
+            dim=dim,
+            space=space,
+            m=m,
+            ef_construction=ef_construction,
+            expected_size=expected_size,
+            quantization_config=clean_config,
+            indexed_fields=indexed_fields,
+            sparse=sparse,
+        )
 
         # The index is built, so the warnings are given, in the order the
         # checks above added them. stacklevel 2 attributes each to the create()
@@ -582,139 +472,83 @@ class VectorDatabase:
     def load(self, path: str, tokenizer: Any = None, durability: Optional[str] = None,
              interval_ms: Optional[int] = None, checkpoint_only: bool = False,
              repair: bool = False) -> Any:
-        """
-        Load a previously saved ZeusDB index from disk.
+        """Open a saved index from its directory.
 
-        A directory saved with a journal beside it is recovered: every
-        mutation the journal holds since the directory was last saved is
-        replayed, the journal is reopened, and the index keeps recording to
-        it. See HNSWIndex.journal_to for what a journal is. A journaled
-        directory below format 5.0.0 is upgraded by its first load to format
-        5.0.0, which a build reading only formats below 5.0.0 does not open,
-        so keep a copy from before the upgrade where you may need to go back.
+        Where the directory has a journal, ``load()`` replays the changes in
+        it, and the index goes on journaling. The index then holds the
+        directory until Python frees it. Copy or move the directory and its
+        journal together, once no index holds them. For how to journal an
+        index, see
+        https://docs.zeusdb.com/en/latest/vector_database/journaling.html.
 
-        The load holds the directory's lock, a file beside it named
-        <path>.zdblock, while it reads where that file can be locked, and a
-        journaled index keeps it until the index is dropped, so a second
-        index on the same directory, in this process or another, raises
-        RuntimeError (CollectionLocked). A journaled directory on a medium
-        that refuses writes, or one this process has no permission to write,
-        opens read only with a RuntimeWarning where the load replays its
-        journal: every record is replayed in memory, nothing on the medium
-        changes, add() names every record in errors, every other change is
-        refused with RuntimeError (CollectionReadOnly), and save() into
-        another directory copies it somewhere writable. A directory holding a
-        feature this build does
-        not know, which its manifest marks read_only, opens read only the
-        same way whatever the medium, where its journal holds no record of a
-        kind this build does not know, and there add() names every record in
-        errors, and every other change, every save, checkpoint(), journal_to()
-        and backup() is refused with RuntimeError (FeatureReadOnly). A
-        journaled directory below format 5.0.0 whose identity records the
-        largest generation a manifest can hold opens read only the same way
-        where the load replays its journal, since that load's upgrade is a
-        save and no save can record the generation after it, and add() names
-        every record in errors, and every other
-        change, save, checkpoint() and backup() is refused with RuntimeError
-        naming that generation. A directory holding a value past a bound,
-        being a raw vector of an l2, dot or l1
-        index whose Euclidean norm passes 2^62, a codebook value past 2^62, a
-        scale past the largest one vectors within 2^62 fit, a sparse value
-        whose magnitude passes 2^40 or a term weighting k1 past 2^40, opens
-        read only the same way, journaled or not and whatever the medium: a
-        RuntimeWarning names the value, its file and the bound, add() names
-        every record in errors, and every other change, save, checkpoint()
-        and backup() is refused with RuntimeError in the same words. An index
-        that keeps no raw vector is held to its codebook or its scales alone,
-        which bound each value a record decodes to and not the record's norm.
-        A codebook or a scale so far past its bound that a centroid's squared
-        norm, the squared distance between two centroids or 254 times a scale
-        passes what a float32 holds raises RuntimeError naming it, since every
-        distance the index takes reads them. A directory whose sparse space
-        name leads outside it opens and reads,
-        and every save, checkpoint(), journal_to() and backup() of
-        it is refused with RuntimeError before anything is written, since a
-        save would put that space's files outside the directory. Where the
-        load itself would write it, to upgrade a journaled directory below
-        format 5.0.0 or for a checkpoint a repair or an abort takes, it opens
-        read only the same way, and add() names every record in errors.
+        To go on journaling a directory in an earlier format, ``load()`` saves
+        it in the present one. Copy the directory and its journal before that
+        load, if an earlier release must still open them.
+
+        ``load()`` moves the journal files that an earlier save or upgrade left
+        into the ``quarantine`` folder of the journal, and a ``RuntimeWarning``
+        or a log record names that folder. Delete it once you need nothing in
+        it.
 
         Args:
-            path: Path to the .zdb directory containing the saved index
-            tokenizer: The tokenizer the index's text layer was declared
-                with, where the directory cannot rebuild it. A directory
-                whose sparse space was declared with tokenizer="simple"
-                records that and needs nothing here. One declared with a
-                callable of your own records the tokenizer as external and
-                cannot reproduce it, so it opens only when a callable is
-                handed here, and raises RuntimeError naming the space
-                otherwise. A callable handed for a directory that recorded
-                "simple", "simple" handed for one that recorded external,
-                and anything handed for a directory with no text layer are
-                each refused, since opening the index under a tokenizer it
-                was not declared with would count a query's terms
-                differently from its records'. The tokenizer is stored and
-                never run by the load. A journaled directory needs it the
-                same way, since the records replayed from the journal are
-                queried through it.
-            durability: What a call promises about its records from now on,
-                for a directory that has a journal: "call" (the default),
-                "interval" or "none", exactly as journal_to takes them. It
-                is not recorded in the directory, because a bulk loader and
-                a long-running process open the same directory wanting
-                different ones, so name it on every load that wants other
-                than the default. Naming it for a directory with no journal
-                raises ValueError rather than being ignored.
-            interval_ms: The flush interval under durability="interval",
-                10 by default. Refused under any other durability.
-            checkpoint_only: Open the directory as it was at its last save
-                and leave the journal beside it alone: nothing is replayed,
-                the journal is neither read nor opened, and the index
-                records nothing until journal_to is called on it. This is
-                the way in for a directory copied without its journal, which
-                load otherwise refuses with FileNotFoundError naming the
-                journal, and for a caller who wants the state as of the
-                checkpoint. durability and interval_ms do not apply and are
-                refused beside it.
-            repair: Load a directory whose journal is damaged, which load
-                otherwise refuses naming repair=True. Every whole call
-                before the first call the damage touches is replayed, that
-                call and everything after it in the journal are copied into
-                <path>.zdbjournal/quarantine/ beside a repair.json that
-                describes them, the journal is cut there, and the directory
-                is saved. A journal of format version 1 marks no calls, so it
-                is cut at the damaged record itself, or at its first byte
-                where its header does not read. A stale segment whose header
-                does not read is copied there whole instead, and nothing is
-                cut. A RuntimeWarning names the damage, the records set aside
-                and the folder, and index.recovery reports the same. A
-                directory with nothing damaged and no repair unfinished loads
-                as it would without repair. Where the index opens read only,
-                nothing is set aside or changed. Refused beside
-                checkpoint_only with ValueError.
+            path (str): The directory that ``save()``, ``journal_to()``,
+                ``checkpoint()``, or ``backup()`` wrote.
+            tokenizer (str or callable, optional): The callable that
+                ``create()`` took as the ``tokenizer`` of a sparse space.
+                Defaults to ``None``, which fits every other index.
+            durability (str, optional): For a journaled directory, the policy
+                of the journal from this load on, ``"call"``,
+                ``"interval"``, or ``"none"``, as in ``journal_to()``.
+                Defaults to ``"call"``, whatever the policy was before.
+            interval_ms (int, optional): For ``"interval"``, the milliseconds
+                from a change to its flush, 1 or more. Defaults to ``10``.
+            checkpoint_only (bool, optional): ``True`` opens the last save of
+                a journaled directory, and leaves its journal as it is. Save
+                that index into another directory. Defaults to ``False``.
+            repair (bool, optional): ``True`` repairs a damaged journal. It
+                keeps every whole call before the damage, and moves the rest
+                into the ``quarantine`` folder of the journal. Defaults to
+                ``False``.
 
         Returns:
-            HNSWIndex: The loaded index ready for use. index.recovery says
-            what the load did, such as the records it replayed and any
-            damage it found.
+            HNSWIndex: The index. Its ``recovery`` property tells what the
+            load did.
 
-        A loaded journaled index holds its journal open until the index is
-        dropped, and a segment deleted or moved under a live index is one the
-        directory can no longer replay, so drop the index before touching the
-        journal.
+        Raises:
+            FileNotFoundError: If the directory, one of its files, its
+                journal, or every segment file in the journal is missing. Put
+                them back, or open the last save with
+                ``checkpoint_only=True`` where the journal is lost.
+            OverflowError: If an integer argument does not fit in 64 bits.
+            RuntimeError: If another index holds the directory, the directory
+                needs a later release, or the index needs another
+                ``tokenizer`` or none. Also if ``load()`` finds that data it
+                needs has changed since it was written, or that the journal
+                belongs to another index or holds the changes of a later save.
+                In both cases, pass ``repair=True`` if the message names it, or
+                restore the directory and its journal together from a copy.
+            TypeError: If an argument has another type.
+            ValueError: If an argument has another value, two arguments do not
+                go together, or you pass ``durability`` for a directory
+                without a journal.
 
-        A directory below format 5.0.0 whose manifest records created_at as
-        anything but an RFC 3339 time opens with its saved_at in its place,
-        or with the time of the load where that is not one either. A time
-        whose offset's minus is U+2212, or whose second is 60 in any minute,
-        is read as one as well. A RuntimeWarning names both values,
-        index.recovery reports them under "replaced", and the next save
-        writes the value taken.
+        Warns:
+            RuntimeWarning: If ``load()`` repairs the journal, finds or moves
+                a journal file whose changes the index may miss, replaces an
+                unreadable creation time with the time of the last save or of
+                the load, or opens the index read-only. The message gives the
+                details.
 
         Example:
+            >>> from zeusdb_vector_database import VectorDatabase
             >>> vdb = VectorDatabase()
-            >>> loaded_index = vdb.load("my_index.zdb")
-            >>> results = loaded_index.search(query_vector, top_k=5)
+            >>> index = vdb.create("hnsw", dim=2)
+            >>> index.journal_to("notes.zdb")
+            >>> result = index.add({"id": "a", "values": [0.1, 0.2]})
+            >>> del index
+            >>> index = vdb.load("notes.zdb")
+            >>> len(index), index.recovery["replayed"]
+            (1, 1)
         """
         from ._engine import _load_index  # Direct function import
         return _load_index(path, tokenizer, durability=durability, interval_ms=interval_ms,
@@ -722,7 +556,7 @@ class VectorDatabase:
 
 
     def _validate_quantization_config(self, config: Dict[str, Any], dim: int,
-                                      expected_size: Any = None, *,
+                                      expected_size: Any = None, *, m: Any,
                                       pending: list) -> Dict[str, Any]:
         """
         Validate and normalize quantization configuration.
@@ -738,6 +572,9 @@ class VectorDatabase:
                 None, a non-integer or a value the engine refuses skips both
                 checks and leaves the Rust layer to report the real validation
                 error.
+            m: The graph degree, used only to decide whether the fixed memory
+                can be repaid. A non-integer skips that check and leaves the
+                Rust layer to report the real validation error.
             pending: The list each warning of the configuration is added to.
                 create() gives them once the engine has built the index.
 
@@ -796,7 +633,7 @@ class VectorDatabase:
         # An unset subvectors is derived from the dimension. See
         # DEFAULT_SUBVECTOR_WIDTH for why the quantity that has to be held
         # steady is the compression ratio.
-        subvectors = validated_config.get('subvectors')
+        subvectors = _as_integer(validated_config.get('subvectors'))
         subvectors_was_derived = subvectors is None
         if subvectors_was_derived:
             subvectors = self._default_subvectors(dim)
@@ -815,7 +652,7 @@ class VectorDatabase:
         validated_config['subvectors'] = subvectors
         
         # Validate bits per subvector
-        bits = validated_config.get('bits')
+        bits = _as_integer(validated_config.get('bits'))
         if bits is None:
             bits = 8
         if not isinstance(bits, int) or bits < 1 or bits > 8:
@@ -824,7 +661,7 @@ class VectorDatabase:
         validated_config['bits'] = bits
         
         # Calculate smart training size if not provided
-        training_size = validated_config.get('training_size')
+        training_size = _as_integer(validated_config.get('training_size'))
         if training_size is None:
             training_size = self._calculate_smart_training_size(subvectors, bits)
         else:
@@ -839,7 +676,7 @@ class VectorDatabase:
         validated_config['training_size'] = training_size
         
         # Validate max training vectors if provided
-        max_training_vectors = validated_config.get('max_training_vectors')
+        max_training_vectors = _as_integer(validated_config.get('max_training_vectors'))
         if max_training_vectors is not None:
             if not isinstance(max_training_vectors, int):
                 raise ValueError(
@@ -870,7 +707,7 @@ class VectorDatabase:
         # describing what a trained index holds describes a state an untrained
         # one never reaches.
         never_trains = self._check_memory_usage(validated_config, dim, expected_size,
-                                                subvectors_was_derived, pending=pending)
+                                                subvectors_was_derived, m=m, pending=pending)
 
         # Say what the mode is for, and what it costs.
         #
@@ -960,6 +797,7 @@ class VectorDatabase:
     # The scales are the largest magnitude a dimension reaches over the
     # sample, so what the sample has to see is the range of each dimension
     # rather than its shape.
+    #: The default ``training_size`` of scalar quantization.
     DEFAULT_INT8_TRAINING_SIZE = 10_000
 
     def _validate_int8_config(self, config: Dict[str, Any], dim: int,
@@ -1006,7 +844,7 @@ class VectorDatabase:
             )
         config['scale'] = scale
 
-        training_size = config.get('training_size')
+        training_size = _as_integer(config.get('training_size'))
         if training_size is None:
             training_size = self.DEFAULT_INT8_TRAINING_SIZE
         elif not isinstance(training_size, int):
@@ -1018,7 +856,7 @@ class VectorDatabase:
             raise ValueError(f"training_size must be at least 1000, got {_integer_text(training_size)}")
         config['training_size'] = training_size
 
-        max_training_vectors = config.get('max_training_vectors')
+        max_training_vectors = _as_integer(config.get('max_training_vectors'))
         if max_training_vectors is not None:
             if not isinstance(max_training_vectors, int):
                 raise ValueError(
@@ -1121,6 +959,7 @@ class VectorDatabase:
     # A lower ratio needs a shallower fetch and pays more per candidate, and it
     # costs memory and build time, so the default leaves that trade to the
     # caller, who makes it by passing subvectors.
+    #: The default ``subvectors`` aims for groups of this many values.
     DEFAULT_SUBVECTOR_WIDTH = 32
 
     # Floor on the derived count. A code is one byte per subvector, so a small
@@ -1128,12 +967,15 @@ class VectorDatabase:
     # 65,536 distinct codes for the whole corpus. Eight is 256^8, which is far
     # beyond any corpus, so the floor costs nothing above it. It binds below dim
     # 256, where it holds the ratio under 128x rather than at it.
+    #: The smallest default ``subvectors``, where a divisor of ``dim``
+    #: allows it.
     DEFAULT_SUBVECTOR_FLOOR = 8
 
     # Ceiling on the derived count, because the centroid distance table is
     # subvectors * 2^bits * (2^bits - 1) / 2 * 4 bytes and the graph build does
     # one table lookup per subvector per comparison, so both grow linearly in
     # the subvector count. It binds above dim 6,144.
+    #: The largest default ``subvectors``.
     DEFAULT_SUBVECTOR_CEILING = 192
 
     @staticmethod
@@ -1154,6 +996,65 @@ class VectorDatabase:
         """
         k = 2 ** bits
         return k * dim * 4 + subvectors * (k * (k - 1) // 2) * 4
+
+    # The bytes of an ID that the record count of the memory warning allows
+    # for. A UUID written as text is 36 bytes.
+    _WARNED_ID_BYTES = 36
+
+    @staticmethod
+    def _bytes_over_raw(records: int, dim: int, subvectors: int, bits: int,
+                        id_bytes: int) -> int:
+        """The bytes that a trained `quantized_only` index of `records` records
+        holds beyond an unquantized index, below zero where it holds less.
+
+        These are the terms of total_memory_mb that differ between the two. An
+        unquantized record holds its vector, `dim * 4` bytes. A quantized one
+        holds its code of `subvectors` bytes in the graph, and a second one in
+        a hash table with the text of its ID, `id_bytes`. The table has a power
+        of two of buckets, at most seven eighths of them full, and takes 49
+        bytes a bucket and 16 more. The quantizer holds the codebook, with a
+        header of 24 bytes for each centroid and each subvector, the centroid
+        distance table, and the norm of each centroid as a float32.
+        """
+        k = 2 ** bits
+        quantizer = (VectorDatabase._fixed_quantization_bytes(dim, subvectors, bits)
+                     + subvectors * (24 + k * (24 + 4)))
+        buckets = 8
+        while buckets // 8 * 7 < records:
+            buckets *= 2
+        return quantizer + buckets * 49 + 16 + records * (2 * subvectors + id_bytes - dim * 4)
+
+    @classmethod
+    def _saves_memory_from(cls, dim: int, subvectors: int, bits: int) -> Optional[int]:
+        """The least record count from which a trained `quantized_only` index
+        reports a lower total_memory_mb than an unquantized index, there and at
+        every larger count, with IDs of up to `_WARNED_ID_BYTES`, or None where
+        there is none.
+
+        The hash table of `_bytes_over_raw` doubles as it fills, so an index can
+        hold less at one count and more at a larger one. Just after it doubles
+        the table costs 112 bytes a record, so where a record saves no more than
+        that the index holds more after every doubling.
+        """
+        saved = dim * 4 - 2 * subvectors - cls._WARNED_ID_BYTES
+        if saved <= 112:
+            return None
+
+        def over(records: int) -> int:
+            # total_memory_mb has two decimals, so 0.01MB is the least that a
+            # lower one is lower by.
+            return (cls._bytes_over_raw(records, dim, subvectors, bits, cls._WARNED_ID_BYTES)
+                    + 1024 * 1024 // 100 + 1)
+
+        # Each size of the table, from the first, until the index holds less at
+        # every count of one, as it then does at every count of the next.
+        count, buckets = 1, 8
+        while over(buckets // 16 * 7 + 1) > 0:
+            most = buckets // 8 * 7
+            spare = -over(most)
+            count = most + 1 if spare < 0 else most - spare // saved
+            buckets *= 2
+        return count
 
     def _default_subvectors(self, dim: int) -> int:
         """The subvector count an unset `subvectors` resolves to.
@@ -1193,7 +1094,7 @@ class VectorDatabase:
 
     def _check_memory_usage(self, config: Dict[str, Any], dim: int,
                             expected_size: Any = None,
-                            subvectors_was_derived: bool = False, *,
+                            subvectors_was_derived: bool = False, *, m: Any,
                             pending: list) -> bool:
         """
         Add to `pending` the warnings of the fixed memory and the compression
@@ -1216,6 +1117,9 @@ class VectorDatabase:
             subvectors_was_derived: Whether subvectors was derived from dim,
                 which holds the compression warning to
                 4 * DEFAULT_SUBVECTOR_WIDTH rather than to 50.
+            m: The graph degree, which with dim decides how many records a graph
+                has room for at creation. A non-integer skips the break even
+                check.
             pending: The list each warning is added to. create() gives them
                 once the engine has built the index, at the line of the caller
                 that called create().
@@ -1280,49 +1184,47 @@ class VectorDatabase:
                 f"drop quantization_config."
             )
 
-        # Whether the configuration can repay its fixed cost at the size the
-        # caller declared.
+        # Whether an index of the declared size holds more than an unquantized
+        # one whatever its IDs are, which the shortest IDs decide.
         #
-        # A raw vector is held once, in a store the graph is handed rather than
-        # owns. An unquantized record therefore costs dim * 4 bytes of vector,
-        # and both quantized modes hold two codes of subvectors bytes each, one
-        # in that store and one in the map keyed by external id.
+        # A graph asks for room for every declared record at creation, up to
+        # RESERVE_BYTES in crates/core/src/graph/mutable/mod.rs, 2^27 bytes. The
+        # links of the two graphs cost the same, so _bytes_over_raw leaves them
+        # out, and that holds where both graphs have room for every declared
+        # record. A record of an unquantized graph takes at most
+        # dim * 4 + 8 * m + 106 bytes.
         #
-        # Under quantized_only the vector goes. The records collected for
-        # training are released the moment their codes are stored, so a trained
-        # index holds no vector for any record:
-        #
-        #   saved(N) = N * (dim * 4 - 2 * subvectors) - fixed_bytes
-        #
-        # That is the steady state figure rather than a conservative one. The
-        # mode pays for two codes a record, so the per record term subtracts
-        # `2 * subvectors` rather than `subvectors`.
-        #
-        # quantized_with_raw keeps the vector and adds the codes to it, so its
-        # per record delta is plus 2 * subvectors and its fixed delta is plus
-        # the tables. Both terms are positive and no N turns the sum negative,
-        # so the mode has no break even and does not reach this arithmetic. The
-        # warning that names the mode says so directly instead.
-        break_even = None
-        per_record = original_bytes_per_vector - 2 * subvectors
-        if storage_mode == 'quantized_only' and per_record > 0:
-            break_even = -(-fixed_bytes // per_record)
-
+        # quantized_with_raw keeps the vector of each record and adds to it, so
+        # it holds more at every count, and the warning that names the mode says
+        # so.
         cannot_pay = (
-            not never_trains
-            and break_even is not None
+            storage_mode == 'quantized_only'
             and declared_size is not None
-            and declared_size < break_even
+            and not never_trains
+            and isinstance(m, int)
+            and declared_size * (original_bytes_per_vector + 8 * m + 106) <= 2 ** 27
+            and self._bytes_over_raw(declared_size, dim, subvectors, bits, 0) >= 0
         )
 
         if cannot_pay:
+            count = self._saves_memory_from(dim, subvectors, bits)
+            if count is None:
+                outcome = (
+                    f"with subvectors={subvectors} at dim={dim} there is no record count from "
+                    f"which it stays smaller. Use a quantization_config of type 'int8', or drop "
+                    f"quantization_config."
+                )
+            else:
+                outcome = (
+                    f"it saves memory from {count} records, with IDs of up to "
+                    f"{self._WARNED_ID_BYTES} bytes. Raise expected_size if the estimate is low, "
+                    f"or drop quantization_config."
+                )
             pending.append(
                 f"This quantization configuration will use more memory than an "
                 f"unquantized index at expected_size={expected_size}. It holds "
                 f"{fixed_memory_mb:.2f}MB of codebook and centroid distance table "
-                f"whatever the record count, and starts saving above {break_even} "
-                f"records. Raise expected_size if the estimate is low, or drop "
-                f"quantization_config."
+                f"whatever the record count, and {outcome}"
             )
 
         # Warn about large fixed memory, but only where the configuration does
@@ -1366,6 +1268,15 @@ class VectorDatabase:
 
     @classmethod
     def available_index_types(cls) -> list[str]:
-        """Return list of all supported index types."""
+        """List the index types that ``create()`` takes.
+
+        Returns:
+            list[str]: The name of each type, as ``index_type`` takes it.
+
+        Example:
+            >>> from zeusdb_vector_database import VectorDatabase
+            >>> VectorDatabase.available_index_types()
+            ['hnsw']
+        """
         return sorted(cls._index_types.keys())
     

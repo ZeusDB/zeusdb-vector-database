@@ -138,6 +138,138 @@ def test_a_fixtures_checkpoint_alone_upgrades_nothing(tmp_path, name):
     assert files() == before
 
 
+@pytest.mark.parametrize("repair", [False, True])
+@pytest.mark.parametrize("name", NAMES)
+def test_an_earlier_directory_beside_the_journal_of_its_upgrade_is_refused(tmp_path, name, repair):
+    """A directory below 5.0.0, put back beside the journal that its upgrade
+    started, raises RuntimeError with repair=True and without it, and nothing
+    changes. Once that journal is moved away, load() upgrades the directory
+    again."""
+    path = copy_of(name, tmp_path)
+    expected = expected_of(name)
+    upgraded = VectorDatabase().load(str(path))
+    added = upgraded.add({"ids": ["after"],
+                          "embeddings": np.zeros((1, expected["dim"]), dtype=np.float32) + 0.5})
+    assert added.is_success(), added.errors
+    del upgraded
+    gc.collect()
+    shutil.rmtree(path)
+    earlier = copy_of(name, tmp_path / "earlier")
+    earlier.rename(path)
+    earlier.with_name("journaled.zdb.zdbwal").rename(path.with_name("journaled.zdb.zdbwal"))
+    journal = path.with_name("journaled.zdb.zdbjournal")
+    before = files_of(path.parent)
+    with pytest.raises(RuntimeError) as refused:
+        VectorDatabase().load(str(path), repair=repair)
+    assert str(refused.value).startswith(
+        f"The directory {path} is at format {expected['format_version']}, and the journal beside "
+        f"it at {journal} belongs to another directory that was at that path.")
+    assert files_of(path.parent) == before
+    journal.rename(tmp_path / "moved.zdbjournal")
+    holds(VectorDatabase().load(str(path)), expected)
+
+
+@pytest.mark.parametrize("repair", [False, True])
+def test_an_earlier_directory_that_opens_read_only_names_the_journal_of_its_upgrade(
+        tmp_path, repair):
+    """A directory below 5.0.0, beside the journal that its upgrade started and
+    with a lock file that this process cannot write, opens read only with
+    repair=True and without it. It holds the records of its own journal, a
+    RuntimeWarning names the other journal, and nothing changes."""
+    name = "v4.0.0-journaled-text"
+    path = copy_of(name, tmp_path)
+    upgraded = copy_of(name, tmp_path / "upgraded")
+    VectorDatabase().load(str(upgraded))
+    gc.collect()
+    journal = path.with_name("journaled.zdb.zdbjournal")
+    shutil.copytree(upgraded.with_name(journal.name), journal)
+    lock = path.with_name("journaled.zdb.zdblock")
+    lock.write_bytes(b"")
+    os.chmod(lock, stat.S_IREAD)
+    before = files_of(path.parent)
+    try:
+        if os.access(lock, os.W_OK):
+            pytest.skip("this process writes through a read-only permission")
+        with pytest.warns(RuntimeWarning) as warned:
+            index = VectorDatabase().load(str(path), repair=repair)
+        assert index.recovery["read_only"] is True
+        holds(index, expected_of(name))
+        beside, = [str(w.message) for w in warned if "opened read only" not in str(w.message)]
+        assert beside == (
+            f"The directory {path} is at format 4.0.0, and the journal beside it at {journal} "
+            f"belongs to another directory that was at that path. The index holds the changes of "
+            f"the directory and of its own journal, and none of the others. If you do not need "
+            f"the others, move that journal away, and this warning stops. Otherwise put back the "
+            f"directory that the journal belongs to, and load that.")
+        del index
+        gc.collect()
+        assert files_of(path.parent) == before
+    finally:
+        os.chmod(lock, stat.S_IREAD | stat.S_IWRITE)
+
+
+def test_a_version_1_journal_the_directory_does_not_hold_gives_a_warning(tmp_path):
+    """A journal of format version 1 that holds a change past the last one of a
+    directory with a journal of its own stays where it is, and load() gives a
+    RuntimeWarning that names it."""
+    source = copy_of("v3.0.0-journaled", tmp_path)
+    index = VectorDatabase().load(str(source), checkpoint_only=True)
+    path = tmp_path / "beside.zdb"
+    index.journal_to(str(path))
+    count = len(index)
+    del index
+    gc.collect()
+    beside = tmp_path / "beside.zdb.zdbwal"
+    shutil.copy(source.with_name("journaled.zdb.zdbwal"), beside)
+    with pytest.warns(RuntimeWarning) as warned:
+        loaded = VectorDatabase().load(str(path))
+    assert [str(w.message) for w in warned] == [
+        f"The directory {path} has a second journal beside it at {beside}, in the format of an "
+        f"earlier release, and nothing on the disk shows that the directory holds every change in "
+        f"it. The index holds the changes of the directory and of its own journal, and nothing "
+        f"that only that file holds. If an upgrade of this directory stopped, or you do not need "
+        f"that file, move it away, and this warning stops. Otherwise drop this index, move this "
+        f"directory and its own journal away, put back the directory that the file belongs to, "
+        f"and load that."]
+    assert len(loaded) == count
+    assert beside.is_file()
+
+
+def test_a_version_1_journal_below_the_directory_goes_into_the_quarantine(tmp_path):
+    """A journal of format version 1 whose last change is before the last one of a
+    directory with a journal of its own goes whole into a folder of that
+    journal's quarantine, and load() gives a RuntimeWarning that names the
+    folder. The next load gives no warning."""
+    path = copy_of("v3.0.0-journaled", tmp_path)
+    file = path.with_name("journaled.zdb.zdbwal")
+    held = file.read_bytes()
+    index = VectorDatabase().load(str(path))
+    index.add_metadata({"owner": "test"})
+    index.checkpoint()
+    count = len(index)
+    del index
+    gc.collect()
+    file.write_bytes(held)
+    folder = path.with_name("journaled.zdb.zdbjournal") / "quarantine" / "zdbwal-aside"
+    with pytest.warns(RuntimeWarning) as warned:
+        loaded = VectorDatabase().load(str(path))
+    assert [str(w.message) for w in warned] == [
+        f"The directory {path} had a journal in the format of an earlier release beside it at "
+        f"{file}, and nothing on the disk shows that the directory holds every change in it. The "
+        f"file is in {folder} now, and the index holds nothing that only that file holds. If an "
+        f"upgrade of this directory stopped, or could not delete the file, nothing is missing, "
+        f"and you can delete that folder. To get the changes in the file, put the directory that "
+        f"it belongs to at another path, move the file beside it under the same name with .zdbwal "
+        f"at the end, and load that path."]
+    assert len(loaded) == count
+    del loaded
+    gc.collect()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert len(VectorDatabase().load(str(path))) == count
+    assert {p.name: p.read_bytes() for p in folder.iterdir()} == {file.name: held}
+
+
 def test_a_version_1_journal_counts_only_its_records_above_the_checkpoint(tmp_path):
     """recovery's first_sequence is the first sequence above the checkpoint,
     and records_in_journal counts the records above it the load kept, for a

@@ -17,9 +17,13 @@ loads the directory again.
 
 import contextlib
 import gc
+import inspect
 import json
 import os
 import shutil
+import subprocess
+import sys
+import warnings
 
 import numpy as np
 import pytest
@@ -63,11 +67,45 @@ def journal_of(path):
 
 def segments(path):
     """Every segment of the journal beside `path`, by name, with its bytes."""
-    return {p.name: p.read_bytes() for p in sorted(journal_of(path).iterdir())}
+    return {p.name: p.read_bytes() for p in sorted(journal_of(path).glob("*.zdbseg"))}
+
+
+def put_back(path, held):
+    """Leave the segments `held`, by name, in the journal beside `path` alone."""
+    for name in segments(path):
+        (journal_of(path) / name).unlink()
+    for name, data in held.items():
+        (journal_of(path) / name).write_bytes(data)
 
 
 def journal_size(path):
     return sum(len(b) for b in segments(path).values())
+
+
+def without_its_segments(path, sequence):
+    """Write a journaled directory at `path` and take every segment out of its
+    journal. The last save holds two records, at `sequence`, which is 0 or 3,
+    and the segments hold two more. Returns the segments by name."""
+    index = build(0 if sequence else 2)
+    index.journal_to(str(path))
+    if sequence:
+        add(index, 0, 2)
+        index.checkpoint()
+    add(index, 2, 4)
+    del index
+    gc.collect()
+    assert manifest(path)["journal"]["sequence"] == sequence
+    taken = segments(path)
+    for name in taken:
+        (journal_of(path) / name).unlink()
+    return taken
+
+
+def date_manifest(path, seconds):
+    """Put the time of the manifest at `path` this many seconds after that of the
+    journal's directory beside it."""
+    time = journal_of(path).stat().st_mtime_ns + seconds * 10**9
+    os.utime(path / "manifest.json", ns=(time, time))
 
 
 # ------------------------------------------------------------
@@ -130,8 +168,13 @@ def test_journal_to_writes_the_checkpoint_and_the_sibling(tmp_path):
     assert int(keys["journal_bytes"]) > SEGMENT_HEADER_BYTES
     assert journal_size(path) == int(keys["journal_bytes"])
 
-    with pytest.raises(RuntimeError, match="journaled once"):
+    with pytest.raises(RuntimeError) as refused:
         index.journal_to(str(tmp_path / "second.zdb"))
+    assert str(refused.value) == (
+        f"This index already has a journal at {journal}, so journal_to() does not open a second "
+        "one. Call checkpoint() to save the index, or backup() to write a copy into another "
+        "directory."
+    )
     assert not (tmp_path / "second.zdb").exists()
 
 
@@ -204,7 +247,7 @@ def test_a_journaled_directory_is_held_by_the_index_that_journals_it(tmp_path):
         VectorDatabase().load(str(path))
     with pytest.raises(RuntimeError, match="is held by"):
         VectorDatabase().load(str(path), checkpoint_only=True)
-    with pytest.raises(RuntimeError, match="is held by"):
+    with pytest.raises(RuntimeError, match="A journal sits beside"):
         build(1).save(str(path))
     add(index, 2, 3)
     del index
@@ -226,6 +269,435 @@ def test_checkpoint_needs_a_journal_and_save_takes_the_journals_directory(tmp_pa
     add(index, 2, 4)
     index.save(str(path))
     assert journal_keys(index)["journal_sequence"] == "3", "two records and a commit"
+
+
+def test_a_save_beside_a_journal_it_does_not_record_to_is_refused_and_writes_nothing(tmp_path):
+    """save() into a directory whose journal holds records raises RuntimeError
+    and writes nothing, the lock file among it, for the index opened from
+    that directory with load(checkpoint_only=True) and for another. The index
+    saves into another path, and the directory loads with every record its
+    journal holds."""
+    path = tmp_path / "theirs.zdb"
+    theirs = build(10)
+    theirs.journal_to(str(path))
+    add(theirs, 10, 15)
+    del theirs
+    gc.collect()
+    opened = VectorDatabase().load(str(path), checkpoint_only=True)
+    before = {p: p.read_bytes() for p in sorted(tmp_path.rglob("*")) if p.is_file()}
+    for index in (opened, build(3)):
+        with pytest.raises(RuntimeError, match="A journal sits beside") as refused:
+            index.save(str(path))
+        assert str(journal_of(path)) in str(refused.value)
+        assert {p: p.read_bytes() for p in sorted(tmp_path.rglob("*")) if p.is_file()} == before
+    opened.save(str(tmp_path / "copy.zdb"))
+    assert len(VectorDatabase().load(str(tmp_path / "copy.zdb"))) == 10
+    assert len(VectorDatabase().load(str(path))) == 15
+
+
+# ------------------------------------------------------------
+# A journal that holds no segment
+# ------------------------------------------------------------
+@pytest.mark.parametrize("repair", [False, True])
+@pytest.mark.parametrize("sequence, seconds", [(0, -3600), (3, -3600), (3, 0), (3, 3600)])
+def test_a_directory_whose_journal_lost_its_segments_is_refused(tmp_path, sequence, seconds,
+                                                                repair):
+    """Where a segment had been written in a journal that holds none, load()
+    raises FileNotFoundError, with repair=True and without it, and writes
+    nothing. The last save opens with load(checkpoint_only=True), and with the
+    segment put back every record loads."""
+    path = tmp_path / "lost.zdb"
+    taken = without_its_segments(path, sequence)
+    date_manifest(path, seconds)
+    with pytest.raises(FileNotFoundError) as refused:
+        VectorDatabase().load(str(path), repair=repair)
+    message = str(refused.value)
+    assert message.startswith(
+        f"The directory {path} was saved with a journal, and the journal at {journal_of(path)} "
+        f"holds no segment. Any change after sequence {sequence} was in a segment")
+    assert "load(checkpoint_only=True)" in message and "journal_to()" in message
+    assert segments(path) == {}
+    assert len(VectorDatabase().load(str(path), checkpoint_only=True)) == 2
+    for name, held in taken.items():
+        (journal_of(path) / name).write_bytes(held)
+    assert len(VectorDatabase().load(str(path), repair=repair)) == 4
+
+
+def test_a_directory_whose_journal_lost_its_segments_is_journaled_again(tmp_path):
+    """After load() is refused for the segments the journal lost,
+    load(checkpoint_only=True) and then journal_to() at the same path journal
+    the index again from its last save."""
+    path = tmp_path / "again.zdb"
+    without_its_segments(path, 3)
+    with pytest.raises(FileNotFoundError, match="holds no segment"):
+        VectorDatabase().load(str(path))
+    index = VectorDatabase().load(str(path), checkpoint_only=True)
+    index.journal_to(str(path))
+    add(index, 4, 7)
+    del index
+    gc.collect()
+    assert len(VectorDatabase().load(str(path))) == 5
+
+
+def test_a_journal_that_stopped_before_its_first_segment_opens_with_a_warning(tmp_path):
+    """A journal_to() that stopped once its save was in place leaves a journal
+    that holds no segment and did not change after the save. load() opens
+    what the save wrote with a RuntimeWarning that names the journal, and the
+    index records its changes there. The next load() gives no warning."""
+    path = tmp_path / "stopped.zdb"
+    without_its_segments(path, 0)
+    date_manifest(path, 3600)
+    with pytest.warns(RuntimeWarning) as warned:
+        loaded = VectorDatabase().load(str(path))
+    assert [str(w.message).split(", so ")[0] for w in warned] == [
+        f"The journal of the directory {path} at {journal_of(path)} holds no segment"]
+    assert len(loaded) == 2
+    add(loaded, 4, 7)
+    del loaded
+    gc.collect()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert len(VectorDatabase().load(str(path))) == 5
+
+
+# ------------------------------------------------------------
+# A journal that may hold, or may have held, a change the index misses
+# ------------------------------------------------------------
+@pytest.mark.parametrize("length", [0, 60])
+def test_a_journal_that_ends_in_a_segment_with_no_whole_header_opens_with_a_warning(tmp_path,
+                                                                                   length):
+    """A journal whose last segment is empty or ends inside its header opens with
+    every change before that segment, and load() gives a RuntimeWarning that
+    names it. The next load() gives none, and with the whole segment put back
+    every record loads."""
+    path = tmp_path / "cut.zdb"
+    [(name, held)] = without_its_segments(path, 3).items()
+    segment = journal_of(path) / name
+    segment.write_bytes(held[:length])
+    with pytest.warns(RuntimeWarning) as warned:
+        loaded = VectorDatabase().load(str(path))
+    assert [str(w.message).split(", so ")[0] for w in warned] == [
+        f"The journal of the directory {path} ends in a segment with no whole header, {segment}"]
+    assert len(loaded) == 2
+    del loaded
+    gc.collect()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert len(VectorDatabase().load(str(path))) == 2
+        segment.write_bytes(held)
+        assert len(VectorDatabase().load(str(path))) == 4
+
+
+def test_a_journal_with_only_segments_of_an_earlier_save_opens_with_a_warning(tmp_path):
+    """A journal that holds only segments of an earlier save, in a folder that
+    changed after the last one, opens with what the last save wrote, and
+    load() gives a RuntimeWarning that names the journal. The load moves no
+    segment that holds no record. With the segments of the last save put back
+    every record loads."""
+    path = tmp_path / "earlier.zdb"
+    index = build(2)
+    index.journal_to(str(path))
+    earlier = segments(path)
+    add(index, 2, 4)
+    index.checkpoint()
+    add(index, 4, 6)
+    del index
+    gc.collect()
+    last = segments(path)
+    put_back(path, earlier)
+    date_manifest(path, -3600)
+    with pytest.warns(RuntimeWarning) as warned:
+        loaded = VectorDatabase().load(str(path))
+    assert [str(w.message).split(", so ")[0] for w in warned] == [
+        f"The journal of the directory {path} at {journal_of(path)} holds only segments of an "
+        f"earlier save"]
+    assert len(loaded) == 4
+    assert not (journal_of(path) / "quarantine").exists()
+    del loaded
+    gc.collect()
+    put_back(path, last)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert len(VectorDatabase().load(str(path))) == 6
+
+
+def beside_the_segments_of_the_save_before(path, seconds):
+    """Write a journaled directory of four records at `path`, whose journal
+    holds the segment that follows the save before the last one alone. The
+    time of the manifest is this many seconds after that of the journal's
+    directory. Returns that segment by name, with its bytes, the folder that a
+    load moves it into, and the snapshot of the save it follows."""
+    index = build(2)
+    index.journal_to(str(path))
+    snapshot = manifest(path)["identity"]["snapshot"]
+    add(index, 2, 4)
+    earlier = segments(path)
+    index.checkpoint()
+    del index
+    gc.collect()
+    put_back(path, earlier)
+    date_manifest(path, seconds)
+    return earlier, journal_of(path) / "quarantine" / f"{snapshot}-aside", snapshot
+
+
+def test_segments_of_another_save_go_into_the_quarantine_with_a_warning(tmp_path):
+    """Segments of another save that no stopped save explains go whole into a
+    folder of the journal's quarantine, and load() gives a RuntimeWarning that
+    names the folder and says how to get at the changes in it. The next load
+    gives no warning and leaves the folder as it is."""
+    path = tmp_path / "moved.zdb"
+    earlier, folder, snapshot = beside_the_segments_of_the_save_before(path, -3600)
+    with pytest.warns(RuntimeWarning) as warned:
+        loaded = VectorDatabase().load(str(path))
+    assert [str(w.message) for w in warned] == [
+        f"The journal of the directory {path} at {journal_of(path)} held segment files of "
+        f"another save, and nothing on the disk shows that the directory holds every change in "
+        f"them. They are in {folder} now, and this load replayed nothing from them. If a save "
+        f"stopped or failed before it deleted those files, or the system did not let it delete "
+        f"them, nothing is missing, and you can delete that folder. If segment files of this "
+        f"journal were removed or replaced, drop this index, put them back over any of the same "
+        f"name, and load the directory again. To get the changes in that folder, find the "
+        f"directory whose manifest.json has \"snapshot\": \"{snapshot}\", put it at another "
+        f"path, move the files into a folder beside it with the same name and .zdbjournal at the "
+        f"end, and load that path."]
+    assert len(loaded) == 4
+    del loaded
+    gc.collect()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert len(VectorDatabase().load(str(path))) == 4
+    assert {p.name: p.read_bytes() for p in folder.iterdir()} == earlier
+
+
+def test_a_stopped_save_gives_a_log_record_and_no_warning(tmp_path):
+    """The segments that a save leaves which stopped before it deleted them go
+    whole into the same folder. The load writes one log record at warning that
+    names it, and gives no warning."""
+    path = tmp_path / "stopped.zdb"
+    earlier, folder, _ = beside_the_segments_of_the_save_before(path, 3600)
+    code = (
+        "import sys, warnings\n"
+        "from zeusdb_vector_database import VectorDatabase\n"
+        "warnings.simplefilter('error')\n"
+        "print(len(VectorDatabase().load(sys.argv[1])))\n")
+    env = dict(os.environ, ZEUSDB_LOG_LEVEL="warning", ZEUSDB_LOG_TARGET="stderr",
+               ZEUSDB_LOG_FORMAT="json")
+    ran = subprocess.run([sys.executable, "-c", code, str(path)], env=env, capture_output=True,
+                         text=True, encoding="utf-8", timeout=120)
+    assert (ran.returncode, ran.stdout) == (0, "4\n"), ran.stderr
+    [record] = [json.loads(line) for line in ran.stderr.splitlines()]
+    assert record["level"] == "WARN"
+    fields = record["fields"]
+    assert fields["operation"] == "journal_set_aside"
+    assert fields["quarantine"] == str(folder)
+    assert fields["segments"] == str([int(name.split(".")[0]) for name in earlier])
+    assert {p.name: p.read_bytes() for p in folder.iterdir()} == earlier
+
+
+def beside_the_journal_of_a_later_save(path):
+    """Write a journaled directory of two records at `path`, being an earlier
+    copy put back beside a journal that a later save started again. Returns
+    the start of the warning that a load of it gives."""
+    index = build()
+    index.journal_to(str(path))
+    add(index, 0, 2)
+    index.checkpoint()
+    earlier = path.with_name("earlier.zdb")
+    shutil.copytree(path, earlier)
+    add(index, 2, 4)
+    index.checkpoint()
+    del index
+    gc.collect()
+    shutil.rmtree(path)
+    earlier.rename(path)
+    assert [int(name.split(".")[0]) for name in segments(path)] == [7]
+    return (f"The directory {path} holds the changes up to sequence 3, and so does the index. Its "
+            f"journal at {journal_of(path)} follows a later save, at sequence 6")
+
+
+def test_a_directory_put_back_beside_the_journal_of_a_later_save_opens_with_a_warning(tmp_path):
+    """An earlier copy of a directory, put back beside a journal that a later
+    save started again, opens with what the copy holds, and load() gives a
+    RuntimeWarning that names the sequence of both saves. The next load gives
+    no warning."""
+    path = tmp_path / "put-back.zdb"
+    named = beside_the_journal_of_a_later_save(path)
+    with pytest.warns(RuntimeWarning) as warned:
+        loaded = VectorDatabase().load(str(path))
+    assert [str(w.message).split(", and holds none")[0] for w in warned] == [named]
+    assert len(loaded) == 2
+    assert [int(name.split(".")[0]) for name in segments(path)] == [4]
+    add(loaded, 4, 5)
+    del loaded
+    gc.collect()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert len(VectorDatabase().load(str(path))) == 3
+
+
+def test_a_process_that_ends_at_the_warning_of_a_load_leaves_it_to_the_next_load(tmp_path):
+    """Where a process ends as load() gives the warning of a later save, the
+    directory opens again with every record and the same warning."""
+    path = tmp_path / "put-back.zdb"
+    named = beside_the_journal_of_a_later_save(path)
+    code = (
+        "import os, sys, warnings\n"
+        "from zeusdb_vector_database import VectorDatabase\n"
+        "warnings.showwarning = lambda *given, **more: os._exit(23)\n"
+        "VectorDatabase().load(sys.argv[1])\n")
+    for _ in range(2):
+        ran = subprocess.run([sys.executable, "-c", code, str(path)], capture_output=True,
+                             text=True, encoding="utf-8", timeout=120)
+        assert ran.returncode == 23, ran.stderr
+        assert [int(name.split(".")[0]) for name in segments(path)] == [4, 7]
+    with pytest.warns(RuntimeWarning) as warned:
+        loaded = VectorDatabase().load(str(path))
+    assert [str(w.message).split(", and holds none")[0] for w in warned] == [named]
+    assert len(loaded) == 2
+    assert [int(name.split(".")[0]) for name in segments(path)] == [4]
+
+
+def test_a_load_whose_warning_is_raised_as_an_error_leaves_a_directory_that_opens(tmp_path):
+    """Where a filter turns the warning of a later save into an error, load()
+    raises it, and the next load opens the directory with every record."""
+    path = tmp_path / "put-back.zdb"
+    named = beside_the_journal_of_a_later_save(path)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with pytest.raises(RuntimeWarning) as raised:
+            VectorDatabase().load(str(path))
+        assert str(raised.value).startswith(named), str(raised.value)
+        del raised
+        gc.collect()
+        assert len(VectorDatabase().load(str(path))) == 2
+
+
+def test_each_warning_of_a_repair_beside_a_later_journal_is_raised_once(tmp_path):
+    """Where a filter turns warnings into errors, a repair beside the journal
+    of a later save raises what it set aside, the next load raises the later
+    save, and the one after opens the directory with every record."""
+    path = tmp_path / "put-back.zdb"
+    named = beside_the_journal_of_a_later_save(path)
+    (journal_of(path) / f"{1:020d}.zdbseg").write_bytes(b"\x07" * 300)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        for repair, start in ((True, f"The journal of the directory {path} was damaged"),
+                              (False, named)):
+            with pytest.raises(RuntimeWarning) as raised:
+                VectorDatabase().load(str(path), repair=repair)
+            assert str(raised.value).startswith(start), str(raised.value)
+            del raised
+            gc.collect()
+        assert len(VectorDatabase().load(str(path))) == 2
+
+
+def test_a_directory_put_back_beside_a_later_journal_that_does_not_read_is_refused(tmp_path):
+    """An earlier copy of a directory, put back beside the journal of a later
+    save whose first record does not read, is refused with RuntimeError, with
+    repair=True as well, and the journal stays as it was. The error names the
+    two ways on. load(checkpoint_only=True) opens what the copy holds, and with
+    the directory of the later save back, load(repair=True) opens what that
+    save wrote."""
+    path = tmp_path / "put-back.zdb"
+    index = build()
+    index.journal_to(str(path))
+    add(index, 0, 2)
+    index.checkpoint()
+    shutil.copytree(path, tmp_path / "earlier.zdb")
+    add(index, 2, 4)
+    index.checkpoint()
+    add(index, 4, 5)
+    add(index, 5, 6)
+    del index
+    gc.collect()
+    path.rename(tmp_path / "later.zdb")
+    (tmp_path / "earlier.zdb").rename(path)
+    (name, data), = segments(path).items()
+    data = bytearray(data)
+    data[SEGMENT_HEADER_BYTES + 20] ^= 0xFF
+    (journal_of(path) / name).write_bytes(data)
+    for repair in (False, True):
+        with pytest.raises(RuntimeError) as refused:
+            VectorDatabase().load(str(path), repair=repair)
+        words = str(refused.value)
+        assert "holds record 7 at byte 128, which does not read" in words, words
+        assert words.endswith(
+            "Put back the directory that the journal follows, or open this one as of its last "
+            "save with load(checkpoint_only=True)."
+        ), words
+        assert segments(path) == {name: bytes(data)}
+    assert len(VectorDatabase().load(str(path), checkpoint_only=True)) == 2
+    assert segments(path) == {name: bytes(data)}
+    shutil.rmtree(path)
+    (tmp_path / "later.zdb").rename(path)
+    with pytest.warns(RuntimeWarning, match="was damaged at byte 128 of"):
+        assert len(VectorDatabase().load(str(path), repair=True)) == 4
+
+
+@pytest.mark.parametrize("kind", ["segments", "one file"])
+def test_a_journal_beside_a_directory_saved_without_one_gives_a_warning(tmp_path, kind):
+    """A directory that save() wrote opens as that save left it where a journal
+    sits beside it. load() gives a RuntimeWarning that names the journal,
+    which stays as it was, and load(checkpoint_only=True) gives none."""
+    path = tmp_path / "plain.zdb"
+    build(2).save(str(path))
+    if kind == "segments":
+        other = tmp_path / "other.zdb"
+        index = build(2)
+        index.journal_to(str(other))
+        add(index, 2, 4)
+        del index
+        gc.collect()
+        beside = journal_of(other).rename(journal_of(path))
+    else:
+        beside = path.with_name(path.name + ".zdbwal")
+        beside.write_bytes(b"a journal")
+    before = {p: p.read_bytes() for p in sorted(tmp_path.rglob("*")) if p.is_file()}
+    with pytest.warns(RuntimeWarning) as warned:
+        loaded = VectorDatabase().load(str(path))
+    assert [str(w.message).split(". ")[0] for w in warned] == [
+        f"The directory {path} was saved without a journal, and a journal sits beside it at "
+        f"{beside}"]
+    assert len(loaded) == 2
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert len(VectorDatabase().load(str(path), checkpoint_only=True)) == 2
+    assert {p: p.read_bytes() for p in sorted(tmp_path.rglob("*")) if p.is_file()} == before
+
+
+# ------------------------------------------------------------
+# The line a warning of load() names
+# ------------------------------------------------------------
+@pytest.mark.parametrize("state", ["no segment", "a damaged record", "a read_only feature"])
+def test_a_warning_of_load_names_the_line_that_called_it(tmp_path, state):
+    """A RuntimeWarning of load() names the file and the line of the call, for
+    a journal that holds no segment, for a repair and for an index that opens
+    read only."""
+    path = tmp_path / "warned.zdb"
+    if state == "no segment":
+        without_its_segments(path, 0)
+        date_manifest(path, 3600)
+    else:
+        index = build()
+        index.journal_to(str(path))
+        for call in range(3):
+            add(index, 2 * call, 2 * call + 2)
+        del index
+        gc.collect()
+    if state == "a damaged record":
+        [(name, held)] = segments(path).items()
+        damaged = bytearray(held)
+        damaged[SEGMENT_HEADER_BYTES + 40] ^= 0x40
+        (journal_of(path) / name).write_bytes(damaged)
+    elif state == "a read_only feature":
+        listed = manifest(path)
+        listed["features"]["probe"] = "read_only"
+        (path / "manifest.json").write_text(json.dumps(listed), encoding="utf-8", newline="\n")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        line = inspect.currentframe().f_lineno + 1
+        VectorDatabase().load(str(path), repair=state == "a damaged record")
+    assert [(w.category, w.filename, w.lineno) for w in caught] == [(RuntimeWarning, __file__, line)]
 
 
 # ------------------------------------------------------------
@@ -337,9 +809,11 @@ def test_checkpoint_only_opens_the_checkpoint_and_leaves_the_journal_alone(tmp_p
     add(loaded, 10, 12)
     assert len(loaded) == 4
     # A directory whose journal is gone refuses to open the ordinary way,
-    # and still opens as the checkpoint.
-    with pytest.raises(FileNotFoundError):
+    # and still opens as the checkpoint, which the refusal says.
+    with pytest.raises(FileNotFoundError) as refused:
         VectorDatabase().load(str(path))
+    assert str(refused.value).endswith(
+        "or open the directory as of its last save with load(checkpoint_only=True).")
     assert len(VectorDatabase().load(str(path), checkpoint_only=True)) == 2
     # And it can be journaled afresh, which writes a checkpoint of what it
     # now holds.
@@ -491,6 +965,38 @@ def test_the_journal_ceiling_applies_to_a_journaled_index_alone(tmp_path):
     add(journaled, 0, 1)
     assert len(journaled) == 1
     assert journal_keys(journaled)["journal_records"] == "1"
+
+
+def test_a_metadata_change_past_the_journal_ceiling_is_refused_and_changes_nothing(tmp_path):
+    """update_metadata() and add_metadata() raise ValueError on a journaled
+    index where the journal entry would exceed 65 MiB, and change nothing. A
+    shorter change goes in after them, and the next load holds that one."""
+    path = str(tmp_path / "ceiling.zdb")
+    index = build(1)
+    index.journal_to(path)
+    blob = {"blob": "x" * (65 * 1024 * 1024)}
+    # What an entry holds beside the text: 8 bytes, the ID "r0" and the JSON
+    # {"blob":""} for a record, and 12 bytes and the key for the index.
+    for name, arguments, around in [("update_metadata", ("r0", blob), 21),
+                                    ("add_metadata", (blob,), 16)]:
+        with pytest.raises(ValueError) as refused:
+            getattr(index, name)(*arguments)
+        assert str(refused.value) == (
+            f"The metadata encodes to {65 * 1024 * 1024 + around} bytes and the journal's record "
+            f"ceiling is 68157440 bytes. Nothing was changed. Reduce the metadata.")
+    record, = index.get_records(["r0"], return_vector=False)
+    assert record["metadata"] == {"i": 0}
+    assert index.get_all_metadata() == {}
+    assert journal_keys(index)["journal_records"] == "0"
+
+    assert index.update_metadata("r0", {"blob": "y"})
+    index.add_metadata({"blob": "z"})
+    del index
+    gc.collect()
+    loaded = VectorDatabase().load(path)
+    record, = loaded.get_records(["r0"], return_vector=False)
+    assert record["metadata"] == {"blob": "y"}
+    assert loaded.get_all_metadata() == {"blob": "z"}
 
 
 # ------------------------------------------------------------
@@ -732,18 +1238,53 @@ def test_journal_bytes_counts_a_segment_a_checkpoint_cannot_delete(tmp_path):
 
 
 # ------------------------------------------------------------
-# An empty segment a checkpoint cannot remove gives way at the next one
+# A save whose journal cannot create its next segment
 # ------------------------------------------------------------
-@pytest.mark.skipif(os.name != "nt", reason="an open file stops its deletion on Windows alone")
-def test_an_empty_segment_a_checkpoint_cannot_remove_gives_way_at_the_next_checkpoint(tmp_path):
-    """A checkpoint with no change since the last one replaces the empty
-    segment that one left. Where another handle holds that segment open
-    without leave to delete it, the checkpoint raises, the segment stays in
-    the journal and in journal_segments and journal_bytes, and the journal
-    takes nothing more. Once the handle is closed, the next checkpoint
-    removes it, and the index takes changes again and keeps them. The
-    journal's Rust tests hold the same on every system."""
-    path = tmp_path / "namesake.zdb"
+@pytest.mark.parametrize("call", ["journal_to", "checkpoint", "save"])
+def test_a_save_whose_journal_cannot_create_a_segment_says_to_call_checkpoint(tmp_path, call):
+    """Where journal_to(), checkpoint() or save() has saved the index and the journal
+    then cannot create its next segment, here since a folder has that segment's name,
+    the call raises RuntimeError. The error names the segment, the directory that holds
+    the index, and checkpoint(). The index refuses each change until then. Once the
+    folder is gone, checkpoint() succeeds, and a load holds the next change."""
+    path = tmp_path / "docs.zdb"
+    index = build()
+    if call != "journal_to":
+        index.journal_to(str(path))
+    add(index, 0, 3)
+    folder = journal_of(path) / f"{1 if call == 'journal_to' else 5:020}.zdbseg"
+    folder.mkdir(parents=True)
+    arguments = () if call == "checkpoint" else (str(path),)
+    with pytest.raises(RuntimeError) as raised:
+        getattr(index, call)(*arguments)
+    words = str(raised.value)
+    assert words.startswith(f"Failed to create the journal {folder}: "), words
+    assert words.endswith(
+        f"). The index is saved in {path} and has a journal. Call checkpoint() before the next "
+        "change."
+    ), words
+    assert index.journal_path == str(journal_of(path))
+    folder.rmdir()
+    late = {"ids": ["late"], "embeddings": np.ones((1, DIM), dtype=np.float32)}
+    assert index.add(late).total_errors == 1
+    index.checkpoint()
+    assert index.add(late).is_success()
+    del index
+    gc.collect()
+    loaded = VectorDatabase().load(str(path))
+    assert len(loaded) == 4 and "late" in loaded
+
+
+# ------------------------------------------------------------
+# A checkpoint with no change writes over the empty segment
+# ------------------------------------------------------------
+def test_a_checkpoint_with_no_change_goes_on_while_another_handle_reads_the_segment(tmp_path):
+    """A checkpoint with no change since the last one writes over the empty
+    segment that one left, and removes and creates none. So a handle that
+    another program holds open on that segment to read it stops neither the
+    checkpoint nor a load, and the index goes on taking changes and keeps
+    them."""
+    path = tmp_path / "read.zdb"
     index = build(20)
     index.journal_to(str(path))
     add(index, 20, 40)
@@ -751,50 +1292,24 @@ def test_an_empty_segment_a_checkpoint_cannot_remove_gives_way_at_the_next_check
     [segment] = sorted(journal_of(path).glob("*.zdbseg"))
     assert segment.stat().st_size == SEGMENT_HEADER_BYTES
     with open(segment, "rb"):
-        with pytest.raises(RuntimeError, match="could not give way"):
-            index.checkpoint()
+        index.checkpoint()
         stats = index.get_stats()
-    assert stats["journal_segments"] == "1", stats["journal_segments"]
-    assert stats["journal_bytes"] == str(SEGMENT_HEADER_BYTES), stats["journal_bytes"]
-    index.checkpoint()
-    add(index, 40, 60)
-    del index
-    gc.collect()
-    assert len(VectorDatabase().load(str(path))) == 60
-
-
-@pytest.mark.skipif(os.name != "nt", reason="an open file stops its deletion on Windows alone")
-def test_a_load_while_another_handle_holds_the_empty_segment_opens_with_it_counted(tmp_path):
-    """A load of a directory whose checkpoint could not replace the empty
-    segment the one before it left, while another handle still holds that
-    segment open without leave to delete it, opens with every record. The
-    segment stays in the journal and in journal_segments, and the journal
-    takes nothing until a checkpoint removes it, which the next one does
-    once the handle is closed. The journal's Rust tests hold the same on
-    every system."""
-    path = tmp_path / "held.zdb"
-    index = build(20)
-    index.journal_to(str(path))
-    add(index, 20, 40)
-    index.checkpoint()
-    [segment] = sorted(journal_of(path).glob("*.zdbseg"))
-    with open(segment, "rb"):
-        with pytest.raises(RuntimeError, match="could not give way"):
-            index.checkpoint()
+        assert stats["journal_segments"] == "1", stats["journal_segments"]
+        assert stats["journal_bytes"] == str(SEGMENT_HEADER_BYTES), stats["journal_bytes"]
+        add(index, 40, 50)
         del index
         gc.collect()
         loaded = VectorDatabase().load(str(path))
-        assert len(loaded) == 40
-        assert loaded.get_stats()["journal_segments"] == "1"
-        refused = loaded.add({"ids": ["late"], "embeddings": np.zeros((1, DIM), dtype=np.float32)})
-        assert refused.total_errors == 1 and "could not give way" in refused.errors[0], refused.errors
-    loaded.checkpoint()
-    add(loaded, 40, 60)
+        assert len(loaded) == 50
+        add(loaded, 50, 60)
     del loaded
     gc.collect()
     assert len(VectorDatabase().load(str(path))) == 60
 
 
+# ------------------------------------------------------------
+# A journal_to() that fails before its directory is in place
+# ------------------------------------------------------------
 @pytest.mark.skipif(os.name != "nt", reason="an open file stops its deletion on Windows alone")
 def test_a_journal_to_whose_save_fails_before_its_directory_is_in_place_journals_nothing(tmp_path):
     """A journal_to() whose save fails before its directory is in place, here
@@ -855,9 +1370,11 @@ def test_a_load_while_another_handle_shares_reading_alone_on_the_active_segment_
     since the segment it rolls onto takes the held one's name; with records,
     it moves past the segment while the handle is held. Neither loses a
     record, as a load while the handle is still held shows, and the first
-    checkpoint after the handle closes leaves one segment and every record.
-    The journal's Rust tests hold the same on every system, and hold that
-    such a checkpoint holds every record before it removes a segment."""
+    checkpoint after the handle closes takes changes and keeps them. A held
+    segment with records stays whole until the next load moves it into the
+    quarantine. The journal's Rust tests hold the same on every system, and
+    hold that such a checkpoint holds every record before it writes over or
+    removes a segment."""
     path = tmp_path / "shared.zdb"
     index = build(10)
     index.journal_to(str(path))
@@ -890,10 +1407,16 @@ def test_a_load_while_another_handle_shares_reading_alone_on_the_active_segment_
         loaded = VectorDatabase().load(str(path))
         assert len(loaded) == held
     loaded.checkpoint()
-    assert loaded.get_stats()["journal_segments"] == "1"
-    remaining = sorted(journal_of(path).glob("*.zdbseg"))
-    assert len(remaining) == 1 and remaining[0].read_bytes() != before, remaining
+    assert loaded.get_stats()["journal_segments"] == ("2" if appended else "1")
+    assert (segment.read_bytes() == before) == bool(appended)
     add(loaded, 200, 202)
     del loaded
     gc.collect()
-    assert len(VectorDatabase().load(str(path))) == held + 2
+    with warnings.catch_warnings(record=True) as warned:
+        warnings.simplefilter("always")
+        assert len(VectorDatabase().load(str(path))) == held + 2
+    told = ["held segment files of another save" in str(w.message) for w in warned]
+    assert told == ([True] if appended else [])
+    assert len(segments(path)) == 1
+    moved = [p.read_bytes() for p in journal_of(path).glob("quarantine/*/*")]
+    assert moved == ([before] if appended else [])

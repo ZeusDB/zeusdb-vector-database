@@ -252,12 +252,9 @@ def test_filter_operators_lt_and_lte(operator_index):
     assert filtered_ids(index, {"ratio": {"lt": 2.6}}) == ["r01", "r02"]
     assert filtered_ids(index, {"ratio": {"lte": 2.5}}) == ["r01", "r02"]
 
-    # compare_values matches only a pair of numbers. Every other pairing
-    # returns no match rather than raising, including a numeric field against a
-    # string bound, a string field against any bound, and a boolean field.
-    assert filtered_ids(index, {"count": {"lt": "20"}}) == []
+    # compare_values matches only a pair of numbers, so a string field and a
+    # boolean field return no match against a bound.
     assert filtered_ids(index, {"name": {"lt": 5}}) == []
-    assert filtered_ids(index, {"name": {"lte": "Zulu"}}) == []
     assert filtered_ids(index, {"flag": {"lt": 5}}) == []
 
     # Two bounds on one field intersect.
@@ -286,10 +283,9 @@ def test_filter_operators_startswith_and_endswith(operator_index):
     assert filtered_ids(index, {"name": {"startswith": ""}}) == OPERATOR_ALL_IDS
     assert filtered_ids(index, {"name": {"endswith": ""}}) == OPERATOR_ALL_IDS
 
-    # Both operators require a string on each side. A numeric field, a numeric
-    # target and an array field all return no match rather than raising.
+    # Both operators match a string field alone. A numeric field and an array
+    # field return no match rather than raising.
     assert filtered_ids(index, {"count": {"startswith": "1"}}) == []
-    assert filtered_ids(index, {"name": {"endswith": 5}}) == []
     assert filtered_ids(index, {"tags": {"startswith": "ai"}}) == []
 
     assert filtered_ids(index, {"missing_field": {"startswith": "x"}}) == []
@@ -316,11 +312,6 @@ def test_filter_operator_in(operator_index):
     # being a special case.
     assert filtered_ids(index, {"count": {"in": []}}) == []
 
-    # value_in_array matches only an array target. A scalar target returns no
-    # match rather than raising, even when it equals the field value.
-    assert filtered_ids(index, {"name": {"in": "Alpha.pdf"}}) == []
-    assert filtered_ids(index, {"count": {"in": 10}}) == []
-
     # The field value is compared whole, so an array field is a member only of
     # an array of arrays.
     assert filtered_ids(index, {"tags": {"in": [["tech"]]}}) == ["r02"]
@@ -346,9 +337,7 @@ def test_filter_null_values(operator_index):
     # excluded from every result here, the ne one included.
     assert filtered_ids(index, {"nullable": {"ne": None}}) == ["r02"]
 
-    # Null is not ordered, so a comparison operator against it returns no match
-    # rather than raising.
-    assert filtered_ids(index, {"nullable": {"gt": None}}) == []
+    # Null is not ordered, so a stored null returns no match against a bound.
     assert filtered_ids(index, {"nullable": {"lt": 1}}) == []
     assert filtered_ids(index, {"count": {"eq": None}}) == []
 
@@ -518,12 +507,10 @@ def test_filter_numeric_comparison_is_consistent_across_operators():
     assert ids({"big": {"gt": 9007199254740992}}) == ["m1"]
     assert ids({"big": {"gte": 9007199254740993}}) == ["m1"]
 
-    # A boolean is not a number and a numeric string is not a number, under
-    # equality and under ordering alike.
+    # A boolean is not a number and a numeric string is not a number.
     assert ids({"count": {"eq": True}}) == []
     assert ids({"count": {"eq": "10"}}) == []
     assert ids({"count": {"in": ["10", True]}}) == []
-    assert ids({"count": {"gte": "10"}}) == []
 
 
 # ------------------------------------------------------------
@@ -1068,7 +1055,7 @@ def test_remove_where_refuses_a_composed_filter_that_matches_everything():
 
     unconditional = ({}, {"$and": []}, {"$not": {"$or": []}}, {"$and": [{"$and": []}]})
     for filter in unconditional:
-        with pytest.raises(ValueError, match="empty filter"):
+        with pytest.raises(ValueError, match="requires a filter that selects records"):
             index.remove_where(filter)
     assert len(index) == 2
 
@@ -1187,3 +1174,137 @@ def test_a_filter_value_metadata_does_not_hold_raises_from_every_call():
             "the value at key 'tag', key 'in' is of type tuple, and a metadata value is None, "
             "a bool, an int, a float, a str, a list or a dict, so convert it to one of those."), name
     assert len(index) == 1
+
+
+# ------------------------------------------------------------
+# An operand of a type its operator does not take
+# ------------------------------------------------------------
+# An operand of each type a filter holds, under the words a refusal gives it.
+OPERANDS = {
+    "null": None,
+    "a boolean": True,
+    "a number": 5,
+    "a string": "x",
+    "a list": ["x"],
+    "a mapping": {"a": 1},
+}
+
+# The operand each operator takes, and None where it takes one of every type.
+OPERAND_TAKEN = {
+    "eq": None, "ne": None, "contains": None,
+    "gt": "a number", "gte": "a number", "lt": "a number", "lte": "a number",
+    "startswith": "a string", "endswith": "a string",
+    "in": "a list", "nin": "a list", "any": "a list", "all": "a list",
+}
+
+
+def _calls_taking_a_filter(index):
+    """Every call that takes a filter, by name, as a call of the filter."""
+    return {
+        "search": lambda f: index.search([0.1, 0.2], filter=f),
+        "search of a batch": lambda f: index.search([[0.1, 0.2]] * 6, filter=f),
+        "query": lambda f: index.query([{"vector": [0.1, 0.2]}], filter=f),
+        "explain": lambda f: index.explain([{"vector": [0.1, 0.2]}], filter=f),
+        "count": index.count,
+        "delete": lambda f: index.delete(where=f),
+        "remove_where": index.remove_where,
+    }
+
+
+def _tagged_index(ids):
+    """An index of records that hold a string under `tag` and a number under
+    `size`, one for each of `ids`."""
+    index = VectorDatabase().create("hnsw", dim=2, expected_size=10)
+    if ids:
+        assert index.add({"ids": ids, "vectors": [[0.1, 0.2]] * len(ids),
+                          "metadatas": [{"tag": "x", "size": 5} for _ in ids]}).is_success()
+    return index
+
+
+def test_an_operand_its_operator_does_not_take_raises_from_every_call():
+    """An operator that takes operands of one type refuses every other, with
+    ValueError that names the field, the operator, what it takes and what it
+    was given, and no record is removed. The filter alone decides it, so an
+    index that holds no record and a field that no record holds refuse it.
+    `eq`, `ne` and `contains` compare a value of any type and refuse none."""
+    for ids in (["a", "b", "c"], []):
+        index = _tagged_index(ids)
+        for op, takes in OPERAND_TAKEN.items():
+            for field in ("tag", "size", "absent"):
+                for given, operand in OPERANDS.items():
+                    filter = {field: {op: operand}}
+                    for name, call in _calls_taking_a_filter(index).items():
+                        if takes in (None, given):
+                            if name not in ("delete", "remove_where"):
+                                call(filter)
+                            continue
+                        with pytest.raises(ValueError) as refusal:
+                            call(filter)
+                        assert str(refusal.value) == (
+                            f'"{op}" takes {takes}, and {{"{field}": {{"{op}": ...}}}} was '
+                            f"given {given}."), (name, filter)
+        assert len(index) == len(ids)
+
+
+def test_an_operand_is_refused_wherever_the_filter_holds_it():
+    """A group and a second condition refuse the operand as a condition alone
+    does, where the other half matches every record or none."""
+    index = _tagged_index(["a", "b"])
+    wrong = {"size": {"gte": "5"}}
+    for filter in (
+        {"tag": "x", **wrong},
+        {"tag": "no record holds this", **wrong},
+        {"size": {"lte": 9, "gte": "5"}},
+        {"$and": [{"tag": "x"}, wrong]},
+        {"$or": [{"tag": "x"}, wrong]},
+        {"$not": wrong},
+        {"$not": {"$or": [{"$and": [wrong]}]}},
+    ):
+        for name, call in _calls_taking_a_filter(index).items():
+            with pytest.raises(ValueError) as refusal:
+                call(filter)
+            assert str(refusal.value) == (
+                '"gte" takes a number, and {"size": {"gte": ...}} was given a string.'
+            ), (name, filter)
+    assert len(index) == 2
+
+
+def test_a_field_given_no_operator_raises_from_every_call():
+    """A dict is always the operators of a field, so an empty one asks nothing
+    and is refused, and no record is removed. An empty filter and an empty
+    group name no field, and match what they are documented to match."""
+    for ids in (["a", "b", "c"], []):
+        index = _tagged_index(ids)
+        for filter in (
+            {"tag": {}},
+            {"size": 5, "tag": {}},
+            {"absent": 1, "tag": {}},
+            {"$and": [{"tag": {}}]},
+            {"$or": [{"size": 5}, {"tag": {}}]},
+            {"$not": {"tag": {}}},
+        ):
+            for name, call in _calls_taking_a_filter(index).items():
+                with pytest.raises(ValueError) as refusal:
+                    call(filter)
+                assert str(refusal.value) == (
+                    '{"tag": {}} names no operator. Give the field one, for example '
+                    '{"tag": {"exists": True}}, or leave the field out.'), (name, filter)
+        assert len(index) == len(ids)
+
+    index = _tagged_index(["a", "b"])
+    assert index.add({"id": "c", "vector": [0.1, 0.2], "metadata": {"tags": ["x"]}}).is_success()
+    for filter, matched in (
+        ({}, 3),
+        ({"$and": []}, 3),
+        ({"$or": []}, 0),
+        ({"$not": {}}, 0),
+        ({"$not": {"$or": []}}, 3),
+        ({"$and": [{}]}, 3),
+        ({"tag": {"in": []}}, 0),
+        ({"tag": {"nin": []}}, 2),
+        ({"tags": {"any": []}}, 0),
+        ({"tags": {"all": []}}, 1),
+        ({"tag": {"eq": {}}}, 0),
+    ):
+        assert index.count(filter) == matched, filter
+        assert len(index.search([0.1, 0.2], filter=filter)) == matched, filter

@@ -1960,14 +1960,15 @@ def test_recall_survives_the_triangular_table(quantized_graph):
 # Test 108: the creation warning fires only when the configuration cannot pay
 # ------------------------------------------------------------
 def test_fixed_memory_warning_fires_when_quantization_cannot_pay():
-    """Below the break even record count the warning fires, above it it does not.
+    """The warning fires at a declared size where the index holds more than an
+    unquantized one, and does not at a size where it holds less.
 
-    Break even is fixed bytes / (dim * 4 - 2 * subvectors), independent of
-    training_size, since the training records are released at training
-    completion. A record is held once, and a quantized index holds two codes
-    for it, one in the store the graph is handed and one in the map keyed by
-    external id. At dim 64 with 8 subvectors of 8 bits the fixed cost is
-    1,110,016 bytes and each record saves 240, so the figure is 4,626.
+    A record is held once, and a quantized index holds two codes for it, one
+    in the store the graph is handed and one in the map keyed by external id,
+    with the text of its ID. The training records are released at training
+    completion, so training_size does not enter the figure. At dim 64 with 8
+    subvectors of 8 bits and IDs of 36 bytes the index holds less from 9,711
+    records.
     """
     vdb = VectorDatabase()
     config = {"type": "pq", "subvectors": 8, "bits": 8, "training_size": 1000}
@@ -1982,11 +1983,12 @@ def test_fixed_memory_warning_fires_when_quantization_cannot_pay():
                    quantization_config=dict(config))
     assert not [w for w in caught
                 if "unquantized index at expected_size" in str(w.message)], (
-        "the warning fired at an expected_size well above break even"
+        "the warning fired at an expected_size where the index holds less"
     )
 
-    # The message carries the break even figure, so a caller can act on it.
-    with pytest.warns(UserWarning, match=r"starts saving above 4626 records"):
+    # The message carries the record count, so a caller can act on it.
+    with pytest.warns(UserWarning,
+                      match=r"saves memory from 9711 records, with IDs of up to 36 bytes\."):
         vdb.create("hnsw", dim=64, expected_size=3000,
                    quantization_config=dict(config))
 
@@ -1999,7 +2001,7 @@ def test_fixed_memory_warning_fires_when_quantization_cannot_pay():
     assert not [w for w in caught
                 if "unquantized index at expected_size" in str(w.message)]
 
-    # quantized_with_raw has no break even and never reaches this warning. It
+    # quantized_with_raw never reaches this warning. It
     # keeps the raw vector and adds two codes and both tables to it, so every
     # term is an addition and no record count turns the sum negative. The graph
     # holds no copy of its own: a raw vector lives in a store the graph is
@@ -2013,7 +2015,7 @@ def test_fixed_memory_warning_fires_when_quantization_cannot_pay():
         messages = [str(w.message) for w in caught]
         assert not [m for m in messages
                     if "unquantized index at expected_size" in m], (
-            f"quantized_with_raw claimed a break even at expected_size={declared}")
+            f"quantized_with_raw named a record count at expected_size={declared}")
         assert [m for m in messages if "keeps a raw vector for every record" in m]
         assert [m for m in messages if "No record count reverses that" in m]
 
@@ -2126,12 +2128,9 @@ def test_creation_warning_is_silent_at_the_default_configuration():
     """The default index does not warn that it cannot pay, at dim 64, 256, 768
     or 1,536.
 
-    The default training_size equals the default expected_size, so training
-    records held at full width would put break even above the declared size at
-    every dimension. With the records released at training, break even is
-    fixed_bytes / (dim * 4 - 2 * subvectors), which the default expected_size
-    of 10,000 clears wherever the derived subvectors is at most a quarter of
-    dim, as at each of those four.
+    The default training_size equals the default expected_size, and the
+    training records are released at training, so at each of those four an
+    index of the default 10,000 records holds less than an unquantized one.
     """
     vdb = VectorDatabase()
 

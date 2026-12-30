@@ -331,7 +331,10 @@ fn a_backup_refuses_five_targets_before_writing() {
     let backup = |target: &Path| collection.backup(target.to_str().unwrap());
     assert!(matches!(
         backup(&path),
-        Err(Error::BackupIntoOwnDirectory { .. })
+        Err(Error::BackupIntoOwnDirectory {
+            read_only: false,
+            ..
+        })
     ));
     assert!(matches!(
         backup(&other),
@@ -372,11 +375,131 @@ fn a_backup_refuses_five_targets_before_writing() {
     )
     .unwrap();
     let before = written_under(&tmp.0);
+    let refusal = read_only.backup(path.to_str().unwrap()).unwrap_err();
     assert!(matches!(
-        read_only.backup(path.to_str().unwrap()),
-        Err(Error::BackupIntoOwnDirectory { .. })
+        refusal,
+        Error::BackupIntoOwnDirectory {
+            read_only: true,
+            ..
+        }
     ));
+    let words = refusal.to_string();
+    assert!(
+        words.contains("Call backup() with another directory"),
+        "{words}"
+    );
+    assert!(!words.contains("checkpoint()"), "{words}");
     assert_eq!(written_under(&tmp.0), before, "nothing was written");
+    // The call that the refusal names works.
+    let copy = tmp.at("copy.zdb");
+    read_only.backup(copy.to_str().unwrap()).unwrap();
+    assert!(copy.is_dir());
+}
+
+/// A journal's directory that holds no segment holds no record, so a backup
+/// replaces the directory beside it, and the copy opens with every record of
+/// the collection and notes no journal.
+#[test]
+fn a_backup_beside_a_journal_that_holds_no_segment_replaces_the_directory() {
+    let tmp = TempDir::new("backup-emptied");
+    let target = tmp.at("copy.zdb");
+    let theirs = Collection::build(declaration(), None);
+    theirs
+        .journal_to(target.to_str().unwrap(), Durability::PerCall)
+        .unwrap();
+    drop(theirs);
+    for file in &Segments::of(&target).files {
+        std::fs::remove_file(file).unwrap();
+    }
+
+    let collection = Collection::build(declaration(), None);
+    add(&collection, 0..5);
+    let copy = collection.backup(target.to_str().unwrap()).unwrap();
+    assert!(manifest(&target).get("journal").is_none());
+    let (opened, report) =
+        Collection::recover(target.to_str().unwrap(), None, Durability::PerCall).unwrap();
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+    assert_eq!(opened.identity_record(), copy);
+    assert_eq!(contents(&opened), contents(&collection));
+}
+
+/// A save, a backup and a `journal_to` each ask for a journal beside the
+/// target before its lock and again under it. One that another holder opened
+/// there and let go between the two refuses the call with nothing written,
+/// and the directory recovers every record its journal holds.
+#[test]
+fn a_journal_opened_beside_the_target_before_its_lock_is_refused_under_it() {
+    type Call = fn(&Collection, &str) -> Result<(), Error>;
+    type Refusal = fn(&Error) -> bool;
+    let calls: [(KillPoint, Call, Refusal); 3] = [
+        (
+            KillPoint::CheckpointBeforeSave,
+            |collection, target| collection.save(target),
+            |refusal| matches!(refusal, Error::SaveTargetJournaled { .. }),
+        ),
+        (
+            KillPoint::BackupAfterSync,
+            |collection, target| collection.backup(target).map(|_| ()),
+            |refusal| matches!(refusal, Error::BackupTargetJournaled { .. }),
+        ),
+        (
+            KillPoint::LockHeld,
+            |collection, target| collection.journal_to(target, Durability::PerCall),
+            |refusal| matches!(refusal, Error::JournalTargetJournaled { .. }),
+        ),
+    ];
+    for (point, call, refused) in calls {
+        let tmp = TempDir::new("backup-beside");
+        let theirs = tmp.at("theirs.zdb");
+        let journaled = Collection::build(declaration(), None);
+        journaled
+            .journal_to(theirs.to_str().unwrap(), Durability::PerCall)
+            .unwrap();
+        add(&journaled, 0..5);
+        drop(journaled);
+
+        let target = tmp.at("target.zdb");
+        let collection = Collection::build(declaration(), None);
+        let pause = Arc::new(Pause::new(LIMIT));
+        let (outcome, before) = std::thread::scope(|scope| {
+            let caller = {
+                let (collection, pause, target) = (&collection, Arc::clone(&pause), &target);
+                scope.spawn(move || {
+                    pause_arm(PauseAt::Kill(point), pause);
+                    let outcome = call(collection, target.to_str().unwrap());
+                    pause_disarm();
+                    outcome
+                })
+            };
+            assert_eq!(
+                pause.wait_reached(LIMIT).reached(),
+                Some(point.name()),
+                "the call never reached its pause under the lock"
+            );
+            // What another holder's `journal_to` leaves at the target.
+            copy_journaled(&theirs, "target.zdb");
+            let before = written_under(&tmp.0);
+            assert!(
+                pause.release(),
+                "{}: the call went on before the journal was there",
+                point.name()
+            );
+            (caller.join().unwrap(), before)
+        });
+        let refusal = outcome
+            .err()
+            .unwrap_or_else(|| panic!("{}: the call went on", point.name()));
+        assert!(refused(&refusal), "{}: {refusal:?}", point.name());
+        assert_eq!(
+            written_under(&tmp.0),
+            before,
+            "{}: nothing was written",
+            point.name()
+        );
+        let (opened, report) =
+            Collection::recover(target.to_str().unwrap(), None, Durability::PerCall).unwrap();
+        assert_eq!((opened.len(), report.replayed), (5, 5), "{}", point.name());
+    }
 }
 
 /// A collection with no journal and one read only each back up, at the

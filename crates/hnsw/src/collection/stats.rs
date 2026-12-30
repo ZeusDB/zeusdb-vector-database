@@ -18,7 +18,7 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 use tracing::{debug, info};
 use zeusdb_vector_core::{
-    table_buckets, table_bytes_of, Error, MetadataStore, SizedMap, VectorIndex,
+    table_buckets, table_bytes_of, thread_count, Error, MetadataStore, SizedMap, VectorIndex,
 };
 
 /// The target every record this file emits carries. See the parent module.
@@ -82,8 +82,8 @@ impl Collection {
     /// within its own statement, and the map is built from the captured
     /// values with nothing held. No guard is held while another is taken,
     /// and none is read a second time while it is held, which would deadlock
-    /// the moment a writer queued between the two reads, because the
-    /// standard library's lock queues readers behind waiting writers.
+    /// the moment a writer queued between the two reads, because a reader
+    /// queues behind a waiting writer.
     ///
     /// The counts are therefore point in time rather than one snapshot, which
     /// a statistics call can afford: mutations are serialised by `writers`, so
@@ -242,7 +242,8 @@ impl Collection {
         let calibration = self.dense().rerank_calibration();
 
         // The quantizer's own locks are leaves: nothing in `pq.rs` can reach an
-        // index guard, so its accessors are safe wherever they are called.
+        // index guard, so its accessors are safe wherever they are called. It is
+        // asked after the training ids are counted; see `release_training_ids`.
         let pq_trained = self.dense().pq.as_ref().is_some_and(|pq| pq.is_trained());
         // The scalar codec's slot is read without a guard; see the field.
         let int8_codec = self.dense().int8_codec().cloned();
@@ -1173,7 +1174,7 @@ impl Collection {
         // A pool of `num_threads` is built for the run and dropped with it,
         // so the speedup is timed over the threads `threads_used` reports.
         // Zero is held to one, since rayon reads zero as its own default.
-        let available_threads = rayon::current_num_threads();
+        let available_threads = thread_count();
         let num_threads = max_threads
             .unwrap_or(available_threads)
             .clamp(1, available_threads);

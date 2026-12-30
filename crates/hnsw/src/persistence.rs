@@ -153,13 +153,13 @@
 
 use crate::collection::BoundSources;
 use crate::collection::{
-    panic_words, validate_index_parameters, validate_space_supports_quantization, Collection,
-    DumpOutcome, IdentityRecord, QuantizationConfig, QuantizationScheme, SparseDeclaration,
-    StorageMode, DEFAULT_SPACE,
+    holds_a_segment, journal_beside, panic_words, validate_index_parameters,
+    validate_space_supports_quantization, CheckpointKind, Collection, DumpOutcome, IdentityRecord,
+    QuantizationConfig, QuantizationScheme, SparseDeclaration, StorageMode, DEFAULT_SPACE,
 };
 use crate::journal::{
-    CheckpointTaken, Damage, Durability, JournalPolicy, JournalSink, Note, PastBound,
-    ReadOnlyCause, ReadOnlySink, Recovery, Replaced,
+    legacy_beside, CheckpointTaken, Damage, Durability, JournalPolicy, JournalSink, LegacyJournal,
+    Note, PastBound, ReadOnlyCause, ReadOnlySink, Recovery, Replaced,
 };
 use crate::RerankCalibration;
 use serde::{Deserialize, Serialize};
@@ -170,14 +170,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tracing::{debug, warn};
 use zeusdb_vector_core::{
-    checksum_of, frame, read_legacy_journal, read_segments, read_segments_for_repair,
-    refuse_unnamable, refuses_writes, unframe, unknown_kind_at, validate_indexed_fields,
-    ArtefactRecord, Bounds, Cut, Dir, DumpRows, Error, Expected, FrameEncoding, FrameKind,
-    FsStorage, IdStore, Int8Codec, Inventory, JournalDamage, JournalRecord, JournalWriter,
-    LiveRecord, LockFailure, LockGuard, LockMode, Locked, MetadataStore, MetadataValue, Operation,
-    Position, PositionWalk, RecordFields, RecordState, Restore, RowValues, SegmentBase,
-    SegmentBytes, SpaceName, Storage, VectorIndex, DUMP_FILENAME as GRAPH_DUMP_FILENAME,
-    FRAME_OVERHEAD_BYTES, LEGACY_DUMP_FILENAMES, MAX_INTERNAL_ID, PQ,
+    checksum_of, frame, read_legacy_journal, read_segment_header, read_segments,
+    read_segments_for_repair, refuse_unnamable, refuses_writes, unframe, unknown_kind_at,
+    validate_indexed_fields, ArtefactRecord, Bounds, Cut, Dir, DumpRows, Error, Expected,
+    FrameEncoding, FrameKind, FsStorage, IdStore, Int8Codec, Inventory, JournalContents,
+    JournalDamage, JournalRecord, JournalWriter, LiveRecord, LockFailure, LockGuard, LockMode,
+    Locked, MetadataStore, MetadataValue, Operation, Position, PositionWalk, RecordFields,
+    RecordState, Restore, RowValues, SegmentBase, SegmentBytes, SpaceName, Storage, VectorIndex,
+    DUMP_FILENAME as GRAPH_DUMP_FILENAME, FRAME_OVERHEAD_BYTES, LEGACY_DUMP_FILENAMES,
+    MAX_INTERNAL_ID, PQ,
 };
 use zeusdb_vector_sparse::{PostingsIndex, SparseConfig};
 use zeusdb_vector_text::{SimpleTokenizer, TermDictionary, Tokenizer, TokenizerConfig};
@@ -3704,16 +3705,21 @@ fn load_locked(
         if let Some(sequence) = identity_sequence {
             restored_index.set_journal_sequence(sequence);
         }
-        if major >= SEGMENTED_FORMAT_MAJOR
-            && (storage.journal_exists() || storage.legacy_journal_exists())
-        {
+        let mut recovery = checkpoint_recovery();
+        // A journal's directory that cannot be listed refuses nothing here,
+        // since the load reads no journal.
+        if let Some(journal) = journal_beside(storage).unwrap_or_default() {
             warn!(target: LOG_TARGET, operation = "load_journal_left",
                 directory = path,
+                journal = journal.as_str(),
                 "A journal sits beside a directory whose manifest names none; it was left where \
                  it is and not read"
             );
+            // A caller who asks for the checkpoint alone asks for no journal.
+            if !matches!(policy, JournalPolicy::CheckpointOnly) {
+                recovery.notes.push(Note::JournalBeside(journal));
+            }
         }
-        let recovery = checkpoint_recovery();
         if !read_only_features.is_empty() {
             let reached = identity_sequence.unwrap_or(0);
             let cause = ReadOnlyCause::Features(read_only_features);
@@ -3764,8 +3770,7 @@ fn load_locked(
                 directory = path,
                 journal = %record.file,
                 sequence = record.sequence,
-                "Opened the checkpoint alone; every mutation after the sequence it holds is in \
-                 the journal beside it and was not applied"
+                "Opened the checkpoint alone, and applied no mutation after the sequence it holds"
             );
             let mut recovery = checkpoint_recovery();
             recovery.checkpoint_sequence = record.sequence;
@@ -4447,6 +4452,178 @@ impl Opened<'_> {
         })
     }
 
+    /// Refuse a journal that holds no segment where a save or a load had
+    /// written one there, and note it in `recovery` where nothing shows that.
+    /// Asked before anything is written.
+    ///
+    /// Every mutation past the directory's sequence is in a segment, so a
+    /// journal whose segments are gone has lost each of them. A checkpoint
+    /// past sequence zero writes a segment, and the creation of one changes
+    /// the journal's directory. So the load is refused where the sequence is
+    /// past zero or the journal's directory changed after the directory was
+    /// saved. A `journal_to` that stopped before it began its first segment
+    /// leaves neither sign, and the load goes on and notes the journal. One
+    /// that could not write that segment's header leaves the second sign, and
+    /// the load is refused.
+    ///
+    /// Two other calls that stopped leave a journal with no segment. The
+    /// report of an unfinished repair says that it set aside every record
+    /// past the checkpoint, and the load goes on. An upgrade leaves the
+    /// journal of format version 1, with no record above the directory's.
+    /// The load goes on, and notes the journal where its directory changed
+    /// after the save.
+    fn refuse_lost_segments(
+        &self,
+        journal: &dyn zeusdb_vector_core::JournalDir,
+        recovery: &mut Recovery,
+    ) -> Result<(), Error> {
+        let sequence = self.record.sequence;
+        if repair::set_every_record_aside(journal, self.snapshot, sequence) {
+            return Ok(());
+        }
+        let changed = self.storage.journal_changed_since_save();
+        let upgraded = matches!(
+            legacy_beside(self.storage, self.directory_id, sequence),
+            LegacyJournal::Empty | LegacyJournal::Within(_)
+        );
+        if upgraded && !changed {
+            return Ok(());
+        }
+        let journal = self.storage.journal_path().display().to_string();
+        if !upgraded && (changed || sequence > 0) {
+            return Err(Error::JournalSegmentsMissing {
+                directory: self.path.to_string(),
+                journal,
+                sequence,
+            });
+        }
+        recovery.notes.push(Note::JournalEmpty(journal));
+        Ok(())
+    }
+
+    /// The sign that the journal of `segments`, which reads as `contents`,
+    /// may have lost a change, for the load to note and go on from. `base` is
+    /// the checkpoint that the directory is.
+    ///
+    /// Where the last segment follows an earlier save, what it says comes
+    /// first, since a load that stopped, or could not delete it, leaves it
+    /// after the segment that the load began.
+    ///
+    /// A last segment with no whole header holds nothing that reads. A
+    /// process that stopped while it wrote the header leaves one, and so does
+    /// a file emptied or cut short later.
+    ///
+    /// The writer starts the next segment once the last one is full. Where
+    /// none follows a full one and the journal's directory changed after it,
+    /// the next one was removed, by a call that could not write its header or
+    /// by another program.
+    ///
+    /// The cut of a repair that stopped removes segments too, and is no sign
+    /// of a loss, since what they held is in the quarantine.
+    fn sign_of_a_loss(
+        &self,
+        contents: &JournalContents<'_>,
+        segments: &[SegmentBytes<'_>],
+        base: &SegmentBase,
+    ) -> Option<Note> {
+        let newest = segments.last()?;
+        if ![contents.torn_creation, contents.active].contains(&Some(newest.number)) {
+            let note = self.sign_of_an_earlier_save(contents, newest, base);
+            if note.is_some() {
+                return note;
+            }
+        }
+        let file_of = |number: u64| {
+            let named = segments.iter().find(|segment| segment.number == number);
+            named.map(|segment| segment.file.to_string())
+        };
+        if let Some(torn) = contents.torn_creation {
+            return file_of(torn).map(Note::SegmentCut);
+        }
+        let active = contents.active?;
+        let one_gone = contents.active_is_full()
+            && self.storage.journal_changed_since_segment(active)
+            && !self.repair_stopped();
+        file_of(active).filter(|_| one_gone).map(Note::SegmentFull)
+    }
+
+    /// The sign of a later save than `base`, the checkpoint that the directory
+    /// is, which the segment that the reading passed over gives. It shows that
+    /// the directory is an earlier one. `kept` is the last sequence whose
+    /// change the collection holds. The segment shows nothing once that is the
+    /// one before it, since no change then lies between the two, or is past
+    /// the sequence of that save.
+    fn sign_of_a_later_save(
+        &self,
+        contents: &JournalContents<'_>,
+        segments: &[SegmentBytes<'_>],
+        base: &SegmentBase,
+        kept: u64,
+    ) -> Option<Note> {
+        let newest = segments.last().filter(|_| contents.passed_over.is_some())?;
+        let left = read_segment_header(newest.bytes, newest.file).ok()?.base;
+        let later = (left.sequence, left.generation) > (base.sequence, base.generation);
+        let missing = newest.number.saturating_sub(1) > kept && left.sequence >= kept;
+        (later && missing).then(|| Note::JournalLater {
+            journal: self.storage.journal_path().display().to_string(),
+            kept,
+            later: left.sequence,
+        })
+    }
+
+    /// The sign that `newest`, the last segment of the journal that reads as
+    /// `contents`, gives where it follows an earlier save than `base`, the
+    /// checkpoint that the directory is.
+    ///
+    /// That is what a save that stopped before it started the next segment
+    /// leaves, where the segments follow the directory's parent and end at the
+    /// directory's sequence, and the journal's directory did not change after
+    /// the save. It shows nothing beside a record that follows the directory,
+    /// since the load that began the segment of that record noted it.
+    fn sign_of_an_earlier_save(
+        &self,
+        contents: &JournalContents<'_>,
+        newest: &SegmentBytes<'_>,
+        base: &SegmentBase,
+    ) -> Option<Note> {
+        if contents.cut.is_some() {
+            return None;
+        }
+        let left = read_segment_header(newest.bytes, newest.file).ok()?.base;
+        let earlier = (left.sequence, left.generation) <= (base.sequence, base.generation)
+            && contents.kept_through == base.sequence
+            && !self.repair_stopped()
+            && !self.a_save_left(contents, base);
+        let journal = || self.storage.journal_path().display().to_string();
+        earlier.then(|| Note::JournalEarlier(journal()))
+    }
+
+    /// Whether the stale segments of `contents` are what a save leaves that
+    /// stopped or failed before it deleted them, being segments that follow
+    /// the directory's parent and end at the directory's sequence, where that
+    /// save or a load began the next segment, or the journal's directory did
+    /// not change after the save, or a repair that stopped names the
+    /// directory. `base` is the checkpoint that the directory is.
+    fn a_save_left(&self, contents: &JournalContents<'_>, base: &SegmentBase) -> bool {
+        let segments = &contents.segments;
+        contents.stale_end == Some(base.sequence)
+            && segments
+                .iter()
+                .all(|s| !s.goes_aside() || s.snapshot == base.parent)
+            && (contents.torn_creation.is_some()
+                || segments.iter().any(|s| !s.stale)
+                || !self.storage.journal_changed_since_save()
+                || self.repair_stopped())
+    }
+
+    /// Whether a repair that stopped before it finished names the checkpoint
+    /// that the directory is.
+    fn repair_stopped(&self) -> bool {
+        repair::unfinished(&*self.storage.journal_dir())
+            .iter()
+            .any(|(_, snapshot)| *snapshot == self.snapshot)
+    }
+
     /// Replay the journal of segments beside a 5.x directory onto the
     /// checkpoint `index` holds, then carry the journal on, or hand the
     /// collection back read only where the medium refuses the first write.
@@ -4456,9 +4633,11 @@ impl Opened<'_> {
     /// one at the values it names, a withdrawn one as the live collection
     /// left it. Then the writer resumes, its first write deciding whether
     /// the load may write: it cuts a torn tail and completes a roll a crash
-    /// interrupted. Stale segments and a covered journal of format version 1
-    /// are deleted. A journal that held an abort is checkpointed before it
-    /// takes another record.
+    /// interrupted. Stale segments, and a journal of format version 1 with no
+    /// record above the directory's, go into the journal's quarantine, and one
+    /// that ends at its header is deleted, by [`Collection::end_load`] where
+    /// the reading passed it over. A journal that held an abort is
+    /// checkpointed before it takes another record.
     ///
     /// A repair reads the journal for a repair, which cuts at the first call
     /// any break of the journal's history touches and sets aside whole a
@@ -4467,10 +4646,12 @@ impl Opened<'_> {
     /// checkpoint again and replaying the calls before it. What it sets
     /// aside is copied into the quarantine, which is its first write, then
     /// the journal is cut where it cuts and the stale segments set aside go,
-    /// the writer resumes on the journal as it now is, and a checkpoint seals
-    /// it, which the other stale segments go with. A repair that finds an unfinished one naming the directory's
+    /// the writer resumes on the journal as it now is, the other stale
+    /// segments go into a folder of their own, and a checkpoint seals the
+    /// repair. A repair that finds an unfinished one naming the directory's
     /// own snapshot takes the checkpoint that one did not, and every marker
-    /// goes once the checkpoint has landed.
+    /// goes once the checkpoint has landed. A load notes each repair it finds
+    /// unfinished; see [`repair::notes_of`].
     fn replay_segments(
         self,
         index: Collection,
@@ -4510,6 +4691,9 @@ impl Opened<'_> {
         };
         let dir = storage.journal_dir();
         let (numbers, files, bytes) = read_segment_files(&*dir)?;
+        if numbers.is_empty() {
+            self.refuse_lost_segments(&*dir, &mut recovery)?;
+        }
         let segments = segment_bytes(&numbers, &files, &bytes);
         let contents = if self.repairing {
             read_segments_for_repair(&segments, &expected, &journal_name)?
@@ -4542,6 +4726,20 @@ impl Opened<'_> {
             }
         }
         self.journal_record_names_the_directory()?;
+        let a_save_left = self.a_save_left(&contents, &base);
+        // A journal of format version 1 beside this one goes once the journal
+        // is carried on, where it holds no record above the directory's. The
+        // load notes it, and any other, as left where it is, and an upgrade
+        // that stopped, which leaves one that ends at the directory's
+        // sequence, gives no note.
+        let legacy = legacy_beside(storage, self.directory_id, self.record.sequence);
+        if match legacy {
+            LegacyJournal::Within(last) => last < self.record.sequence,
+            other => other == LegacyJournal::Other,
+        } {
+            let legacy = storage.legacy_journal_path().display().to_string();
+            recovery.notes.push(Note::LegacyJournalLeft(legacy));
+        }
 
         // `apply` refuses to run with a sink attached, which is why the sink
         // goes on after this loop and not before it.
@@ -4552,7 +4750,12 @@ impl Opened<'_> {
             let start = contents.calls[contents.calls.partition_point(|&c| c <= place) - 1];
             let made = unapplied.cut_before(&contents.records, start, place, &numbers);
             if !self.repairing {
-                return Err(Error::repairable(unapplied.error, made.sequence, made.at));
+                return Err(Error::repairable(
+                    unapplied.error,
+                    made.sequence.saturating_sub(1),
+                    made.sequence,
+                    made.at,
+                ));
             }
             cut = Some(made);
             kept = start;
@@ -4585,18 +4788,21 @@ impl Opened<'_> {
         recovery.segments = numbers.len();
         let mut reached = contents.next_sequence.saturating_sub(1);
 
+        // A repair leaves the segment that the reading passed over, which
+        // goes at the end of the load as at any other.
+        let held = numbers.len() - usize::from(contents.passed_over.is_some());
         let plan = if self.repairing {
             repair::plan_segments(
                 cut.as_ref(),
                 &contents.stale_set_aside,
                 &repair::JournalFiles {
-                    numbers: &numbers,
-                    files: &files,
-                    bytes: &bytes,
+                    numbers: &numbers[..held],
+                    files: &files[..held],
+                    bytes: &bytes[..held],
                 },
                 self.snapshot,
                 self.record.sequence,
-                reached,
+                contents.kept_through,
             )
         } else {
             None
@@ -4608,11 +4814,20 @@ impl Opened<'_> {
             }
             reached = plan.kept_through;
         }
-        let unfinished = if self.repairing {
-            repair::unfinished(&*dir)
-        } else {
-            Vec::new()
-        };
+        // Ahead of every other note, so that the warning of a later save is
+        // the first of the journal's.
+        let sign = self
+            .sign_of_a_later_save(&contents, &segments, &base, reached)
+            .or_else(|| self.sign_of_a_loss(&contents, &segments, &base));
+        recovery.notes.splice(..0, sign);
+        let stopped = repair::unfinished(&*dir);
+        recovery.notes.extend(repair::notes_of(
+            &*dir,
+            &stopped,
+            &[self.snapshot, identity.parent],
+            self.repairing,
+        ));
+        let unfinished = if self.repairing { stopped } else { Vec::new() };
 
         if let Some(cause) = self.read_only_cause_of(&index, &file_name_of(journal)) {
             recovery.repair = plan.as_ref().map(|plan| plan.report(None));
@@ -4645,7 +4860,7 @@ impl Opened<'_> {
                 return Ok(read_only(index, self.path, cause, reached, recovery));
             }
         }
-        // The stale segments this load deletes and the records it takes rest
+        // The stale segments this load moves and the records it takes rest
         // on the directory it read, which a save in an earlier process may
         // have moved into place without its sync landing, so the directory
         // is made durable before the journal changes. A medium that refuses
@@ -4678,7 +4893,7 @@ impl Opened<'_> {
                 };
                 zeusdb_vector_core::kill_at(zeusdb_vector_core::KillPoint::RepairAfterQuarantine);
                 if let Some(cut) = &cut {
-                    repair::cut_segments(&*dir, &numbers, cut.segment, cut.at)
+                    repair::cut_segments(&*dir, &numbers[..held], cut.segment, cut.at)
                         .map_err(io("cut"))?;
                 }
                 repair::remove_stale(&*dir, &plan.stale).map_err(io("set aside"))?;
@@ -4706,23 +4921,32 @@ impl Opened<'_> {
             Err(failure) => return Err(failure.error),
         };
         let mut sink = JournalSink::from_writer(writer, self.durability, self.lock.guard)?;
-        if !repaired {
-            sink.remove_stale()?;
-            crate::journal::remove_covered_legacy(
-                storage,
-                self.directory_id,
-                self.record.sequence,
-            )?;
+        if let Some(folder) = sink.set_stale_aside()? {
+            if !a_save_left {
+                let notes = &mut recovery.notes;
+                notes.retain(|note| !matches!(note, Note::JournalEarlier(_)));
+                let last = contents.segments.iter().rev().find(|s| s.goes_aside());
+                notes.push(Note::SegmentsAside {
+                    journal: journal_name,
+                    folder: storage.journal_dir().quarantine().locate(&folder),
+                    snapshot: last.map_or(0, |segment| segment.snapshot),
+                });
+            }
+        }
+        match legacy {
+            LegacyJournal::Empty => crate::journal::remove_empty_legacy(storage)?,
+            LegacyJournal::Within(_) => recovery.set_legacy_aside(storage)?,
+            LegacyJournal::Nothing | LegacyJournal::Other => {}
         }
         index.attach_sink(Box::new(sink));
         // The fault a failed commit left lived in memory alone, so a process
         // restarted after one would take writes on top of whatever the
         // failed sync lost. A checkpoint writes the collection from memory
         // and rolls past the abort first. One checkpoint serves a repair and
-        // an abort together, and its roll deletes every segment the journal
-        // held, the stale ones among them.
+        // an abort together, and its roll deletes every segment the load
+        // replayed.
         if repaired || contents.aborts > 0 {
-            index.checkpoint()?;
+            index.checkpoint_as(CheckpointKind::Load)?;
             recovery.checkpoint_taken = Some(if repaired {
                 CheckpointTaken::Repair
             } else {
@@ -4731,11 +4955,6 @@ impl Opened<'_> {
         }
         if repaired {
             zeusdb_vector_core::kill_at(zeusdb_vector_core::KillPoint::RepairAfterCheckpoint);
-            crate::journal::remove_covered_legacy(
-                storage,
-                self.directory_id,
-                index.journal_sequence(),
-            )?;
         }
         sealed.extend(unfinished.into_iter().map(|(folder, _)| folder));
         repair::seal(&*storage.journal_dir(), &sealed)?;
@@ -4755,7 +4974,14 @@ impl Opened<'_> {
     /// A crash before the commit leaves the old directory and its file, which
     /// the next load replays and upgrades again. A crash after it leaves a
     /// 5.0.0 directory holding every record of the file, which the next load
-    /// deletes.
+    /// moves into the quarantine of the journal.
+    ///
+    /// The upgrade writes its first segment once its directory is in place, so
+    /// a journal's directory that holds a segment beside this one belongs to
+    /// another directory that was at the path. The upgrade would empty it, so a
+    /// load that can write is refused before it changes either journal. A load
+    /// that opens the directory read only leaves that journal unread and notes
+    /// it.
     ///
     /// A repair cuts a corrupt middle at the damaged record, since version 1
     /// frames no call, and cuts the same way at a record that would not
@@ -4804,6 +5030,7 @@ impl Opened<'_> {
                             file: named,
                             detail,
                         },
+                        checkpoint,
                         first,
                         0,
                     ));
@@ -4875,6 +5102,7 @@ impl Opened<'_> {
             if !self.repairing {
                 return Err(Error::repairable(
                     unapplied.error,
+                    record.sequence.saturating_sub(1),
                     record.sequence,
                     record.offset,
                 ));
@@ -4930,7 +5158,8 @@ impl Opened<'_> {
     /// The end of a replay of a journal of format version 1, from the
     /// collection the replay built, the repair's plan where there is one and
     /// the last sequence kept: open read only where a cause allows no write,
-    /// or set aside what the plan names, cut the file, and upgrade.
+    /// refuse the load where the upgrade would empty a journal of segments, or
+    /// set aside what the plan names, cut the file, and upgrade.
     fn finish_legacy(
         self,
         index: Collection,
@@ -4941,11 +5170,22 @@ impl Opened<'_> {
     ) -> Result<(Collection, Recovery), Error> {
         let storage = self.storage;
         let wal = storage.legacy_journal_path();
-        let unfinished = if self.repairing {
-            repair::unfinished(&*storage.journal_dir())
-        } else {
-            Vec::new()
-        };
+        let journal = storage.journal_dir();
+        let stopped = repair::unfinished(&*journal);
+        recovery.notes.extend(repair::notes_of(
+            &*journal,
+            &stopped,
+            &[self.snapshot],
+            self.repairing,
+        ));
+        let unfinished = if self.repairing { stopped } else { Vec::new() };
+        // A journal's directory that cannot be listed refuses no load that
+        // opens read only, since that load does not read it.
+        let beside = holds_a_segment(storage);
+        if matches!(beside, Ok(true)) {
+            let journal = storage.journal_path().display().to_string();
+            recovery.notes.push(Note::SegmentsBeside(journal));
+        }
 
         // The upgrade below is a save, and a save records the generation after
         // the directory's. A directory at the largest generation opens read only
@@ -4986,6 +5226,22 @@ impl Opened<'_> {
             recovery.repair = plan.as_ref().map(|plan| plan.report(None));
             let cause = ReadOnlyCause::SpaceName(name);
             return Ok(read_only(index, self.path, cause, reached, recovery));
+        }
+        if beside? {
+            // The load is refused where the upgrade's first write would go
+            // ahead, and opens read only where the medium refuses that write.
+            if let Err(error) = storage.probe_writable() {
+                if refuses_writes(&error) {
+                    recovery.repair = plan.as_ref().map(|plan| plan.report(None));
+                    let cause = ReadOnlyCause::Medium(error.to_string());
+                    return Ok(read_only(index, self.path, cause, reached, recovery));
+                }
+            }
+            return Err(Error::UpgradeBesideJournal {
+                directory: self.path.to_string(),
+                version: recovery.format_version,
+                journal: storage.journal_path().display().to_string(),
+            });
         }
         zeusdb_vector_core::kill_at(zeusdb_vector_core::KillPoint::UpgradeAfterReplay);
         let mut sealed: Vec<String> = Vec::new();
@@ -5049,14 +5305,32 @@ impl Opened<'_> {
         )?;
         index.attach_sink(Box::new(sink));
         index.upgrade_checkpoint(self.path)?;
-        match storage.remove_legacy_journal() {
-            Ok(()) => crate::journal::sync_in_place(storage)?,
-            Err(error) => warn!(target: LOG_TARGET, operation = "upgrade_old_journal_kept",
-                journal = file,
-                error = %error,
-                "The directory was upgraded and its journal of format version 1 could not be \
-                 deleted; the directory holds every record in it, and the next load deletes it"
-            ),
+        // The upgrade deletes a journal it replayed every record of. One with a
+        // record that it skipped, being at or below the sequence the directory
+        // had, goes into the quarantine. A save that stopped before it emptied
+        // the journal leaves one that reaches that sequence.
+        if recovery.skipped > 0 {
+            if let LegacyJournal::Within(last) =
+                legacy_beside(storage, self.directory_id, self.record.sequence)
+            {
+                if last < self.record.sequence {
+                    recovery
+                        .notes
+                        .push(Note::LegacyJournalLeft(file.to_string()));
+                }
+            }
+            recovery.set_legacy_aside(storage)?;
+        } else {
+            match storage.remove_legacy_journal() {
+                Ok(()) => crate::journal::sync_in_place(storage)?,
+                Err(error) => warn!(target: LOG_TARGET, operation = "upgrade_old_journal_kept",
+                    journal = file,
+                    error = %error,
+                    "The directory was upgraded and its journal of format version 1 could not be \
+                     deleted; the directory holds every record in it, and the next load tries \
+                     again"
+                ),
+            }
         }
         zeusdb_vector_core::kill_at(zeusdb_vector_core::KillPoint::UpgradeAfterOldRemoved);
         recovery.upgraded_from = Some(recovery.format_version.clone());
@@ -5129,7 +5403,7 @@ fn repairable_segments(
         }
     }
     match &contents.cut {
-        Some(cut) => Error::repairable(refusal, cut.sequence, cut.at),
+        Some(cut) => Error::repairable(refusal, contents.kept_through, cut.sequence, cut.at),
         None => refusal,
     }
 }

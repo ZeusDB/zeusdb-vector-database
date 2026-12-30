@@ -48,6 +48,8 @@ use zeusdb_vector_core::{
 use zeusdb_vector_sparse::{SparseConfig, Unlink, Weighting};
 use zeusdb_vector_text::SimpleTokenizer;
 
+use super::insert::{CloseUpPoint, CLOSE_UP_HOOK};
+use super::journal_support::LoweredPayload;
 use super::{
     Collection, Declaration, Int8Scale, OperationSink, ParsedRecord, SparseHalf, StorageMode,
 };
@@ -2876,6 +2878,87 @@ fn a_replay_closes_up_at_the_points_the_live_collection_did() {
     }
     let probe = Probe::new(&mut Rng(0x3483_aad2), &bm25, false);
     assert_eq!(pages(&replayed, &probe), pages(&live, &probe));
+}
+
+/// An overwrite whose removal would pass the ceiling on a record goes in by
+/// parts, each with a removal of its own, and a replay closes up at the
+/// removal of the same part as the live call. A removal leaves 4,000 holes,
+/// and the call then replaces 150 records in three parts of fifty, so the
+/// removal of the second part passes the bound, after the first part's
+/// records are in. The replay holds every record at the position the live
+/// collection holds it at, answers the same pages and writes the same
+/// artefacts.
+#[test]
+fn a_replay_of_an_overwrite_in_parts_closes_up_at_the_part_the_live_call_did() {
+    let temp = TempDir::new();
+    let checkpoint = temp.at("checkpoint");
+    let bm25 = Weighting::Bm25 { k1: 1.2, b: 0.75 };
+    let live = many(5_000, Unlink::Strand, bm25);
+    live.save(checkpoint.to_str().unwrap()).unwrap();
+    let recording = Recording::default();
+    assert!(live.attach_sink(Box::new(recording.clone())).is_none());
+    remove_batch(&live, 0..4_000);
+    let handed_over = Arc::new(Mutex::new(Vec::new()));
+    let (seen, records) = (handed_over.clone(), recording.clone());
+    CLOSE_UP_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |point| {
+            if point == CloseUpPoint::Swapped {
+                seen.lock().unwrap().push(records.len());
+            }
+        }));
+    });
+    let replacing = |i| {
+        let mut record = numbered(i);
+        record.vector[0] += 0.125;
+        record
+    };
+    let added = {
+        // The removal of fifty ids takes 454 bytes and the one of fifty-one 463.
+        let _lowered = LoweredPayload::to(460);
+        live.add_records((4_000..4_150).map(replacing).collect(), vec![], true)
+    };
+    CLOSE_UP_HOOK.with(|hook| *hook.borrow_mut() = None);
+    assert_eq!(added.total_errors, 0, "{:?}", added.errors);
+    assert!(live.detach_sink().is_some());
+    let records = recording.0.lock().unwrap().clone();
+    let removals: Vec<usize> = (0..records.len())
+        .filter(|&at| records[at].0 == OperationKind::Remove)
+        .collect();
+    assert_eq!(removals, [0, 1, 52, 103]);
+    assert_eq!(
+        *handed_over.lock().unwrap(),
+        [103],
+        "the live call closes up once it has handed the second part over"
+    );
+    assert_eq!(reach_and_held(&live), (1_050, 1_000));
+
+    let replayed = Collection::load(checkpoint.to_str().unwrap()).unwrap();
+    let start = close_ups();
+    for (at, (kind, payload)) in records.iter().enumerate() {
+        let record = JournalRecord {
+            sequence: at as u64 + 1,
+            kind: *kind,
+            offset: 0,
+            payload,
+        };
+        let operation = Operation::decode(&record, DIM, "recorded").unwrap();
+        replayed.apply(operation).unwrap();
+        assert_eq!(close_ups() - start, usize::from(at >= 52), "record {at}");
+    }
+    assert_eq!(reach_and_held(&replayed), (1_050, 1_000));
+    assert!(replayed.positions_agree());
+    assert_eq!(replayed.internal_ids(), live.internal_ids());
+    for (_, name) in live.internal_ids() {
+        let replayed_at = replayed.ids().slot_of(&name);
+        let live_at = live.ids().slot_of(&name);
+        assert_eq!(replayed_at, live_at, "{name}");
+    }
+    let probe = Probe::new(&mut Rng(0x38c1_6b05), &bm25, false);
+    assert_eq!(pages(&replayed, &probe), pages(&live, &probe));
+    let (a, b) = (temp.at("live"), temp.at("replayed"));
+    live.save(a.to_str().unwrap()).unwrap();
+    replayed.save(b.to_str().unwrap()).unwrap();
+    assert!(saved_files(&a) == saved_files(&b), "the saves differ");
 }
 
 /// A recovery replays a journal onto a checkpoint that loads with no hole,

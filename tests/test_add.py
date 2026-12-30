@@ -6,6 +6,7 @@ import datetime
 import decimal
 import fractions
 import gc
+import inspect
 import math
 import numbers
 import warnings
@@ -793,13 +794,32 @@ def test_an_input_of_no_format_raises_type_error(data, type_name):
     assert len(index) == 0
 
 
+def test_a_flat_list_of_numbers_is_refused_with_how_to_give_one_vector():
+    """A list of numbers is one vector, which add() takes in a list of its
+    own, so the refusal says so."""
+    index = VectorDatabase().create("hnsw", dim=4)
+    for vector, type_name in (
+        ([0.1, 0.2, 0.3, 0.4], "float"),
+        ([1, 2, 3, 4], "int"),
+        (list(np.array([0.1, 0.2, 0.3, 0.4], dtype=np.float32)), "float32"),
+    ):
+        with pytest.raises(TypeError) as raised:
+            index.add(vector)
+        assert str(raised.value) == (
+            "add() takes a list whose items are record dicts or vectors, and item 0 is "
+            f"{type_name}. To add one vector, put it in a list of its own."
+        )
+        assert index.add([vector]).total_inserted == 1
+
+
 def test_a_list_holding_an_item_that_is_no_record_raises_type_error():
-    """A list of numbers is not a list of records or of vectors, and nothing in
-    it is parsed, so no record takes a generated id."""
+    """A list holding an item that is neither a record nor a vector is refused
+    whole, and nothing in it is parsed, so no record takes a generated id."""
     index = VectorDatabase().create("hnsw", dim=4)
     for data, position, type_name in (
-        ([0.1, 0.2, 0.3, 0.4], 0, "float"),
+        (["a", "b"], 0, "str"),
         ([[0.1, 0.2, 0.3, 0.4], None], 1, "NoneType"),
+        ([[0.1, 0.2, 0.3, 0.4], 0.5], 1, "float"),
         ([{"id": "a", "values": [0.1, 0.2, 0.3, 0.4]}, "text"], 1, "str"),
     ):
         with pytest.raises(TypeError) as raised:
@@ -812,12 +832,23 @@ def test_a_list_holding_an_item_that_is_no_record_raises_type_error():
     assert index.add([[0.1, 0.2, 0.3, 0.4]]).ids == ["vec_1"]
 
 
-def test_a_batch_dict_with_no_vectors_raises_value_error():
+@pytest.mark.parametrize("data", [
+    {"ids": ["a", "b"], "metadatas": [{}, {}]},
+    {"ids": ["a"], "vector": [0.1, 0.2, 0.3, 0.4]},
+    {"id": "a", "metadata": {"k": 1}},
+    {"text": "a cat"},
+    {},
+], ids=["batch", "batch-with-vector", "record", "record-without-id", "empty"])
+def test_a_dict_with_no_vectors_raises_value_error_naming_the_keys_of_both_forms(data):
+    """A dict that holds no vector is refused whole. The error names the keys
+    a record and a batch hold their vectors under, since a dict without one
+    can be meant as either."""
     index = VectorDatabase().create("hnsw", dim=4)
     with pytest.raises(ValueError) as raised:
-        index.add({"ids": ["a", "b"], "metadatas": [{}, {}]})
+        index.add(data)
     assert str(raised.value) == (
-        "Missing vector data. Expected one of: 'vectors', 'embeddings', or 'values' key"
+        "Missing vector data. A record holds its vector under 'vector' or 'values', and a "
+        "batch holds its vectors under 'vectors', 'embeddings' or 'values'."
     )
     assert len(index) == 0
 
@@ -847,6 +878,29 @@ def test_a_batch_vector_field_of_the_wrong_type_raises():
     with pytest.raises(ValueError, match="^values field must be a list in batch format$"):
         index.add({"ids": ["a"], "values": ([0.1, 0.2],)})
     assert len(index) == 0
+
+
+@pytest.mark.parametrize("field", ["vectors", "embeddings"])
+@pytest.mark.parametrize("array, given", [
+    (np.ones((3, 2), dtype=np.float16), "2 dimensions and dtype float16"),
+    (np.ones((3, 2), dtype=np.int64), "2 dimensions and dtype int64"),
+    (np.ones((3, 2), dtype=object), "2 dimensions and dtype object"),
+    (np.ones(6, dtype=np.float32), "1 dimension and dtype float32"),
+    (np.ones((1, 3, 2), dtype=np.float64), "3 dimensions and dtype float64"),
+], ids=["float16", "int64", "object", "one-dimension", "three-dimensions"])
+def test_a_batch_array_that_add_does_not_read_is_named_by_its_dtype(field, array, given):
+    """An array under `vectors` or `embeddings` that is not a two dimensional
+    one of float32 or float64 raises TypeError naming its dimensions, its
+    dtype and what the field takes, and the array converted to that goes
+    in."""
+    index = VectorDatabase().create("hnsw", dim=2, space="l2", expected_size=10)
+    with pytest.raises(TypeError) as raised:
+        index.add({field: array})
+    assert str(raised.value) == (
+        f"add expected '{field}' to be a list of vectors or a two dimensional array of "
+        f"float32 or float64, got an array of {given}")
+    assert len(index) == 0
+    assert index.add({field: array.astype(np.float32).reshape(3, 2)}).total_inserted == 3
 
 
 # ------------------------------------------------------------
@@ -1817,3 +1871,325 @@ def test_add_names_a_value_past_the_float32_range_as_given_in_an_array_that_is_n
         "(must be finite)",
     ], added.errors
     assert len(index) == 0
+
+
+# ------------------------------------------------------------
+# A key that add() does not read
+# ------------------------------------------------------------
+KEY_VECTOR = [0.1, 0.2]
+OTHER_VECTOR = [0.5, 0.25]
+
+
+def unread(keys, of, under="it"):
+    """The warning add() gives where the dicts of a call hold `keys`, written
+    as the warning lists them, that it does not read."""
+    fields, metadata = {
+        "record": ("'id', one of 'vector' and 'values', 'metadata', 'sparse' and 'text'",
+                   "metadata"),
+        "batch": ("'ids', one of 'vectors', 'embeddings' and 'values', one of 'metadatas' and "
+                  "'metadata', 'sparse' and 'texts'", "metadatas"),
+    }[of]
+    return (f"add() does not read the {keys} of a {of}, so nothing under {under} is stored. The "
+            f"keys of a {of} are {fields}. Use one of these names, or put the data in "
+            f"'{metadata}'.")
+
+
+def add_and_catch(index, data):
+    """What add() returns for `data`, and the words of each warning it gives,
+    each a UserWarning at the line of the call."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        line = inspect.currentframe().f_lineno + 1
+        added = index.add(data)
+    assert {(w.category, w.filename, w.lineno) for w in caught} <= {(UserWarning, __file__, line)}
+    return added, [str(w.message) for w in caught]
+
+
+@pytest.mark.parametrize("data, words, stored", [
+    ({"id": "a", "vector": KEY_VECTOR, "metadata": {"k": 1}, "title": "x"},
+     unread("key 'title'", "record"), [("a", KEY_VECTOR, {"k": 1})]),
+    ({"id": "a", "values": KEY_VECTOR, "metadatas": {"k": 1}},
+     unread("key 'metadatas'", "record"), [("a", KEY_VECTOR, {})]),
+    ({"vector": KEY_VECTOR, "title": None},
+     unread("key 'title'", "record"), [("vec_1", KEY_VECTOR, {})]),
+    ([{"id": "a", "vector": KEY_VECTOR, "title": "x"},
+      {"id": "b", "vector": OTHER_VECTOR, "metadata": {"k": 1}},
+      [0.3, 0.4],
+      {"id": "c", "vector": OTHER_VECTOR, "author": "y", "title": "z"}],
+     unread("keys 'author' and 'title'", "record", "them"),
+     [("a", KEY_VECTOR, {}), ("b", OTHER_VECTOR, {"k": 1}), ("vec_1", [0.3, 0.4], {}),
+      ("c", OTHER_VECTOR, {})]),
+    ({"ids": ["a", "b"], "vectors": [KEY_VECTOR, OTHER_VECTOR], "documents": ["x", "y"]},
+     unread("key 'documents'", "batch"), [("a", KEY_VECTOR, {}), ("b", OTHER_VECTOR, {})]),
+    ({"ids": ["a"], "embeddings": np.array([KEY_VECTOR], dtype=np.float32), "documents": ["x"]},
+     unread("key 'documents'", "batch"), [("a", KEY_VECTOR, {})]),
+    ({"id": ["a"], "vectors": [KEY_VECTOR], "text": ["x"]},
+     unread("keys 'id' and 'text'", "batch", "them"), [("vec_1", KEY_VECTOR, {})]),
+], ids=["a-record", "the-spelling-of-a-batch", "a-record-with-no-id", "a-list", "a-batch-of-lists",
+        "a-batch-with-an-array", "the-spelling-of-a-record"])
+def test_add_warns_once_of_the_keys_it_does_not_read_and_stores_the_records(data, words, stored):
+    """A call whose dicts hold keys that add() does not read gives one
+    UserWarning, at the line of the call, that names each of them once, in
+    order, and stores the records as it does without them."""
+    index = VectorDatabase().create("hnsw", dim=2, space="l2", expected_size=10)
+    added, warned = add_and_catch(index, data)
+    assert warned == [words]
+    assert (added.ids, added.errors) == ([record_id for record_id, _, _ in stored], [])
+    records = {record["id"]: record for record in index.get_records(added.ids)}
+    for record_id, vector, metadata in stored:
+        assert records[record_id]["vector"] == [np.float32(value) for value in vector]
+        assert records[record_id]["metadata"] == metadata
+
+
+@pytest.mark.parametrize("data, words, vector, metadata", [
+    ({"id": "a", "values": KEY_VECTOR, "vector": OTHER_VECTOR},
+     unread("key 'vector'", "record"), KEY_VECTOR, {}),
+    ([{"id": "a", "values": OTHER_VECTOR, "vector": KEY_VECTOR}],
+     unread("key 'values'", "record"), KEY_VECTOR, {}),
+    ({"ids": ["a"], "values": [OTHER_VECTOR], "embeddings": [OTHER_VECTOR],
+      "vectors": [KEY_VECTOR]},
+     unread("keys 'embeddings' and 'values'", "batch", "them"), KEY_VECTOR, {}),
+    ({"ids": ["a"], "vectors": [KEY_VECTOR], "metadata": [{"k": 1}], "metadatas": [{"k": 2}]},
+     unread("key 'metadata'", "batch"), KEY_VECTOR, {"k": 2}),
+], ids=["a-record", "a-list", "the-vectors-of-a-batch", "the-metadata-of-a-batch"])
+def test_a_second_spelling_beside_the_one_add_reads_is_a_key_it_does_not_read(data, words, vector,
+                                                                             metadata):
+    """Where a dict holds two spellings of one field, add() reads one of them
+    and names the other in its warning."""
+    index = VectorDatabase().create("hnsw", dim=2, space="l2", expected_size=10)
+    added, warned = add_and_catch(index, data)
+    assert warned == [words]
+    assert added.ids == ["a"]
+    [record] = index.get_records(["a"])
+    assert record["vector"] == [np.float32(value) for value in vector]
+    assert record["metadata"] == metadata
+
+
+def test_the_warning_of_unread_keys_names_five_and_counts_the_others():
+    """The warning lists the first five keys in order whatever the order the
+    dicts hold them in, and says how many more there are."""
+    index = VectorDatabase().create("hnsw", dim=2, expected_size=10)
+    records = [{"id": str(i), "vector": KEY_VECTOR, f"key_{9 - i}": i, "key_1": 0}
+               for i in range(9)]
+    added, warned = add_and_catch(index, records)
+    assert added.total_inserted == 9
+    assert warned == [unread("keys 'key_1', 'key_2', 'key_3', 'key_4', 'key_5' and 4 more",
+                             "record", "them")]
+
+
+def test_the_warning_of_unread_keys_writes_a_key_as_python_does():
+    """A key that is not a str is one that add() does not read, and a key of
+    any kind is written as repr() writes it, or by its type where repr()
+    raises."""
+    class Silent:
+        def __repr__(self):
+            raise RuntimeError("no words")
+
+    index = VectorDatabase().create("hnsw", dim=2, expected_size=20)
+    for key, written in ((5, "5"), (None, "None"), (b"id", "b'id'"), (("a", 1), "('a', 1)"),
+                         ("", "''"), ("it's", '"it\'s"'), ("a\0b", "'a\\x00b'"),
+                         ("\ud800", "'\\ud800'"), ("ID", "'ID'"), (Silent(), "of type Silent")):
+        added, warned = add_and_catch(index, {"id": "a", "vector": KEY_VECTOR, key: 1})
+        assert added.is_success(), written
+        assert warned == [unread(f"key {written}", "record")]
+
+
+def test_a_dict_of_another_class_is_read_by_the_keys_it_stores():
+    """A subclass of dict is read as a dict is, so its unread keys are named,
+    and no key that it does not store is."""
+    class Missing(dict):
+        def __missing__(self, key):
+            return 1
+
+        def keys(self):
+            return ["title"]
+
+    index = VectorDatabase().create("hnsw", dim=2, expected_size=10)
+    for kind in (Missing, collections.OrderedDict,
+                 lambda items: collections.defaultdict(list, items)):
+        held = kind({"id": "a", "vector": KEY_VECTOR})
+        assert add_and_catch(index, held)[1] == []
+        held["note"] = "x"
+        for data in (held, [held]):
+            added, warned = add_and_catch(index, data)
+            assert added.ids == ["a"]
+            assert warned == [unread("key 'note'", "record")]
+
+
+def test_a_warning_of_unread_keys_turned_into_an_error_leaves_nothing_stored():
+    """Where warnings are errors, add() raises the warning before it reads a
+    text, takes a generated id or stores a record, so nothing of the call is
+    left half done."""
+    texts = []
+
+    def tokenizer(text):
+        texts.append(text)
+        return text.split()
+
+    index = VectorDatabase().create("hnsw", dim=2, expected_size=10,
+                                    sparse={"tokenizer": tokenizer})
+    data = {"vectors": [KEY_VECTOR, OTHER_VECTOR], "texts": ["one", "two"], "documents": [1, 2]}
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with pytest.raises(UserWarning) as raised:
+            index.add(data)
+    assert str(raised.value) == unread("key 'documents'", "batch")
+    assert (len(index), texts) == (0, [])
+    del data["documents"]
+    assert index.add(data).ids == ["vec_1", "vec_2"]
+    assert texts == ["one", "two"]
+
+
+def test_unread_keys_are_named_beside_the_errors_of_the_records():
+    """A record that add() refuses is counted as it is without the key, and
+    the warning names the key of a refused record too."""
+    index = VectorDatabase().create("hnsw", dim=2, expected_size=10)
+    added, warned = add_and_catch(index, [{"id": "a", "vector": [0.1], "title": 1},
+                                          {"id": "b", "vectors": [KEY_VECTOR]},
+                                          {"id": "c", "vector": KEY_VECTOR}])
+    assert added.ids == ["c"]
+    assert added.errors == ["Vector a: Vector dimension mismatch: expected 2, got 1",
+                            "Vector b: Missing 'vector' or 'values' key in item"]
+    assert warned == [unread("keys 'title' and 'vectors'", "record", "them")]
+
+
+def test_a_call_that_raises_or_reads_every_key_gives_no_warning():
+    """add() names unread keys only where the call returns, and gives no
+    warning where it reads every key."""
+    index = VectorDatabase().create("hnsw", dim=2, expected_size=10, sparse={"tokenizer": "simple"})
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        for data, refused in (
+            ({"ids": ["a"], "title": 1}, ValueError),
+            ({"ids": ["a", "b"], "vectors": [KEY_VECTOR], "title": 1}, ValueError),
+            ({"ids": ("a",), "vectors": [KEY_VECTOR], "title": 1}, TypeError),
+            ([{"id": "a", "vector": KEY_VECTOR, "title": 1}, 5], TypeError),
+        ):
+            with pytest.raises(refused):
+                index.add(data)
+        assert len(index) == 0
+        for data in (
+            {"id": "a", "vector": KEY_VECTOR, "metadata": {"k": 1}, "sparse": None, "text": "x"},
+            {"id": "b", "values": KEY_VECTOR},
+            [{"id": "c", "values": KEY_VECTOR, "text": "x"}, {"vector": KEY_VECTOR}, KEY_VECTOR],
+            {"ids": ["d"], "vectors": [KEY_VECTOR], "metadatas": [{"k": 1}], "sparse": [None],
+             "texts": ["x"]},
+            {"embeddings": np.array([KEY_VECTOR]), "metadata": [{"k": 1}]},
+            {"values": [KEY_VECTOR]},
+            np.array([KEY_VECTOR]),
+        ):
+            assert index.add(data).is_success(), data
+    assert [str(w.message) for w in caught] == []
+    assert add_and_catch(index, {"id": "a", "vector": KEY_VECTOR, "title": 1})[1] == [
+        unread("key 'title'", "record")]
+
+
+# ------------------------------------------------------------
+# An array of rows that add() does not read
+# ------------------------------------------------------------
+def rows_refused(array):
+    """The error add() leaves for `array`, given by itself, where it does not
+    read it."""
+    return (f"Single vector error: TypeError: the array has {array.ndim} dimensions and dtype "
+            f"{array.dtype}, and add() reads a two dimensional array of float32 or float64, so "
+            f"convert it to one.")
+
+
+@pytest.mark.parametrize("array", [
+    np.ones((3, 2), dtype=np.int64), np.ones((3, 2), dtype=np.uint8),
+    np.ones((3, 2), dtype=np.float16), np.ones((1, 2), dtype=np.int32),
+    np.ones((3, 2), dtype=bool), np.ones((3, 2), dtype=np.complex64),
+    np.ones((3, 2), dtype=object), np.ones((3, 2), dtype=">i4"),
+    np.ones((2, 3, 2), dtype=np.float32), np.ones((2, 3, 2), dtype=np.int64),
+], ids=lambda array: f"{array.dtype}-{array.ndim}d")
+def test_an_array_of_rows_that_add_does_not_read_names_its_dtype_and_the_one_to_pass(array):
+    """An array of two or more dimensions given by itself, other than a two
+    dimensional one of float32 or float64, leaves one error that names its
+    dimensions, its dtype and what to pass, and the array converted as the
+    error says goes in."""
+    index = VectorDatabase().create("hnsw", dim=2, space="l2", expected_size=10)
+    added = index.add(array)
+    assert added.errors == [rows_refused(array)]
+    assert (added.total_inserted, added.total_errors, len(index)) == (0, 1, 0)
+    converted = index.add(np.ones(array.shape, dtype=np.float32).reshape(-1, 2))
+    assert converted.is_success()
+    assert converted.total_inserted == array.size // 2
+
+
+@pytest.mark.parametrize("array", [
+    np.ones((1, 2), dtype=np.float32), np.ones((3, 2), dtype=np.int64),
+    np.ones((1, 1, 2), dtype=np.float64), np.array(1.0, dtype=np.float32),
+], ids=["one-row", "rows", "three-dimensions", "no-dimension"])
+def test_a_vector_that_is_an_array_of_other_than_one_dimension_is_refused_by_its_dimensions(array):
+    """A record's vector, an item of a list and an item of a batch is one
+    vector, so an array of another number of dimensions there is that
+    record's error, naming its dimensions and what to pass."""
+    index = VectorDatabase().create("hnsw", dim=2, space="l2", expected_size=10)
+    words = (f"TypeError: the vector is an array of {array.ndim} dimensions, and a vector has "
+             f"one, so pass an array of one dimension.")
+    forms = [
+        ({"id": "a", "vector": array}, "Vector a"),
+        ([{"id": "a", "values": array}], "Vector a"),
+        ([array], "Item 0"),
+        ({"ids": ["a"], "vectors": [array]}, "Vector a"),
+    ]
+    if array.ndim == 0:
+        forms.append((array, "Single vector error"))
+    for data, name in forms:
+        added = index.add(data)
+        assert added.errors == [f"{name}: {words}"]
+        assert (added.total_inserted, len(index)) == (0, 0)
+
+
+@pytest.mark.parametrize("value, type_name", [
+    ("ab", "str"), (5, "int"), (None, "NoneType"), ({"x": 1.0}, "dict"), ({1.0, 2.0}, "set"),
+    (iter([1.0, 2.0]), "list_iterator"),
+], ids=["str", "int", "none", "dict", "set", "iterator"])
+def test_a_vector_that_is_no_sequence_is_refused_by_its_type(value, type_name):
+    """A record's vector that is neither an array nor a sequence of values is
+    that record's error, naming its type and what a vector is."""
+    index = VectorDatabase().create("hnsw", dim=2, space="l2", expected_size=10)
+    words = (f"Vector a: TypeError: the vector is of type {type_name}, and a vector is a list of "
+             f"numbers or an array of one dimension.")
+    for data in ({"id": "a", "vector": value}, [{"id": "a", "values": value}],
+                 {"ids": ["a"], "vectors": [value]}):
+        added = index.add(data)
+        assert (added.errors, added.total_inserted, len(index)) == ([words], 0, 0)
+
+
+def test_what_the_values_of_a_vector_raise_is_told_in_the_record_error():
+    """A value that is no number, and an exception a sequence raises while it
+    is read, keep their own words in the record's error."""
+    class Refuses:
+        def __len__(self):
+            return 2
+
+        def __getitem__(self, index):
+            raise RuntimeError("no value yet")
+
+    index = VectorDatabase().create("hnsw", dim=2, space="l2", expected_size=10)
+    for value, words in (((1.0, "b"), "TypeError: must be real number, not str"),
+                         (Refuses(), "RuntimeError: no value yet")):
+        added = index.add({"id": "a", "vector": value})
+        assert added.errors == [f"Vector a: Vector extraction error: {words}"]
+
+
+@pytest.mark.parametrize("dtype", ["int64", "int32", "uint8", "float16"])
+@pytest.mark.parametrize("kind", [np.asarray, np.asmatrix], ids=["array", "matrix"])
+def test_an_array_of_one_column_is_one_vector_where_numpy_reads_its_rows_as_numbers(kind, dtype):
+    """Under a NumPy that converts an array of one value to a number, an array
+    of one column given by itself is one vector. Under any other it is an
+    array of rows that add() does not read."""
+    column = kind(np.array([[1], [2]], dtype=dtype))
+    index = VectorDatabase().create("hnsw", dim=2, space="l2", expected_size=10)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        try:
+            float(column[0])
+        except TypeError:
+            errors, vectors = [rows_refused(column)], []
+        else:
+            errors, vectors = [], [[1.0, 2.0]]
+        added = index.add(column)
+    assert added.errors == errors
+    assert [record["vector"] for record in index.get_records(added.ids)] == vectors

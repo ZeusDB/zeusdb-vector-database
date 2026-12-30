@@ -2234,8 +2234,8 @@ mod tests {
     }
 
     /// One field's condition: a value to equal, or a mapping of operators,
-    /// each with a target of any type, a list most often where the operator
-    /// takes one.
+    /// each with a target of the type its operator takes, and now and then
+    /// one of any type.
     fn fuzz_condition(draws: &mut Draws) -> Value {
         if draws.below(4) == 0 {
             return fuzz_value(draws, 2);
@@ -2244,12 +2244,13 @@ mod tests {
         for _ in 0..1 + draws.below(3) {
             let op = draws.pick(&FUZZ_OPERATORS);
             let target = match op {
-                "in" | "nin" | "any" | "all" if draws.below(4) != 0 => {
+                _ if draws.below(16) == 0 => fuzz_value(draws, 2),
+                "gt" | "gte" | "lt" | "lte" => fuzz_number(draws),
+                "startswith" | "endswith" => json!(draws.pick(&FUZZ_STRINGS)),
+                "in" | "nin" | "any" | "all" => {
                     Value::Array((0..draws.below(5)).map(|_| fuzz_value(draws, 1)).collect())
                 }
-                "exists" | "is_missing" | "is_null" if draws.below(4) != 0 => {
-                    json!(draws.below(2) == 0)
-                }
+                "exists" | "is_missing" | "is_null" => json!(draws.below(2) == 0),
                 _ => fuzz_value(draws, 2),
             };
             map.insert(op.to_string(), target);
@@ -2309,6 +2310,8 @@ mod tests {
                 | Error::FilterBranchNotMapping { .. }
                 | Error::FilterTooDeep { .. }
                 | Error::PresenceTargetNotBool { .. }
+                | Error::FilterOperandKind { .. }
+                | Error::FilterFieldEmpty { .. }
         )
     }
 

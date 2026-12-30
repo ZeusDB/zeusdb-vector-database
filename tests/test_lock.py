@@ -73,7 +73,7 @@ def test_another_process_holding_the_journal_refuses_a_load_and_a_save(tmp_path)
     try:
         with pytest.raises(RuntimeError, match="is held by"):
             VectorDatabase().load(str(path))
-        with pytest.raises(RuntimeError, match="is held by"):
+        with pytest.raises(RuntimeError, match="A journal sits beside"):
             build(1).save(str(path))
     finally:
         go.write_text("")
@@ -306,6 +306,66 @@ def test_a_forked_child_that_lives_on_holds_no_lock(tmp_path):
                 time.sleep(0.01)
             if not gone.exists() and alive(child):
                 os.kill(child, signal.SIGKILL)
+
+
+# A program whose own hook before a fork runs once the lock files are held for
+# the fork, since it is registered before the import. In the hook, the thread
+# that forks lets another thread run, which drops an index that is journaled or
+# forks as well. The alarm ends a program that waits for good.
+FORK_BESIDE_A_THREAD = """
+import os, signal, sys, threading, time, warnings
+warnings.simplefilter("ignore", DeprecationWarning)
+way, path = sys.argv[1:3]
+forking, dropped = threading.Event(), threading.Event()
+
+def before():
+    if not forking.is_set():
+        forking.set()
+        if way == "drop":
+            dropped.wait()
+        else:
+            time.sleep(0.5)
+
+os.register_at_fork(before=before)
+from zeusdb_vector_database import VectorDatabase
+signal.alarm(60)
+held = [VectorDatabase().create("hnsw", dim=8)]
+held[0].journal_to(path)
+
+def fork():
+    pid = os.fork()
+    if pid == 0:
+        os._exit(0)
+    assert os.waitpid(pid, 0)[1] == 0
+
+def beside():
+    forking.wait()
+    if way == "drop":
+        held.clear()
+        dropped.set()
+    else:
+        fork()
+
+thread = threading.Thread(target=beside)
+thread.start()
+fork()
+thread.join()
+held.clear()
+print("opened", len(VectorDatabase().load(path)))
+"""
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="os.fork exists on POSIX alone")
+@pytest.mark.parametrize("way", ["drop", "fork"])
+def test_a_thread_drops_an_index_or_forks_while_another_one_forks(tmp_path, way):
+    """A thread that drops a journaled index, or that forks, while another
+    thread is in the hooks before its own fork, waits for that thread with the
+    interpreter released or not at all, so both go on. The lock goes with the
+    index."""
+    done = subprocess.run([sys.executable, "-c", FORK_BESIDE_A_THREAD, way,
+                           str(tmp_path / "beside.zdb")],
+                          capture_output=True, text=True, timeout=300)
+    assert done.returncode == 0 and done.stdout.strip() == "opened 0", done.stderr[-2000:]
 
 
 # ------------------------------------------------------------

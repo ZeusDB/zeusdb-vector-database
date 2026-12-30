@@ -3,7 +3,7 @@
 //!
 //! Nothing here kills a process; that is `crash_tests`. What is here is the
 //! rest of the contract a caller acts on: that the interval policy's thread
-//! lives exactly as long as the collection and does nothing while the
+//! works exactly as long as the collection lives and does nothing while the
 //! journal is clean, that a failed commit is withdrawn from the journal or,
 //! where neither an abort nor a cut back lands, named in its refusal as one
 //! whose records may come back after a crash, and refuses everything after
@@ -270,7 +270,7 @@ fn a_repair_where_the_space_name_leads_outside_warns_in_the_words_of_the_name() 
 // THE INTERVAL THREAD
 // ============================================================================
 
-/// The thread lives exactly as long as the collection. The watch upgrades
+/// The thread works exactly as long as the collection lives. The watch upgrades
 /// while either the sink or the thread holds the shared state, and the
 /// drop joins the thread, so the watch failing after the drop proves both
 /// have let go and that nothing the thread would still write is in flight.

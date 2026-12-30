@@ -79,6 +79,7 @@ zeusdb-vector-core = { workspace = true }
 zeusdb-vector-hnsw = { workspace = true }
 pyo3 = { workspace = true }
 numpy = { workspace = true }
+matchers = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
 tracing-appender = { workspace = true }

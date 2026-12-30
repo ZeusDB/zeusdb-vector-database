@@ -24,7 +24,7 @@
 //! place. Dropped without a commit, it is removed.
 //!
 //! [`JournalDir`] is the journal, being a directory of segments with the
-//! `quarantine` folder a repair copies what it sets aside into, and
+//! `quarantine` folder that takes what a load or a repair sets aside, and
 //! [`JournalFile`] is one segment, open to read and write.
 //!
 //! [`LockGuard`] is a lock on the collection, held until it is dropped.
@@ -50,9 +50,11 @@ mod fs;
 
 #[cfg(any(test, feature = "test-support"))]
 pub use fs::directory_sync_faults;
+pub(crate) use fs::segment_file_name;
 pub use fs::{
     close_lock_files_in_forked_child, hold_lock_files_for_fork, release_lock_files_after_fork,
-    FsDir, FsStorage, JOURNAL_SUFFIX, LEGACY_JOURNAL_SUFFIX, LOCK_SUFFIX, SEGMENT_SUFFIX,
+    wait_for_fork, FsDir, FsStorage, JOURNAL_SUFFIX, LEGACY_JOURNAL_SUFFIX, LOCK_SUFFIX,
+    SEGMENT_SUFFIX,
 };
 
 use crate::error::Error;
@@ -161,6 +163,21 @@ pub trait Storage {
     /// Whether the journal's directory is present.
     fn journal_exists(&self) -> bool;
 
+    /// Whether the journal's directory changed after the directory beside it
+    /// was saved, by the times the system records for the journal's
+    /// directory and for the `manifest.json` that the save wrote. The
+    /// creation and the removal of a segment each change the journal's
+    /// directory, and so does [`JournalDir::mark_changed`]. A folder made in
+    /// the quarantine does not. The directory asked about is the one in
+    /// place, or the one a save left aside where none is in place. `false`
+    /// where the two times are equal, and where the system gives either none.
+    fn journal_changed_since_save(&self) -> bool;
+
+    /// Whether the journal's directory changed after its segment `number`, by
+    /// the times the system records for the two. `false` where the times are
+    /// equal, and where the system gives either none.
+    fn journal_changed_since_segment(&self, number: u64) -> bool;
+
     /// Create the journal's directory, or empty it of segments where it is
     /// present. Any entry that is not a segment is left where it is.
     fn create_journal(&self) -> io::Result<()>;
@@ -184,11 +201,17 @@ pub trait Storage {
     /// The journal of format version 1, whole.
     fn read_legacy_journal(&self) -> io::Result<Vec<u8>>;
 
-    /// Remove the journal of format version 1, which an upgrade does once
-    /// its checkpoint holds every record the file held. The removal is made
-    /// durable by [`Storage::sync_in_place`], which the caller runs after
-    /// it, so a failed removal is told apart from a failed sync.
+    /// Remove the journal of format version 1. An upgrade does so once its
+    /// checkpoint holds every record that it replayed from the file, and a
+    /// load where the file ends at its header. The removal is made durable by
+    /// [`Storage::sync_in_place`], which the caller runs after it, so a
+    /// failed removal is told apart from a failed sync.
     fn remove_legacy_journal(&self) -> io::Result<()>;
+
+    /// Move the journal of format version 1 whole into the folder `folder`
+    /// under the journal's `quarantine` folder, which exists. The error is
+    /// the system's.
+    fn set_legacy_journal_aside(&self, folder: &str) -> io::Result<()>;
 
     /// Make the directory in place durable, being the entries of every
     /// directory under it, deepest first, its own, and those of the folder
@@ -253,11 +276,30 @@ pub trait JournalDir: Send + Sync + std::fmt::Debug {
     /// and write.
     fn create_segment(&self, number: u64) -> io::Result<Box<dyn JournalFile>>;
 
-    /// Open the segment `number` to read and write.
+    /// Open the segment `number` to read and write, at its first byte.
     fn open_segment(&self, number: u64) -> io::Result<Box<dyn JournalFile>>;
 
-    /// Remove the segment `number`.
+    /// Give the segment `number` the write permission of its owner, or take
+    /// it back where `permitted` is false. Gives whether that changed the
+    /// segment's permissions. A storage that keeps none changes nothing.
+    fn permit_writes(&self, _number: u64, _permitted: bool) -> io::Result<bool> {
+        Ok(false)
+    }
+
+    /// Give the directory the time of the segment `number`, as the creation
+    /// of a segment does, for one that begins in the file that stood under
+    /// its name. A storage that keeps no such time does nothing.
+    fn mark_changed(&self, _number: u64) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Remove the segment `number`. One that is not there counts as removed.
     fn remove_segment(&self, number: u64) -> io::Result<()>;
+
+    /// Move the segment `number` whole into the folder `folder` under the
+    /// journal's `quarantine` folder, which exists. The error is the
+    /// system's.
+    fn set_segment_aside(&self, number: u64, folder: &str) -> io::Result<()>;
 
     /// Make the directory's own entries durable, after a segment is created
     /// or removed. A segment's own sync does not make its name durable, so
@@ -269,9 +311,9 @@ pub trait JournalDir: Send + Sync + std::fmt::Debug {
     fn segment_path(&self, number: u64) -> std::path::PathBuf;
 
     /// Create the folder `folder` under the journal's `quarantine` folder,
-    /// and the `quarantine` folder where it is missing. The first write a
-    /// repair makes, so the error is the system's, for the caller to tell a
-    /// medium that refuses writes from any other failure.
+    /// and the `quarantine` folder where it is missing. The error is the
+    /// system's, for the caller to tell a medium that refuses writes from any
+    /// other failure.
     fn create_quarantine(&self, folder: &str) -> io::Result<()>;
 
     /// The journal's `quarantine` folder as a directory of artefacts, each

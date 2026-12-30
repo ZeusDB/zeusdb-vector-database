@@ -1,8 +1,11 @@
 """Index construction, parameter validation and index type discovery."""
 
 import contextlib
+import copy
+import functools
 import inspect
 import json
+import pickle
 import re
 import sys
 import warnings
@@ -330,7 +333,8 @@ def test_public_exports():
     """Every name in __all__ resolves at package level, so the README logging
     recipe runs.
 
-    The logging names come from the #[pyfunction] attributes in
+    shutdown_logging is defined in logging_config.py, and the other logging
+    names come from the #[pyfunction] attributes in
     bindings/python/src/logging.rs.
     """
     assert zeusdb_vector_database.__all__ == [
@@ -365,6 +369,35 @@ def test_public_exports():
 
     # is_logging_initialized answers without side effects and reports a bool.
     assert isinstance(zeusdb_vector_database.is_logging_initialized(), bool)
+
+@pytest.mark.parametrize("name", ["AddResult", "HNSWIndex"])
+def test_an_exported_class_carries_the_module_and_the_name_it_is_imported_by(name):
+    """repr(), help() and pickle place a class by its module and its name, so
+    the two lead back to the class that the package exports."""
+    exported = getattr(zeusdb_vector_database, name)
+    assert (exported.__module__, exported.__qualname__) == ("zeusdb_vector_database", name)
+    assert repr(exported) == f"<class 'zeusdb_vector_database.{name}'>"
+    assert getattr(sys.modules[exported.__module__], exported.__qualname__) is exported
+
+
+_COPIES = {f"pickle protocol {protocol}": functools.partial(pickle.dumps, protocol=protocol)
+           for protocol in range(pickle.HIGHEST_PROTOCOL + 1)}
+_COPIES |= {"copy": copy.copy, "deepcopy": copy.deepcopy}
+
+
+@pytest.mark.parametrize("name", ["AddResult", "HNSWIndex"])
+@pytest.mark.parametrize("way", _COPIES)
+def test_an_index_and_an_add_result_raise_where_pickle_or_copy_takes_them(way, name):
+    """Each protocol of pickle and both functions of copy raise the TypeError
+    that Python has for an object they cannot take, and the class itself still
+    pickles."""
+    index = VectorDatabase().create("hnsw", dim=2)
+    result = index.add({"id": "a", "values": [0.1, 0.2]})
+    given = {"AddResult": result, "HNSWIndex": index}[name]
+    with pytest.raises(TypeError) as raised:
+        _COPIES[way](given)
+    assert str(raised.value) == f"cannot pickle 'zeusdb_vector_database.{name}' object"
+    assert _COPIES[way](type(given))
 
 # ------------------------------------------------------------
 # Test 95: m has a lower bound
@@ -664,12 +697,15 @@ def test_ef_construction_has_a_ceiling_and_the_ceiling_is_inclusive():
      "Unsupported space: 'hamming'. Supported spaces: 'cosine', 'l2', 'l1', 'dot'"),
     ({"dim": 0}, ValueError, "dim must be positive, got 0"),
     ({"dim": "four"}, TypeError, "'str' object cannot be interpreted as an integer"),
+    ({"dim": 32, "m": "16", "expected_size": 2000,
+      "quantization_config": {"type": "pq", "training_size": 1000}},
+     TypeError, "'str' object cannot be interpreted as an integer"),
     ({"dim": 4, "ef_construction": 0}, ValueError, "ef_construction must be positive, got 0"),
     ({"dim": 4, "expected_size": 10**9}, ValueError,
      "expected_size must be at most 100000000, got 1000000000."),
     ({"dim": 4, "indexed_fields": ["$and"]}, ValueError, 'indexed_fields names "$and"'),
     ({"dim": 4, "sparse": {"unlink": "sometimes"}}, ValueError,
-     "unknown variant `sometimes`, expected one of `strand`, `lazy`, `eager`"),
+     "sparse['unlink'] must be 'lazy', 'strand' or 'eager', got 'sometimes'"),
     ({"dim": 8, "space": "dot", "quantization_config": {"type": "pq", "subvectors": 2}},
      ValueError, "space='dot' cannot be product quantized."),
     ({"dim": 4, "colour": "red"}, TypeError, "unexpected keyword argument 'colour'"),
@@ -704,7 +740,7 @@ def test_the_factory_docstrings_say_what_it_raises():
     """`create()` names the classes it raises, and the field list check names
     the rules it checks rather than every rule."""
     create_doc = VectorDatabase.create.__doc__
-    assert "TypeError: If dim is missing" in create_doc
+    assert "TypeError: If ``dim`` is missing" in create_doc
     assert "RuntimeError: If index creation fails due to backend validation" not in create_doc
     fields_doc = VectorDatabase._validate_indexed_fields.__doc__
     assert "Every rule a declared field list has to satisfy" not in fields_doc
@@ -715,10 +751,12 @@ def test_the_factory_docstrings_say_what_it_raises():
 
 
 def test_the_create_docstring_says_what_a_product_quantized_space_raises():
-    """`create()` says that a 'pq' configuration raises ValueError for 'dot'
-    and 'l1', which it does, and cites no measurement."""
+    """`create()` says that a 'pq' configuration goes with 'cosine' or 'l2',
+    and that two settings that do not go together raise ValueError, as 'dot'
+    and 'l1' do beside it. It cites no measurement."""
     create_doc = " ".join(VectorDatabase.create.__doc__.split())
-    assert "type 'pq', and create() raises ValueError for either" in create_doc
+    assert '``"pq"`` for product quantization, with ``"cosine"`` or ``"l2"``' in create_doc
+    assert "or two settings do not go together" in create_doc
     assert "the README records both measurements" not in create_doc
     for space in ("dot", "l1"):
         with pytest.raises(ValueError):
@@ -745,12 +783,12 @@ def test_create_gives_its_warnings_only_once_the_index_is_built():
         ({"space": "unknown", "quantization_config": {"type": "pq"}},
          "Unsupported space: 'unknown'"),
         ({"quantization_config": {"type": "pq"}, "sparse": {"weighting": "nothing"}},
-         "The sparse space declaration could not be read"),
+         "sparse['weighting'] must be 'dot', 'bm25' or a dict"),
         ({"space": "unknown", "expected_size": 500, "quantization_config": {"type": "int8"}},
          "Unsupported space: 'unknown'"),
         ({"m": 100, "space": "unknown"}, "Unsupported space: 'unknown'"),
         ({"m": 100, "sparse": {"weighting": "nothing"}},
-         "The sparse space declaration could not be read"),
+         "sparse['weighting'] must be 'dot', 'bm25' or a dict"),
     ]
     warned = []
     for kwargs, refusal in refused:
@@ -846,6 +884,152 @@ def test_an_argument_of_the_wrong_type_raises_type_error(kwargs, words):
 
 
 # ------------------------------------------------------------
+# An integer of any type is read as the Python integer it holds
+# ------------------------------------------------------------
+class _Whole:
+    """An integer that Python reads through `__index__` alone."""
+
+    def __init__(self, value):
+        self.value = value
+
+    def __index__(self):
+        return self.value
+
+
+INTEGERS = [np.int64, np.int32, np.uint32, _Whole]
+
+
+def built(**arguments):
+    """What create() builds from `arguments` and says of it: the declared
+    integers, the quantization settings and the words of each warning."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        index = VectorDatabase().create("hnsw", **{"dim": 64, **arguments})
+    declared = (index.dim, index.m, index.ef_construction, index.expected_size)
+    return declared, index.get_quantization_info(), [str(w.message) for w in caught]
+
+
+@pytest.mark.parametrize("integer", INTEGERS)
+@pytest.mark.parametrize("arguments, warned", [
+    ({"expected_size": 30_000}, None),
+    ({"m": 40, "ef_construction": 64}, "is not greater than 2*m=80"),
+    ({"m": 100}, "is not greater than 2*m=200"),
+    ({"dim": 1536, "quantization_config": {"type": "pq"}}, None),
+    ({"expected_size": 500, "quantization_config": {"type": "pq", "training_size": 1000}},
+     "training will never trigger"),
+    ({"expected_size": 500, "quantization_config": {"type": "int8", "training_size": 1000}},
+     "training will never trigger"),
+    ({"expected_size": 2000, "quantization_config": {"type": "pq", "training_size": 1000}},
+     "more memory than an unquantized index"),
+    ({"dim": 1536, "expected_size": 100_000,
+      "quantization_config": {"type": "pq", "subvectors": 512, "bits": 8, "training_size": 2000,
+                              "max_training_vectors": 3000}},
+     "Large fixed quantization memory"),
+    ({"quantization_config": {"type": "int8", "training_size": 2000,
+                              "max_training_vectors": 3000}}, None),
+], ids=["default-m", "m-and-ef", "m", "dim-beside-pq", "never-trains-pq", "never-trains-int8",
+        "memory", "pq-settings", "int8-settings"])
+def test_create_reads_an_integer_of_any_type_as_the_integer_it_holds(integer, arguments, warned):
+    """An integer argument of create(), and an integer of a quantization
+    config, given as a NumPy integer or as any other type that Python reads
+    as an integer, builds the index and gives the warnings that the same
+    Python integer does, and leaves the caller's config as it was."""
+    def given(value):
+        if isinstance(value, dict):
+            return {key: given(held) for key, held in value.items()}
+        return integer(value) if isinstance(value, int) else value
+
+    expected = built(**arguments)
+    config = given(arguments.get("quantization_config"))
+    held = dict(config) if config else None
+    others = {key: given(value) for key, value in arguments.items()
+              if key != "quantization_config"}
+    assert built(**others, quantization_config=config) == expected
+    assert config == held
+    assert ([warned in message for message in expected[2]] == [True]) if warned else not expected[2]
+
+
+@pytest.mark.parametrize("setting, value", [
+    ("subvectors", 16), ("bits", 4), ("training_size", 2000), ("max_training_vectors", 20_000)])
+def test_a_quantization_setting_takes_an_integer_of_any_type_and_nothing_else(setting, value):
+    """A setting takes an integer of any type, and a float that is whole, a
+    NumPy bool, a str and an array are refused with ValueError naming the
+    setting and the value, with no warning."""
+    def built_with(given):
+        return built(quantization_config={"type": "pq", setting: given})
+
+    for integer in INTEGERS:
+        assert built_with(integer(value)) == built_with(value)
+    for given in (float(value), np.float64(value), np.bool_(True), str(value), np.array([value])):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with pytest.raises(ValueError, match=f"^{setting} must be an? .*integer") as refusal:
+                VectorDatabase().create("hnsw", dim=64,
+                                        quantization_config={"type": "pq", setting: given})
+        assert str(given) in str(refusal.value)
+        assert caught == []
+
+
+def test_a_numpy_bool_for_dim_is_read_by_the_engine_alone():
+    """create() answers a NumPy bool given for dim as the engine reads it, an
+    integer under a NumPy whose bool has an __index__ and a TypeError under any
+    other, and no check of a quantization config adds a warning."""
+    def answer(**arguments):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            try:
+                read = VectorDatabase().create("hnsw", dim=np.bool_(True), **arguments).dim
+            except TypeError as refusal:
+                read = str(refusal)
+        return read, [str(w.message) for w in caught if w.category is DeprecationWarning]
+
+    assert answer(quantization_config={"type": "pq", "training_size": 1000}) == answer()
+
+
+# ------------------------------------------------------------
+# The parameters of create()
+# ------------------------------------------------------------
+def test_an_unknown_keyword_is_refused_in_the_name_of_create():
+    """A keyword create() does not take raises TypeError naming create() and
+    the keyword, and nothing is built."""
+    for keyword in ("colour", "efConstruction", "metadata", "_dim"):
+        with pytest.raises(TypeError) as refusal:
+            VectorDatabase().create("hnsw", dim=4, **{keyword: 1})
+        assert str(refusal.value).startswith(
+            f"VectorDatabase.create() got an unexpected keyword argument '{keyword}'")
+
+
+def test_the_signature_of_create_shows_every_parameter_and_its_default():
+    """inspect.signature() lists the parameters of create(), each with the
+    default that an index built without it takes. `dim` has none, and `m`
+    follows expected_size, so both show None."""
+    parameters = dict(inspect.signature(VectorDatabase.create).parameters)
+    del parameters["self"]
+    assert {name: parameter.default for name, parameter in parameters.items()} == {
+        "index_type": "hnsw", "quantization_config": None, "dim": None, "space": "cosine",
+        "m": None, "ef_construction": 200, "expected_size": 10000, "indexed_fields": None,
+        "sparse": None}
+    assert [name for name, parameter in parameters.items()
+            if parameter.kind is not inspect.Parameter.KEYWORD_ONLY] == [
+        "index_type", "quantization_config"]
+    index = VectorDatabase().create(dim=4)
+    assert (index.space, index.m, index.ef_construction, index.expected_size) == (
+        "cosine", 16, 200, 10000)
+
+
+def test_a_dim_and_an_m_of_none_are_the_argument_left_out():
+    """None is what create() shows as the default of `dim` and `m`, so None
+    given for either is read as the argument left out."""
+    with pytest.raises(TypeError) as left_out:
+        VectorDatabase().create("hnsw")
+    with pytest.raises(TypeError) as given:
+        VectorDatabase().create("hnsw", dim=None)
+    assert str(given.value) == str(left_out.value)
+    assert VectorDatabase().create("hnsw", dim=4, m=None).m == 16
+    assert VectorDatabase().create("hnsw", dim=4, m=None, expected_size=30_000).m == 32
+
+
+# ------------------------------------------------------------
 # An integer Python cannot write is named by its count of bits
 # ------------------------------------------------------------
 HUGE = 10 ** 5000
@@ -892,17 +1076,15 @@ def _pq(**keys):
      "Invalid storage_mode: an integer of 16610 bits. Under type 'int8' the one mode is "
      "quantized_only"),
     ({"sparse": {"lazy_threshold_percent": HUGE}}, ValueError,
-     "The sparse space declaration could not be read: the value at key "
-     "'lazy_threshold_percent' is an integer of 16610 bits, outside the integers from -2^63 to "
-     "2^63 - 1 that a sparse space declaration reads, so give a value that field takes."),
-    ({"sparse": {"unlink": HUGE}}, ValueError,
-     "The sparse space declaration could not be read: the value at key 'unlink' is an integer "
-     "of 16610 bits, outside the integers from -2^63 to 2^63 - 1 that a sparse space "
+     "sparse['lazy_threshold_percent'] must be between 0 and 100, got an integer of 16610 bits"),
+    ({"sparse": {"weighting": {"type": "bm25", "k1": HUGE}}}, ValueError,
+     "The sparse space declaration could not be read: the value at key 'weighting', key 'k1' is "
+     "an integer of 16610 bits, outside the integers from -2^63 to 2^63 - 1 that a sparse space "
      "declaration reads, so give a value that field takes."),
 ], ids=["field-name", "config-key", "config-type", "pq-subvectors-negative", "pq-subvectors",
         "pq-bits", "pq-training-size", "pq-max-training-vectors", "pq-training-size-past-max",
         "pq-storage-mode", "int8-scale", "int8-training-size", "int8-max-training-vectors",
-        "int8-storage-mode", "sparse-lazy-threshold-percent", "sparse-unlink"])
+        "int8-storage-mode", "sparse-lazy-threshold-percent", "sparse-weighting-k1"])
 def test_an_integer_python_cannot_write_is_named_by_its_count_of_bits(kwargs, refused, words):
     """A refusal of create() that names an integer the caller passed names it
     as Python writes it, or by its count of bits where Python's limit on the
@@ -1020,9 +1202,6 @@ def test_an_integer_python_cannot_write_is_named_by_its_count_of_bits_wherever_i
 # A sparse declaration reads each value as itself or refuses it
 # ------------------------------------------------------------
 UNREADABLE = "The sparse space declaration could not be read: "
-LAZY = "key 'lazy_threshold_percent'"
-UNLINK = "key 'unlink'"
-WEIGHTING = "key 'weighting'"
 K1 = "key 'weighting', key 'k1'"
 B = "key 'weighting', key 'b'"
 BM25 = {"type": "bm25"}
@@ -1038,9 +1217,29 @@ def _not_finite(place, value):
             f"sparse space declaration does not read, so give a value that field takes.")
 
 
-def _of_type(place, name):
-    return (f"{UNREADABLE}the value at {place} is of type {name}, which a sparse space "
-            f"declaration does not read, so give a value that field takes.")
+def _outside_percent(value):
+    return f"sparse['lazy_threshold_percent'] must be between 0 and 100, got {value}"
+
+
+def _percent_takes(name):
+    return f"sparse['lazy_threshold_percent'] must be an integer between 0 and 100, got {name}"
+
+
+def _unlink_takes(name):
+    return f"sparse['unlink'] must be 'lazy', 'strand' or 'eager', got {name}"
+
+
+def _weighting_takes(name):
+    return ("sparse['weighting'] must be 'dot', 'bm25' or a dict "
+            f"{{'type': 'bm25', 'k1': 1.2, 'b': 0.75}}, got {name}")
+
+
+def _type_takes(name):
+    return f"sparse['weighting']['type'] must be 'dot' or 'bm25', got {name}"
+
+
+def _number(key, name):
+    return f"sparse['weighting']['{key}'] must be a number, got {name}"
 
 
 class _Named:
@@ -1070,54 +1269,48 @@ class _Shown(str):
 
 
 @pytest.mark.parametrize("sparse, words", [
-    ({"lazy_threshold_percent": 2 ** 1100}, _outside(LAZY, 2 ** 1100)),
-    ({"lazy_threshold_percent": -(2 ** 1100)}, _outside(LAZY, -(2 ** 1100))),
-    ({"lazy_threshold_percent": HUGE}, _outside(LAZY, "an integer of 16610 bits")),
+    ({"lazy_threshold_percent": 2 ** 1100}, _outside_percent(2 ** 1100)),
+    ({"lazy_threshold_percent": -(2 ** 1100)}, _outside_percent(-(2 ** 1100))),
+    ({"lazy_threshold_percent": HUGE}, _outside_percent("an integer of 16610 bits")),
     ({"weighting": {**BM25, "k1": 2 ** 1100}}, _outside(K1, 2 ** 1100)),
-    ({"weighting": {**BM25, "k1": [2 ** 1100]}}, _outside(K1 + ", item 0", 2 ** 1100)),
-    ({"unlink": 2 ** 1100}, _outside(UNLINK, 2 ** 1100)),
-    ({"unlink": HUGE}, _outside(UNLINK, "an integer of 16610 bits")),
-    ({"lazy_threshold_percent": 2 ** 63}, _outside(LAZY, 2 ** 63)),
-    ({"lazy_threshold_percent": 2 ** 70}, _outside(LAZY, 2 ** 70)),
-    ({"lazy_threshold_percent": 2 ** 1023}, _outside(LAZY, 2 ** 1023)),
-    ({"lazy_threshold_percent": -(2 ** 63) - 1}, _outside(LAZY, -(2 ** 63) - 1)),
-    ({"lazy_threshold_percent": np.uint64(2 ** 63)}, _outside(LAZY, 2 ** 63)),
+    ({"weighting": {**BM25, "k1": [2 ** 1100]}}, _number("k1", "list")),
+    ({"unlink": 2 ** 1100}, _unlink_takes("int")),
+    ({"unlink": HUGE}, _unlink_takes("int")),
+    ({"lazy_threshold_percent": 2 ** 63}, _outside_percent(2 ** 63)),
+    ({"lazy_threshold_percent": 2 ** 70}, _outside_percent(2 ** 70)),
+    ({"lazy_threshold_percent": 2 ** 1023}, _outside_percent(2 ** 1023)),
+    ({"lazy_threshold_percent": -(2 ** 63) - 1}, _outside_percent(-(2 ** 63) - 1)),
+    ({"lazy_threshold_percent": np.uint64(2 ** 63)}, _outside_percent(2 ** 63)),
     ({"weighting": {**BM25, "k1": 2 ** 63}}, _outside(K1, 2 ** 63)),
     ({"weighting": {**BM25, "k1": 2 ** 200}}, _outside(K1, 2 ** 200)),
     ({"weighting": {**BM25, "b": 2 ** 63}}, _outside(B, 2 ** 63)),
-    ({"unlink": 2 ** 70}, _outside(UNLINK, 2 ** 70)),
-    ({"lazy_threshold_percent": float("inf")}, _not_finite(LAZY, "inf")),
+    ({"unlink": 2 ** 70}, _unlink_takes("int")),
+    ({"lazy_threshold_percent": float("inf")}, _percent_takes("float")),
     ({"weighting": {**BM25, "k1": float("inf")}}, _not_finite(K1, "inf")),
     ({"weighting": {**BM25, "k1": float("nan")}}, _not_finite(K1, "nan")),
     ({"weighting": {**BM25, "b": -float("inf")}}, _not_finite(B, "-inf")),
-    ({"unlink": float("nan")}, _not_finite(UNLINK, "nan")),
-    ({"weighting": float("nan")}, _not_finite(WEIGHTING, "nan")),
-    ({"lazy_threshold_percent": (1, 2)}, _of_type(LAZY, "tuple")),
-    ({"lazy_threshold_percent": {1, 2}}, _of_type(LAZY, "set")),
-    ({"lazy_threshold_percent": b"10"}, _of_type(LAZY, "bytes")),
-    ({"lazy_threshold_percent": 1 + 2j}, _of_type(LAZY, "complex")),
-    ({"lazy_threshold_percent": np.complex128(1 + 2j)}, _of_type(LAZY, "complex128")),
-    ({"weighting": {**BM25, "k1": np.complex64(1.5 + 2j)}}, _of_type(K1, "complex64")),
-    ({"weighting": {**BM25, "b": np.clongdouble(0.5 + 2j)}}, _of_type(B, "clongdouble")),
-    ({"lazy_threshold_percent": _Unwritable()}, _of_type(LAZY, "_Unwritable")),
-    ({"weighting": {**BM25, "k1": (1.5,)}}, _of_type(K1, "tuple")),
-    ({"unlink": b"lazy"}, _of_type(UNLINK, "bytes")),
-    ({"unlink": ("lazy",)}, _of_type(UNLINK, "tuple")),
-    ({"unlink": _Named()}, _of_type(UNLINK, "_Named")),
-    ({"unlink": UserString("eager")}, _of_type(UNLINK, "UserString")),
-    ({"weighting": UserString("bm25")}, _of_type(WEIGHTING, "UserString")),
-    ({"weighting": {"type": UserString("bm25")}},
-     _of_type(WEIGHTING + ", key 'type'", "UserString")),
-    ({"weighting": ("bm25",)}, _of_type(WEIGHTING, "tuple")),
-    ({"unlink": _Shown("lazy\ud800", "eager")},
-     UNREADABLE + "unknown variant `lazy���`, expected one of `strand`, `lazy`, "
-     "`eager`"),
-    ({"weighting": _Shown("x\ud800", "bm25")},
-     UNREADABLE + "unknown variant `x���`, expected `dot` or `bm25`"),
-    ({"weighting": {"type": _Shown("x\ud800", "bm25")}},
-     UNREADABLE + "unknown variant `x���`, expected `dot` or `bm25`"),
-    ({"lazy_threshold_percent": _Shown("\ud800", "10")},
-     UNREADABLE + 'invalid type: string "���", expected u32'),
+    ({"unlink": float("nan")}, _unlink_takes("float")),
+    ({"weighting": float("nan")}, _weighting_takes("float")),
+    ({"lazy_threshold_percent": (1, 2)}, _percent_takes("tuple")),
+    ({"lazy_threshold_percent": {1, 2}}, _percent_takes("set")),
+    ({"lazy_threshold_percent": b"10"}, _percent_takes("bytes")),
+    ({"lazy_threshold_percent": 1 + 2j}, _percent_takes("complex")),
+    ({"lazy_threshold_percent": np.complex128(1 + 2j)}, _percent_takes("complex128")),
+    ({"weighting": {**BM25, "k1": np.complex64(1.5 + 2j)}}, _number("k1", "complex64")),
+    ({"weighting": {**BM25, "b": np.clongdouble(0.5 + 2j)}}, _number("b", "clongdouble")),
+    ({"lazy_threshold_percent": _Unwritable()}, _percent_takes("_Unwritable")),
+    ({"weighting": {**BM25, "k1": (1.5,)}}, _number("k1", "tuple")),
+    ({"unlink": b"lazy"}, _unlink_takes("bytes")),
+    ({"unlink": ("lazy",)}, _unlink_takes("tuple")),
+    ({"unlink": _Named()}, _unlink_takes("_Named")),
+    ({"unlink": UserString("eager")}, _unlink_takes("UserString")),
+    ({"weighting": UserString("bm25")}, _weighting_takes("UserString")),
+    ({"weighting": {"type": UserString("bm25")}}, _type_takes("UserString")),
+    ({"weighting": ("bm25",)}, _weighting_takes("tuple")),
+    ({"unlink": _Shown("lazy\ud800", "eager")}, _unlink_takes("'lazy\\ud800'")),
+    ({"weighting": _Shown("x\ud800", "bm25")}, _weighting_takes("'x\\ud800'")),
+    ({"weighting": {"type": _Shown("x\ud800", "bm25")}}, _type_takes("'x\\ud800'")),
+    ({"lazy_threshold_percent": _Shown("\ud800", "10")}, _percent_takes("_Shown")),
     ({"\ud800": 1},
      "sparse declares '\\ud800', which is not a field of a sparse space. The fields are name, "
      "weighting, unlink, lazy_threshold_percent and tokenizer."),
@@ -1132,14 +1325,15 @@ class _Shown(str):
         "type-userstring", "weighting-tuple", "unlink-shown-str", "weighting-shown-str",
         "type-shown-str", "lazy-shown-str", "key-surrogate"])
 def test_a_sparse_declaration_names_a_value_it_cannot_read_where_it_sits(sparse, words):
-    """In unlink, lazy_threshold_percent and weighting, a sparse declaration
-    refuses with ValueError, in words of its own naming where the value sits,
-    an integer outside -2^63 to 2^63 - 1, by its digits or by its count of
-    bits where Python cannot write it, a float that is not finite and a value
-    of a type it does not read, and reads a str value holding a lone
-    surrogate by its own characters whatever text its class gives. A key of
-    the declaration itself holding one is a key that is not a field. Nothing
-    is left as an exception the interpreter could not raise."""
+    """A sparse declaration refuses with ValueError, in words of its own
+    naming where the value sits, a float that is not finite and an integer
+    outside -2^63 to 2^63 - 1 in the values of a weighting. An integer is
+    named by its digits, or by its count of bits where Python cannot write
+    it. A value of a type its field does not take is refused by the field and
+    the type, whatever the value. A str value holding a lone surrogate is
+    read by its own characters whatever text its class gives. A key of the
+    declaration itself holding one is a key that is not a field. Nothing is
+    left as an exception the interpreter could not raise."""
     unraisable = []
     hook = sys.unraisablehook
     sys.unraisablehook = unraisable.append
@@ -1152,28 +1346,113 @@ def test_a_sparse_declaration_names_a_value_it_cannot_read_where_it_sits(sparse,
     assert unraisable == []
 
 
-@pytest.mark.parametrize("sparse, refused, words", [
-    ({"lazy_threshold_percent": UserString("10")}, ValueError,
-     UNREADABLE + "invalid type: floating point `10.0`, expected u32"),
-    ({"lazy_threshold_percent": 2 ** 63 - 1}, ValueError,
-     UNREADABLE + "invalid value: integer `9223372036854775807`, expected u32"),
-    ({"lazy_threshold_percent": -(2 ** 63)}, ValueError,
-     UNREADABLE + "invalid value: integer `-9223372036854775808`, expected u32"),
-    ({"unlink": "lazy\ud800"}, ValueError,
-     UNREADABLE + "unknown variant `lazy���`, expected one of `strand`, `lazy`, "
-     "`eager`"),
-    ({"weighting": {**BM25, 5: 1}}, TypeError, "'int' object is not an instance of 'str'"),
-], ids=["lazy-userstring-float", "lazy-largest", "lazy-smallest", "unlink-surrogate",
-        "weighting-int-key"])
-def test_a_sparse_declaration_leaves_a_value_it_can_hold_to_the_parser(sparse, refused, words):
-    """The controls of the rule above: a value with a float value is read by
-    that value, and an integer within -2^63 to 2^63 - 1 and a str value
-    holding a lone surrogate are left to the parser, which refuses each in
-    its own words. A key of the weighting that is not a str is refused as
-    PyO3 refuses it."""
-    with pytest.raises(refused) as refusal:
+@pytest.mark.parametrize("sparse, words", [
+    ({"unlink": "sometimes"}, _unlink_takes("'sometimes'")),
+    ({"unlink": "Lazy"}, _unlink_takes("'Lazy'")),
+    ({"unlink": "lazy\ud800"}, _unlink_takes("'lazy\\ud800'")),
+    ({"weighting": "bm26"}, _weighting_takes("'bm26'")),
+    ({"weighting": ""}, _weighting_takes("''")),
+    ({"weighting": {"type": "it's", "k1": 1.5}}, _type_takes('"it\'s"')),
+], ids=["unlink", "unlink-case", "unlink-surrogate", "weighting", "weighting-empty", "type"])
+def test_a_name_the_sparse_index_does_not_know_is_refused_beside_those_it_takes(sparse, words):
+    """An unlink, a weighting or the type of a weighting that names nothing
+    the sparse index knows is refused with ValueError naming the place, the
+    names it takes and the one given, and each name it takes builds an
+    index."""
+    with pytest.raises(ValueError) as refusal:
         VectorDatabase().create("hnsw", dim=8, sparse=sparse)
     assert str(refusal.value) == words
+    for taken in ({"unlink": "lazy"}, {"unlink": "strand"}, {"unlink": "eager"},
+                  {"weighting": "dot"}, {"weighting": "bm25"}, {"weighting": {"type": "dot"}},
+                  {"weighting": {"type": "bm25", "k1": 1.2, "b": 0.75}}):
+        assert VectorDatabase().create("hnsw", dim=8, sparse=taken).dim == 8
+
+
+@pytest.mark.parametrize("sparse, words", [
+    ({"lazy_threshold_percent": True}, _percent_takes("bool")),
+    ({"lazy_threshold_percent": np.bool_(True)}, _percent_takes("bool")),
+    ({"lazy_threshold_percent": 10.0}, _percent_takes("float")),
+    ({"lazy_threshold_percent": "10"}, _percent_takes("str")),
+    ({"lazy_threshold_percent": [10]}, _percent_takes("list")),
+    ({"lazy_threshold_percent": {"percent": 10}}, _percent_takes("dict")),
+    ({"lazy_threshold_percent": UserString("10")}, _percent_takes("UserString")),
+    ({"weighting": {"type": 5}}, _type_takes("int")),
+    ({"weighting": {"type": None, "k1": 1.5}}, _type_takes("NoneType")),
+    ({"weighting": {"type": ["bm25"], "other": 1}}, _type_takes("list")),
+    ({"weighting": {**BM25, "k1": "1.5"}}, _number("k1", "str")),
+    ({"weighting": {**BM25, "k1": True}}, _number("k1", "bool")),
+    ({"weighting": {**BM25, "b": np.bool_(False)}}, _number("b", "bool")),
+    ({"weighting": {**BM25, "k1": None}}, _number("k1", "NoneType")),
+    ({"weighting": {**BM25, "b": {"b": 0.5}}}, _number("b", "dict")),
+    ({"weighting": {"b": "0.5", "type": "bm25", "k1": "1.5"}}, _number("b", "str")),
+], ids=["lazy-bool", "lazy-numpy-bool", "lazy-float", "lazy-str", "lazy-list", "lazy-dict",
+        "lazy-userstring", "type-int", "type-none", "type-list", "k1-str", "k1-bool",
+        "b-numpy-bool", "k1-none", "b-dict", "first-of-two"])
+def test_a_sparse_value_of_a_type_its_field_does_not_take_is_refused_by_its_place(sparse, words):
+    """A lazy_threshold_percent takes an integer, the type of a weighting a
+    str, and its k1 and b a number. A value of any other type is refused with
+    ValueError naming the place, what it takes and the type given, with no
+    warning."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(ValueError) as refusal:
+            VectorDatabase().create("hnsw", dim=8, sparse=sparse)
+    assert str(refusal.value) == words
+    assert caught == []
+
+
+@pytest.mark.parametrize("key, refused, words", [
+    (5, TypeError, "sparse['weighting'] keys must be strings, got int"),
+    (None, TypeError, "sparse['weighting'] keys must be strings, got NoneType"),
+    ("k1\ud800", ValueError,
+     "sparse['weighting'] holds the key 'k1\\ud800', which weighting 'bm25' does not read. "
+     "Weighting 'bm25' reads type, b and k1."),
+], ids=["int", "none", "surrogate"])
+def test_a_weighting_key_no_weighting_can_read_is_refused_by_name(key, refused, words):
+    """A key of a weighting that is not a str is refused by its type, and one
+    that holds a lone surrogate as a key the weighting does not read."""
+    with pytest.raises(refused) as refusal:
+        VectorDatabase().create("hnsw", dim=8, sparse={"weighting": {**BM25, key: 1}})
+    assert str(refusal.value) == words
+
+
+@pytest.mark.parametrize("percent", [-(2 ** 63), -1, 101, 300, 2 ** 32, 2 ** 63 - 1,
+                                     np.int64(101), np.uint16(300)],
+                         ids=["smallest", "below", "above", "300", "2-32", "largest", "numpy-int64",
+                              "numpy-uint16"])
+def test_a_lazy_threshold_percent_outside_0_to_100_is_refused(percent):
+    """lazy_threshold_percent is a share in percent, so create() refuses an
+    integer outside 0 to 100 with ValueError naming it, and takes both ends."""
+    with pytest.raises(ValueError) as refusal:
+        VectorDatabase().create("hnsw", dim=8, sparse={"lazy_threshold_percent": percent})
+    assert str(refusal.value) == _outside_percent(percent)
+    for taken in (0, 100):
+        assert VectorDatabase().create("hnsw", dim=8, sparse={"lazy_threshold_percent": taken}).dim == 8
+
+
+@pytest.mark.parametrize("field, value, words", [
+    ("unlink", 5, _unlink_takes("int")),
+    ("unlink", 1.5, _unlink_takes("float")),
+    ("unlink", True, _unlink_takes("bool")),
+    ("unlink", ["lazy"], _unlink_takes("list")),
+    ("unlink", {"lazy": None}, _unlink_takes("dict")),
+    ("unlink", {}, _unlink_takes("dict")),
+    ("unlink", object(), _unlink_takes("object")),
+    ("weighting", 5, _weighting_takes("int")),
+    ("weighting", 1.5, _weighting_takes("float")),
+    ("weighting", False, _weighting_takes("bool")),
+    ("weighting", ["bm25"], _weighting_takes("list")),
+    ("weighting", b"bm25", _weighting_takes("bytes")),
+    ("weighting", object(), _weighting_takes("object")),
+], ids=lambda value: value if isinstance(value, str) and " " not in value else "")
+def test_an_unlink_or_a_weighting_of_another_type_is_refused_by_name(field, value, words):
+    """`unlink` takes a str, and `weighting` a str or a dict. A value of any
+    other type is refused with ValueError naming the field, what it takes and
+    the type given, and None is the default as it is for every field."""
+    with pytest.raises(ValueError) as refusal:
+        VectorDatabase().create("hnsw", dim=8, sparse={field: value})
+    assert str(refusal.value) == words
+    assert VectorDatabase().create("hnsw", dim=8, sparse={field: None}).dim == 8
 
 
 def test_a_weighting_parameter_with_a_float_value_is_read_by_that_value(tmp_path):
@@ -1224,12 +1503,13 @@ def test_a_sparse_declaration_refuses_a_weighting_key_its_weighting_does_not_rea
 
 
 @pytest.mark.parametrize("weighting, words", [
-    ({"type": "bm26", "K1": (1,)}, UNREADABLE + "unknown variant `bm26`, expected `dot` or `bm25`"),
-    ({"K1": 1.5}, UNREADABLE + "missing field `type`"),
-], ids=["unknown-type", "no-type"])
-def test_a_weighting_whose_type_the_parser_refuses_is_refused_in_its_words(weighting, words):
-    """A weighting whose type the parser cannot read is refused in the
-    parser's own words, and no key of it is named."""
+    ({"type": "bm26", "K1": (1,)}, _type_takes("'bm26'")),
+    ({"K1": 1.5}, "sparse['weighting'] is missing 'type', which must be 'dot' or 'bm25'"),
+    ({}, "sparse['weighting'] is missing 'type', which must be 'dot' or 'bm25'"),
+], ids=["unknown-type", "no-type", "empty"])
+def test_a_weighting_with_an_unknown_type_or_none_is_refused_before_its_other_keys(weighting, words):
+    """A weighting whose type is unknown or missing is refused for its type,
+    and no other key of it is named."""
     with pytest.raises(ValueError) as refusal:
         VectorDatabase().create("hnsw", dim=8, sparse={"weighting": weighting})
     assert str(refusal.value) == words

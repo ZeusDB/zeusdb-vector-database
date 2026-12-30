@@ -15,16 +15,18 @@ use std::path::Path;
 
 use serde_json::{json, Value};
 use zeusdb_vector_core::{
-    encode_journal_record, read_legacy_journal, Error, FsStorage, Operation, Storage,
-    JOURNAL_RECORD_HEADER_BYTES, JOURNAL_RECORD_OVERHEAD_BYTES,
+    encode_journal_record, encode_segment_header, read_legacy_journal, Error, FsStorage, Operation,
+    SegmentBase, SegmentHeader, Storage, JOURNAL_RECORD_HEADER_BYTES,
+    JOURNAL_RECORD_OVERHEAD_BYTES, SEGMENT_HEADER_BYTES,
 };
 
 use super::journal_support::{
-    copy_fixture, damaged_journal, expected_of, files_under, manifest, quarantine_of,
-    FaultyStorage, RefusingStorage, Segments, TempDir, DAMAGED_CALL_RECORDS, REPAIR_CLASSES,
+    aside_folder, copy_fixture, damaged_journal, expected_of, files_under, manifest, put_back,
+    quarantine_of, FaultyStorage, RefusingStorage, Segments, TempDir, DAMAGED_CALL_RECORDS,
+    REPAIR_CLASSES,
 };
 use super::{Collection, Declaration, ParsedRecord};
-use crate::journal::{journal_path, CheckpointTaken, Durability, JournalPolicy};
+use crate::journal::{journal_path, CheckpointTaken, Durability, JournalPolicy, Note};
 use crate::Recovery;
 
 const DIM: usize = 4;
@@ -249,6 +251,69 @@ fn a_repair_keeps_every_call_before_the_damage_for_each_class() {
         assert_eq!(third_report.repair, None, "{class}: nothing more to cut");
         assert_eq!(third_report.checkpoint_taken, None, "{class}");
         assert_eq!(ids(&third), kept_ids(calls), "{class}");
+    }
+}
+
+/// A repair leaves the segment of a later save, which holds no record, where
+/// it is until the load ends, whatever the damage before it. It keeps and sets
+/// aside what it does without that segment. The warning of the later save
+/// names what the repair kept, and comes at the next load as well where a
+/// process stopped before that end.
+#[test]
+fn a_repair_leaves_the_segment_of_a_later_save_until_the_load_ends() {
+    for class in REPAIR_CLASSES {
+        let tmp = TempDir::new("repair-later");
+        let (path, alone) = (tmp.at("index.zdb"), tmp.at("alone.zdb"));
+        for at in [&path, &alone] {
+            damaged_journal(at, class, declaration(), record);
+        }
+        let of = expected_of(&path);
+        let header = encode_segment_header(&SegmentHeader {
+            collection_id: of.collection_id,
+            base: SegmentBase {
+                snapshot: of.base.snapshot ^ 1,
+                sequence: 29,
+                generation: of.base.generation + 1,
+                parent: of.base.snapshot,
+            },
+            first_sequence: 30,
+        });
+        let journal = FsStorage::at(&path).unwrap().journal_dir();
+        std::fs::write(journal.segment_path(30), header).unwrap();
+
+        let (without, plain_report) = repair(&alone).unwrap();
+        let (repaired, report) = repair(&path).unwrap_or_else(|e| panic!("{class}: {e}"));
+        assert_eq!(ids(&repaired), ids(&without), "{class}");
+        let (cut, alone_cut) = (report.repair.clone().unwrap(), plain_report.repair.unwrap());
+        assert_eq!(cut.kept_through, alone_cut.kept_through, "{class}");
+        assert_eq!(cut.discarded_from, alone_cut.discarded_from, "{class}");
+        assert_eq!(cut.bytes_discarded, alone_cut.bytes_discarded, "{class}");
+        assert_eq!(
+            cut.records_discarded, alone_cut.records_discarded,
+            "{class}"
+        );
+        let dir = path.to_str().unwrap();
+        assert!(report.repair_warning(dir).is_some(), "{class}");
+        let [warning]: [String; 1] = report.journal_warnings(dir).try_into().unwrap();
+        let kept = cut.kept_through;
+        assert!(
+            warning.starts_with(&format!(
+                "The directory {dir} holds the changes up to sequence {kept}, and so does the index."
+            )) && warning.contains(" a later save, at sequence 29, "),
+            "{class}: {warning}"
+        );
+        drop(repaired);
+        assert_eq!(Segments::of(&path).numbers, [kept + 1, 30], "{class}");
+
+        let (again, report) = plain(&path).unwrap_or_else(|e| panic!("{class}: {e}"));
+        assert_eq!(ids(&again), ids(&without), "{class}");
+        assert_eq!(report.repair, None, "{class}");
+        assert_eq!(report.journal_warnings(dir), [warning], "{class}");
+        again.end_load().unwrap();
+        drop(again);
+        assert_eq!(Segments::of(&path).numbers, [kept + 1], "{class}");
+        let (_, report) = plain(&path).unwrap();
+        assert!(report.notes.is_empty(), "{class}: {:?}", report.notes);
     }
 }
 
@@ -533,6 +598,135 @@ fn a_repair_that_meets_an_abort_takes_one_checkpoint() {
     );
 }
 
+/// A repair that stopped after its cut, where the header of the first
+/// segment past the checkpoint did not read, leaves a journal that holds no
+/// segment. The report beside the marker says that it kept nothing past the
+/// checkpoint, so a plain load and a second repair each open the checkpoint
+/// and note the repair alone. Where the report says that it kept a call past
+/// the checkpoint, and the segment that holds the call is gone, each is
+/// refused.
+#[test]
+fn a_journal_with_no_segment_opens_where_a_repair_set_every_call_aside() {
+    for policy in [
+        JournalPolicy::Replay(Durability::PerCall),
+        JournalPolicy::Repair(Durability::PerCall),
+    ] {
+        for kept in [false, true] {
+            let tmp = TempDir::new("repair-stopped");
+            let path = tmp.at("index.zdb");
+            let dir = path.to_str().unwrap();
+            if kept {
+                damaged_journal(&path, "header", declaration(), record);
+            } else {
+                journaled(&path, 2);
+                let segments = Segments::of(&path);
+                let mut bytes = segments.bytes[0].clone();
+                bytes[40] ^= 0x40;
+                std::fs::write(&segments.files[0], &bytes).unwrap();
+            }
+            let storage = FaultyStorage::at(&path);
+            storage.faults.creates.arm(0, 1);
+            let stopped = crate::persistence::load_from(
+                &storage,
+                dir,
+                None,
+                JournalPolicy::Repair(Durability::PerCall),
+            );
+            assert!(stopped.is_err(), "the segment after the cut is not created");
+            assert!(quarantine_of(&path).2, "the repair's marker stands");
+            let left = Segments::of(&path);
+            assert_eq!(left.files.is_empty(), !kept);
+            for segment in &left.files {
+                std::fs::remove_file(segment).unwrap();
+            }
+
+            let loaded = Collection::recover_with(dir, None, policy);
+            if kept {
+                assert!(matches!(loaded, Err(Error::JournalSegmentsMissing { .. })));
+            } else {
+                let (opened, report) = loaded.unwrap();
+                assert!(ids(&opened).is_empty());
+                assert!(matches!(report.notes[..], [Note::RepairStopped { .. }]));
+            }
+        }
+    }
+}
+
+/// A load after a repair that stopped once its checkpoint had landed opens
+/// with every call the repair kept, and says what the repair set aside and in
+/// which folder. On a medium that refuses writes no load finishes the repair.
+/// On any other a load that repairs finishes it, and the next load says
+/// nothing. One that does not says it until another save follows.
+#[test]
+fn a_load_after_a_repair_that_stopped_names_what_it_set_aside() {
+    for repairs in [false, true] {
+        let tmp = TempDir::new("repair-stopped");
+        let path = tmp.at("index.zdb");
+        let dir = path.to_str().unwrap();
+        let (calls, _) = damaged_journal(&path, "header", declaration(), record);
+        let storage = FaultyStorage::at(&path);
+        storage.faults.creates.arm(0, 1);
+        let policy = JournalPolicy::Repair(Durability::PerCall);
+        let stopped = crate::persistence::load_from(&storage, dir, None, policy);
+        assert!(
+            stopped.is_err(),
+            "the segment after the save is not created"
+        );
+        let (_, folders, unsealed) = quarantine_of(&path);
+        assert!(unsealed, "the repair's marker stands");
+        let folder = journal_path(&path)
+            .unwrap()
+            .join("quarantine")
+            .join(&folders[0]);
+
+        let policy = if repairs {
+            policy
+        } else {
+            JournalPolicy::Replay(Durability::PerCall)
+        };
+        let says = |opened: &Collection, report: &Recovery, finishes: &str| {
+            assert_eq!(ids(opened), kept_ids(calls));
+            let [warning]: [String; 1] = report.journal_warnings(dir).try_into().unwrap();
+            let named = format!("The journal of the directory {dir} was damaged at byte 0 of ");
+            assert!(warning.starts_with(&named), "{warning}");
+            let ending = format!(
+                " was set aside in {} by a repair that stopped before it finished. {finishes}",
+                folder.display()
+            );
+            assert!(warning.ends_with(&ending), "{warning}");
+        };
+        let refusing = RefusingStorage::at(&path, io::ErrorKind::PermissionDenied);
+        let (opened, report) = crate::persistence::load_from(&refusing, dir, None, policy).unwrap();
+        assert!(report.read_only.is_some());
+        says(
+            &opened,
+            &report,
+            "load(repair=True) finishes that repair once the directory no longer opens read only.",
+        );
+        assert!(quarantine_of(&path).2);
+        drop(opened);
+
+        let (opened, report) = Collection::recover_with(dir, None, policy).unwrap();
+        says(
+            &opened,
+            &report,
+            if repairs {
+                "This load finished that repair."
+            } else {
+                "load(repair=True) finishes that repair."
+            },
+        );
+        assert_eq!(quarantine_of(&path).2, !repairs);
+        if !repairs {
+            opened.checkpoint().unwrap();
+        }
+        drop(opened);
+        let (opened, report) = plain(&path).unwrap();
+        assert_eq!(ids(&opened), kept_ids(calls));
+        assert!(report.notes.is_empty(), "{:?}", report.notes);
+    }
+}
+
 /// A journal of format version 1 with a corrupt middle is repaired the same
 /// way: every record before the damaged one is kept, since version 1 frames
 /// no call, the bytes from it on are set aside in the quarantine of the new
@@ -654,6 +848,94 @@ fn a_stale_segment_whose_header_does_not_read_is_set_aside_alone() {
         matches!(refused, Error::JournalHeaderInvalid { .. }) && message.contains("repair=True"),
         "{message}"
     );
+}
+
+/// Add a call to the journaled directory at `path`, whose journal holds one
+/// segment with no record, and damage the call's first record.
+fn damage_a_new_call(path: &Path) {
+    let (collection, _) = plain(path).unwrap();
+    let added = collection.add_records(vec![record(100)], vec![], false);
+    assert_eq!(added.total_errors, 0, "{:?}", added.errors);
+    drop(collection);
+    let mut segments = Segments::of(path);
+    assert_eq!(segments.numbers.len(), 1);
+    segments.bytes[0][SEGMENT_HEADER_BYTES + JOURNAL_RECORD_HEADER_BYTES] ^= 1;
+    put_back(path, &segments);
+    assert!(plain(path).is_err(), "a plain load refuses the damage");
+}
+
+/// A journaled directory at `path` of two calls and a checkpoint, with the
+/// segment that the checkpoint deletes, which is given back.
+fn checkpointed(path: &Path) -> Segments {
+    journaled(path, 2);
+    let old = Segments::of(path);
+    plain(path).unwrap().0.checkpoint().unwrap();
+    old
+}
+
+/// The files of the folder `folder` of the quarantine beside `path`.
+fn files_of(path: &Path, folder: &str) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    let quarantine = journal_path(path).unwrap().join("quarantine");
+    files_under(&[&quarantine.join(folder)])
+}
+
+/// A repair of a journal that also holds the segments of another save copies
+/// the damaged part into a folder of its own and moves those segments into
+/// another. The report of the repair counts the damaged part alone, no marker
+/// stays, and the next load opens with what the repair kept.
+#[test]
+fn a_repair_sets_aside_the_segments_of_another_save() {
+    let tmp = TempDir::new("repair-aside");
+    let path = tmp.at("index.zdb");
+    let old = checkpointed(&path);
+    damage_a_new_call(&path);
+    let damaged = Segments::of(&path).bytes[0].len() - SEGMENT_HEADER_BYTES;
+    put_back(&path, &old);
+    let (repaired, report) = repair(&path).unwrap();
+    assert_eq!(ids(&repaired), kept_ids(2));
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+    assert_eq!(report.repair.unwrap().bytes_discarded, damaged as u64);
+    let (_, folders, unsealed) = quarantine_of(&path);
+    assert!(!unsealed && folders.len() == 2, "{folders:?}");
+    let aside = aside_folder(&old);
+    assert!(folders.contains(&aside), "{folders:?}");
+    let [(file, bytes)] = &files_of(&path, &aside)[..] else {
+        panic!("the folder holds the one segment")
+    };
+    assert!(file.ends_with(format!("{:020}.zdbseg", old.numbers[0])));
+    assert_eq!(*bytes, old.bytes[0]);
+    drop(repaired);
+    let (again, report) = plain(&path).unwrap();
+    assert_eq!(ids(&again), kept_ids(2));
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+}
+
+/// A folder that holds segments set aside is not taken for a repair, finished
+/// or not. A load, a repair with nothing to set aside and a repair of damage
+/// each leave it as it is.
+#[test]
+fn a_repair_leaves_a_folder_of_segments_set_aside_as_it_is() {
+    let tmp = TempDir::new("repair-aside");
+    let path = tmp.at("index.zdb");
+    let old = checkpointed(&path);
+    put_back(&path, &old);
+    drop(plain(&path).unwrap());
+    let aside = aside_folder(&old);
+    let held = files_of(&path, &aside);
+    assert_eq!(held.len(), 1);
+    for open in [plain, repair] {
+        let (opened, report) = open(&path).unwrap();
+        assert_eq!(ids(&opened), kept_ids(2));
+        assert!(report.notes.is_empty() && report.repair.is_none());
+        opened.checkpoint().unwrap();
+        drop(opened);
+        assert_eq!(files_of(&path, &aside), held);
+        assert_eq!(quarantine_of(&path).1, std::slice::from_ref(&aside));
+    }
+    damage_a_new_call(&path);
+    let (repaired, _) = repair(&path).unwrap();
+    assert_eq!(ids(&repaired), kept_ids(2));
+    assert_eq!(files_of(&path, &aside), held);
 }
 
 /// A collection a repair load opened holds its directory exclusive for its
@@ -885,6 +1167,7 @@ fn a_version_1_record_whose_install_panics_at_the_upgrade_is_cut() {
             refusal,
             cut_sequence,
             cut_at,
+            ..
         }) => {
             let Error::JournalReplayFailed {
                 sequence, detail, ..
@@ -1004,6 +1287,79 @@ fn a_repair_names_a_record_that_will_not_apply_in_its_own_words() {
         serde_json::from_str(&std::fs::read_to_string(folder.join("repair.json")).unwrap())
             .unwrap();
     assert_eq!(written["damage"]["detail"], json!(words));
+}
+
+/// Where a segment between two others is gone, a repair keeps the records of
+/// the segments before it and sets aside the ones after it. The refusal of a
+/// plain load names the last record that the repair keeps, and the repair, its
+/// warning and its report on the disk name that record, the ones that no file
+/// holds and the ones that were set aside.
+#[test]
+fn a_repair_over_a_missing_segment_names_the_records_it_kept() {
+    let tmp = TempDir::new("repair-gap");
+    let path = tmp.at("index.zdb");
+    zeusdb_vector_core::set_segment_roll_bytes(256);
+    let collection = Collection::build(declaration(), None);
+    collection
+        .journal_to(path.to_str().unwrap(), Durability::PerCall)
+        .unwrap();
+    zeusdb_vector_core::set_segment_roll_bytes(0);
+    for i in 0..6 {
+        let added = collection.add_records(vec![record(i)], vec![], false);
+        assert_eq!(added.total_errors, 0, "{:?}", added.errors);
+    }
+    drop(collection);
+    let segments = Segments::of(&path);
+    let numbers = segments.numbers.clone();
+    assert!(numbers.len() >= 4, "{numbers:?}");
+    std::fs::remove_file(&segments.files[1]).unwrap();
+    // Each call is a record and its commit, so the calls through a sequence
+    // are half as many.
+    let (kept, cut, end) = (numbers[1] - 1, numbers[2], 12);
+    assert!(cut > numbers[1]);
+
+    let refusal = plain(&path)
+        .err()
+        .expect("a plain load refuses a gap in the run of segments");
+    let words = format!(
+        " Restore the journal from a copy, or load the directory with repair=True, which keeps \
+         every record through {kept}, cuts the journal at byte 0 of the file holding record \
+         {cut}, and sets aside record {cut} and every record after it in the journal's \
+         quarantine folder."
+    );
+    assert!(refusal.to_string().ends_with(&words), "{refusal}");
+
+    let (repaired, report) = repair(&path).unwrap();
+    assert_eq!(repaired.len() as u64, kept / 2);
+    let made = report.repair.clone().unwrap();
+    assert_eq!((made.kept_through, made.discarded_from), (kept, Some(cut)));
+    assert_eq!(made.records_discarded, (end - cut).div_ceil(2));
+    let folder = made.quarantine.clone().unwrap();
+    let warning = report.repair_warning("index.zdb").unwrap();
+    let words = format!(
+        " Every journal record through {kept} was kept. No file of the journal holds the records \
+         from {} through {}. Every one from record {cut} on, {} bytes with {} whole changes, was \
+         set aside in {}. The journal was cut there and a checkpoint written.",
+        kept + 1,
+        cut - 1,
+        made.bytes_discarded,
+        made.records_discarded,
+        folder.display()
+    );
+    assert!(warning.ends_with(&words), "{warning}");
+    let written: Value =
+        serde_json::from_str(&std::fs::read_to_string(folder.join("repair.json")).unwrap())
+            .unwrap();
+    assert_eq!(written["kept_through"], json!(kept));
+    assert_eq!(written["cut"]["sequence"], json!(cut));
+
+    // The journal goes on after the last record that the repair kept.
+    assert_eq!(Segments::of(&path).numbers, [kept + 1]);
+    let held = ids(&repaired);
+    drop(repaired);
+    let (again, report) = plain(&path).unwrap();
+    assert_eq!(ids(&again), held);
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
 }
 
 /// A break of the run of segments, being a first segment whose last call

@@ -90,8 +90,8 @@ const NO_READABLE_RECORD: &str =
 // ============================================================================
 
 /// A journaled collection holds its directory for its life. A second
-/// collection in the same process is refused whatever it asks: a load, the
-/// checkpoint alone and a save into the directory by the lock, and a journal
+/// collection in the same process is refused whatever it asks: a load and the
+/// checkpoint alone by the lock, and a save into the directory and a journal
 /// opened there, before the lock, by the journal beside the directory.
 /// Dropping the first lets the directory go.
 #[test]
@@ -112,7 +112,11 @@ fn a_journaled_collection_holds_its_directory_against_a_second_handle() {
     );
     let second = Collection::build(declaration(), None);
     add(&second, "b");
-    locked(second.save(dir), "a save into the directory");
+    let refused = second
+        .save(dir)
+        .expect_err("a save into the directory is refused")
+        .to_string();
+    assert!(refused.starts_with("A journal sits beside"), "{refused}");
     let refused = second
         .journal_to(dir, Durability::PerCall)
         .expect_err("a journal there is refused")
@@ -429,8 +433,9 @@ fn wait_for_word(file: &Path, word: &str) {
     panic!("the child never wrote {word} to {}", file.display());
 }
 
-/// Another process holding the journal refuses this one's load at once,
-/// and the load opens once it lets go, holding what it recorded.
+/// Another process holding the journal refuses this one's load at once, its
+/// journal beside the directory refuses this one's save there, and the load
+/// opens once it lets go, holding what it recorded.
 #[test]
 fn another_process_holding_the_journal_refuses_a_load() {
     let temp = TempDir::new("lock-tests");
@@ -443,10 +448,10 @@ fn another_process_holding_the_journal_refuses_a_load() {
         "a load in another process",
     );
     let other = Collection::build(declaration(), None);
-    locked(
+    assert!(matches!(
         other.save(dir.to_str().unwrap()),
-        "a save in another process",
-    );
+        Err(Error::SaveTargetJournaled { .. })
+    ));
 
     std::fs::write(dir.with_extension("go"), "").unwrap();
     assert!(holder.wait().unwrap().success());

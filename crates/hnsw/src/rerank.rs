@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
-use zeusdb_vector_core::{farthest_if_nan, CodeKernel, PqMetric, PQ};
+use zeusdb_vector_core::{farthest_if_nan, on_threads, CodeKernel, PqMetric, PQ};
 /// The three terms of the default rerank fetch.
 ///
 /// A rerank fetch has to be deep enough to contain the true neighbours in the
@@ -741,70 +741,72 @@ pub(crate) fn measure_rerank_fetches(
 
     // One rank list per query, in true neighbour order, so that the pool for a
     // page is a prefix of each of them.
-    let per_query: Vec<Vec<usize>> = query_ids
-        .par_iter()
-        .map(|&qi| {
-            let query = &sample[qi];
+    let per_query: Vec<Vec<usize>> = on_threads(|| {
+        query_ids
+            .par_iter()
+            .map(|&qi| {
+                let query = &sample[qi];
 
-            // The exact top_k, the query itself excluded. A running list of the
-            // best few costs one comparison per record and no sort of the
-            // sample.
-            let mut best: Vec<(f32, usize)> = Vec::with_capacity(top_k + 1);
-            for (i, vector) in sample.iter().enumerate().take(records) {
-                if i == qi {
-                    continue;
-                }
-                let d = distance(query, vector);
-                if best.len() < top_k {
-                    best.push((d, i));
-                    if best.len() == top_k {
-                        best.sort_by(|a, b| a.0.total_cmp(&b.0));
-                    }
-                } else if d < best[top_k - 1].0 {
-                    let at = best.partition_point(|entry| entry.0 <= d);
-                    best.insert(at, (d, i));
-                    best.truncate(top_k);
-                }
-            }
-            if best.len() < top_k {
-                best.sort_by(|a, b| a.0.total_cmp(&b.0));
-            }
-
-            // The ADC ordering the search would traverse, over the same records
-            // and with the query excluded from it as well. The kernel holds the
-            // query's table on this worker's thread until the scores are taken.
-            let kernel = match CodeKernel::new(pq.clone(), metric, query) {
-                Ok(kernel) => kernel,
-                Err(_) => return Vec::new(),
-            };
-            let adc: Vec<f32> = codes
-                .iter()
-                .take(records)
-                .enumerate()
-                .map(|(i, code)| {
+                // The exact top_k, the query itself excluded. A running list of the
+                // best few costs one comparison per record and no sort of the
+                // sample.
+                let mut best: Vec<(f32, usize)> = Vec::with_capacity(top_k + 1);
+                for (i, vector) in sample.iter().enumerate().take(records) {
                     if i == qi {
-                        return f32::INFINITY;
+                        continue;
                     }
-                    kernel.score(code)
-                })
-                .collect();
-            drop(kernel);
+                    let d = distance(query, vector);
+                    if best.len() < top_k {
+                        best.push((d, i));
+                        if best.len() == top_k {
+                            best.sort_by(|a, b| a.0.total_cmp(&b.0));
+                        }
+                    } else if d < best[top_k - 1].0 {
+                        let at = best.partition_point(|entry| entry.0 <= d);
+                        best.insert(at, (d, i));
+                        best.truncate(top_k);
+                    }
+                }
+                if best.len() < top_k {
+                    best.sort_by(|a, b| a.0.total_cmp(&b.0));
+                }
 
-            // Ranks come off a sorted copy rather than a scan per neighbour.
-            // The scan is one pass over the sample for every true neighbour,
-            // which is affordable at a page of ten and is not at a page of a
-            // hundred, and one sort serves every page.
-            let mut ordered = adc.clone();
-            ordered.sort_unstable_by(|a, b| a.total_cmp(b));
+                // The ADC ordering the search would traverse, over the same records
+                // and with the query excluded from it as well. The kernel holds the
+                // query's table on this worker's thread until the scores are taken.
+                let kernel = match CodeKernel::new(pq.clone(), metric, query) {
+                    Ok(kernel) => kernel,
+                    Err(_) => return Vec::new(),
+                };
+                let adc: Vec<f32> = codes
+                    .iter()
+                    .take(records)
+                    .enumerate()
+                    .map(|(i, code)| {
+                        if i == qi {
+                            return f32::INFINITY;
+                        }
+                        kernel.score(code)
+                    })
+                    .collect();
+                drop(kernel);
 
-            best.iter()
-                .map(|&(_, neighbour)| {
-                    let target = adc[neighbour];
-                    1 + ordered.partition_point(|&d| d < target)
-                })
-                .collect::<Vec<usize>>()
-        })
-        .collect();
+                // Ranks come off a sorted copy rather than a scan per neighbour.
+                // The scan is one pass over the sample for every true neighbour,
+                // which is affordable at a page of ten and is not at a page of a
+                // hundred, and one sort serves every page.
+                let mut ordered = adc.clone();
+                ordered.sort_unstable_by(|a, b| a.total_cmp(b));
+
+                best.iter()
+                    .map(|&(_, neighbour)| {
+                        let target = adc[neighbour];
+                        1 + ordered.partition_point(|&d| d < target)
+                    })
+                    .collect::<Vec<usize>>()
+            })
+            .collect()
+    });
 
     if per_query.iter().all(|ranks| ranks.is_empty()) {
         return None;

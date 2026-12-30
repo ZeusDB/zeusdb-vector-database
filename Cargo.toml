@@ -28,7 +28,7 @@ resolver = "2"
 members = ["crates/*", "bindings/*"]
 
 [workspace.package]
-version = "0.15.1"
+version = "0.15.2"
 edition = "2021"
 # The same licence pyproject.toml declares, LICENSE holds and NOTICE restates.
 # cargo-deny reads this field. The wheel's metadata is unaffected, because
@@ -95,6 +95,9 @@ wide = "1"
 tracing = "0.1"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "json", "time", "ansi", "registry"] }
+# The pattern that a log filter can name for the value of a field. It is the
+# crate that tracing-subscriber matches such a pattern with.
+matchers = "0.2"
 tempfile = "3"
 
 # The profile the wheel is built with.

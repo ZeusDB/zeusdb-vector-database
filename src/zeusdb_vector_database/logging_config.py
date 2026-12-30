@@ -3,26 +3,45 @@
 # Smart Auto-Configuration for ZeusDB Vector Database Logging
 # ============================================================================
 
+"""The setup of logging, and ``get_logger()`` for records of your own.
+
+The first import of the package sets logging up. To choose the level,
+the format, and the destination, set environment variables before it.
+For the variables, see
+https://docs.zeusdb.com/en/latest/vector_database/logging.html.
+"""
+
 import logging
 import os
 import sys
+import io
 import json
 import calendar
 import datetime
 import errno
 import math
 import time
+import warnings
 from typing import Dict, Any
-from threading import Lock
+from threading import Lock, get_native_id
 import shutil
+
+from . import _engine
+
+if os.name == 'nt':
+    import msvcrt
 
 # Module-level flag for clean state management
 _logging_configured = False
 _config_lock = Lock()
 
+# The handler that writes the log file for the Python layer, where it opened one.
+# A reload of this module keeps it.
+_log_file_handler = globals().get('_log_file_handler')
+
 # The published name for the auto-logging disable flag, and its deprecated
-# alias. Both layers read both, so the documented variable works and a process
-# that set the alias keeps working.
+# alias. Both are read, so the documented variable works and a process that set
+# the alias keeps working.
 _DISABLE_AUTOLOG_VAR = 'ZEUSDB_DISABLE_AUTO_LOGGING'
 _DISABLE_AUTOLOG_VAR_DEPRECATED = 'ZEUSDB_DISABLE_AUTOLOG'
 
@@ -36,14 +55,22 @@ def _autolog_disabled() -> bool:
     )
 
 
-def _or_none(read):
-    """What read() gives, or None where it raises OSError, as os.getcwd()
-    and os.path.abspath of a relative path do where the working folder is
-    gone."""
-    try:
-        return read()
-    except OSError:
-        return None
+def _unknown(name, typed, valid, default):
+    """The notice of the variable name, whose value typed is not one it takes."""
+    return f"Invalid {name}={typed!r}. Valid {valid}. Using default: {default}"
+
+
+def _flag_notices():
+    """A notice for each disable flag that says neither yes nor no."""
+    known = ('', 'true', '1', 'yes', 'false', '0', 'no', 'off')
+    typed = {name: os.getenv(name, '') for name in (_DISABLE_AUTOLOG_VAR, _DISABLE_AUTOLOG_VAR_DEPRECATED)}
+    return [_unknown(name, value, 'values: true/false, 1/0, yes/no', 'false')
+            for name, value in typed.items() if value.strip().lower() not in known]
+
+
+def _give_notice(text):
+    """Tell the user text, at the line that imports the package."""
+    warnings.warn(text, UserWarning, stacklevel=4)
 
 
 def _names_a_folder(path):
@@ -64,8 +91,8 @@ def _auto_configure_logging():
 
     Also coordinates Python + Rust logging for consistency.
 
-    Private. Called once from the package __init__ before the Rust extension is
-    imported, and never intended as a user entry point.
+    Private. Called once from the package __init__, and never intended as a user
+    entry point.
     """
     global _logging_configured
 
@@ -75,21 +102,22 @@ def _auto_configure_logging():
 
         # Respect disable flag early
         disabled = _autolog_disabled()
-
-        # Always compute environment and config (needed for Rust coordination)
-        env_context = _detect_environment()
-        config = _get_smart_defaults(env_context)
-        
-        # Prep Rust unless auto-logging is disabled, so it initializes correctly
-        # when extension loads
-        # This ensures consistent Python+Rust logging even in enterprise environments
+        notices = _flag_notices()
         if not disabled:
+            config = _get_smart_defaults(_detect_environment())
+            notices += config['notices']
+
+        # Where a notice is an error, as under python -W error, the import ends
+        # here with nothing set up.
+        for notice in notices:
+            _give_notice(notice)
+
+        if not disabled:
+            # Only attach Python handlers if we really should (respects enterprise setups)
+            if _should_configure_logging():
+                _configure_python_logging(config)
             _configure_rust_logging(config)
-        
-        # Only attach Python handlers if we really should (respects enterprise setups)
-        if not disabled and _should_configure_logging():
-            _configure_python_logging(config)
-        
+
         _logging_configured = True
 
 def _detect_environment() -> str:
@@ -132,7 +160,7 @@ def _detect_environment() -> str:
 # spelling, and ZEUSDB_LOG_LEVEL=warn and ZEUSDB_LOG_LEVEL=warning name the
 # same level in both.
 #
-# This is the Python half of the table. `canonical_level` in bindings/python/src/
+# This is the Python half of the table. `known_level` in bindings/python/src/
 # logging.rs is the Rust half, and it reads every spelling here as the same level.
 _LEVEL_ALIASES = {
     'WARN': 'WARNING',
@@ -149,12 +177,7 @@ _LEVEL_ALIASES = {
 
 def _canonical_level(level: str) -> str:
     """One level name from any spelling of it, or, if unknown, the name
-    stripped and upper cased.
-
-    An unknown name is not replaced, so the caller's validation reports the
-    name the user typed, stripped and in upper case, rather than a substitute
-    for it.
-    """
+    stripped and upper cased."""
     upper = level.strip().upper()
     return _LEVEL_ALIASES.get(upper, upper)
 
@@ -163,6 +186,7 @@ def _get_smart_defaults(env_context: str) -> Dict[str, Any]:
     """
     Get smart defaults based on environment context.
     Environment variables override defaults wherever their value is valid.
+    config['notices'] holds a text for each variable whose value is not.
     """
     # Base configuration for each environment
     defaults = {
@@ -205,57 +229,62 @@ def _get_smart_defaults(env_context: str) -> Dict[str, Any]:
     
     config = defaults.get(env_context, defaults['development']).copy()
     
-    # Environment variable overrides with validation
-    env_level = _canonical_level(os.getenv('ZEUSDB_LOG_LEVEL', config['level']))
-    
-    # Validate log level
-    valid_levels = {'DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL', 'TRACE'}
-    if env_level not in valid_levels:
-        # Fallback to default - we can't log the warning yet since logging isn't configured
-        # But we can store it for later logging once the system is set up
-        config['_invalid_log_level'] = env_level
-        env_level = config['level']
-    
+    config['notices'] = notices = []
+
+    # Environment variable overrides with validation. An empty value is an
+    # unset one.
+    env_level = os.getenv('ZEUSDB_LOG_LEVEL', '')
+    level = _canonical_level(env_level)
+    if level in _LEVEL_ALIASES.values():
+        config['level'] = level
+    elif level:
+        notices.append(_unknown(
+            'ZEUSDB_LOG_LEVEL', env_level,
+            'levels: DEBUG, INFO, WARNING, ERROR, CRITICAL, TRACE', config['level']))
+
     # Handle TRACE level: Keep it for Rust, but use DEBUG for Python (since Python doesn't have TRACE)
-    if env_level == 'TRACE':
-        config['level'] = 'DEBUG'  # Python side uses DEBUG
-        config['_rust_level'] = 'TRACE'  # Store original for Rust
-    else:
-        config['level'] = env_level
-    
-    # Validate log format
-    env_format = os.getenv('ZEUSDB_LOG_FORMAT', config['format']).lower()
-    valid_formats = {'human', 'json'}
-    if env_format not in valid_formats:
-        config['_invalid_log_format'] = env_format
-        env_format = config['format']
-    config['format'] = env_format
-    
+    config['rust_level'] = config['level']
+    if config['level'] == 'TRACE':
+        config['level'] = 'DEBUG'
+
+    env_format = os.getenv('ZEUSDB_LOG_FORMAT', '')
+    if env_format.lower() in ('human', 'json'):
+        config['format'] = env_format.lower()
+    elif env_format:
+        notices.append(_unknown(
+            'ZEUSDB_LOG_FORMAT', env_format, 'formats: human, json', config['format']))
+
     config['log_file'] = os.getenv('ZEUSDB_LOG_FILE')
 
     # ZEUSDB_LOG_TARGET names where the engine's records go. Its default is
-    # file where a log file is set and not empty, and stderr otherwise. A
-    # value the engine does not recognise, an empty one among them, is
-    # replaced by that default in _configure_rust_logging, as an
-    # unrecognised format is.
-    config['_default_log_target'] = 'file' if config['log_file'] else 'stderr'
-    env_target = os.getenv('ZEUSDB_LOG_TARGET')
-    if env_target is not None and env_target.lower() not in {'stdout', 'stderr', 'file'}:
-        config['_invalid_log_target'] = env_target.lower()
-    
+    # file where a log file is set and not empty, and stderr otherwise.
+    config['target'] = 'file' if config['log_file'] else 'stderr'
+    env_target = os.getenv('ZEUSDB_LOG_TARGET', '')
+    if env_target.lower() in ('stdout', 'stderr', 'file'):
+        config['target'] = env_target.lower()
+    elif env_target:
+        notices.append(_unknown(
+            'ZEUSDB_LOG_TARGET', env_target, 'targets: stdout, stderr, file', config['target']))
+
+    # ZEUSDB_LOG_ROTATION says whether the engine starts a new file each day.
+    env_rotation = os.getenv('ZEUSDB_LOG_ROTATION', '')
+    rotation = env_rotation.strip().lower()
+    config['daily'] = rotation == 'daily'
+    if rotation not in ('', 'daily', 'never'):
+        notices.append(_unknown(
+            'ZEUSDB_LOG_ROTATION', env_rotation, 'values: daily, never', 'never'))
+
     # Special handling for boolean environment variables with validation
-    console_env = os.getenv('ZEUSDB_LOG_CONSOLE')
-    if console_env is not None:
-        console_value = console_env.lower()
-        if console_value in ('true', '1', 'yes', 'on'):
-            config['console_output'] = True
-        elif console_value in ('false', '0', 'no', 'off'):
-            config['console_output'] = False
-        else:
-            # Invalid boolean value
-            config['_invalid_console_setting'] = console_env
-            # Keep default value
-    
+    env_console = os.getenv('ZEUSDB_LOG_CONSOLE', '')
+    if env_console.lower() in ('true', '1', 'yes', 'on'):
+        config['console_output'] = True
+    elif env_console.lower() in ('false', '0', 'no', 'off'):
+        config['console_output'] = False
+    elif env_console:
+        notices.append(_unknown(
+            'ZEUSDB_LOG_CONSOLE', env_console, 'values: true/false, 1/0, yes/no, on/off',
+            str(config['console_output']).lower()))
+
     return config
 
 
@@ -275,73 +304,41 @@ def _should_configure_logging() -> bool:
     if root_logger.handlers:
         return False
     
-    # Check if the zeusdb logger already has handlers
-    zeusdb_logger = logging.getLogger('zeusdb')
-    if zeusdb_logger.handlers:
-        return False
-    
-    return True
+    # Check if a logger of ZeusDB already has a handler that this module did not make
+    return all(
+        type(handler).__module__ == __name__
+        for name in ('zeusdb', 'zeusdb.vector')
+        for handler in logging.getLogger(name).handlers
+    )
 
 def _configure_rust_logging(config: Dict[str, Any]) -> None:
-    """
-    Configure Rust tracing by setting environment variables.
-    
-    This ensures Rust and Python use consistent logging levels and formats.
-    MUST be called BEFORE any Rust imports.
-    """
-    
+    """Set the engine's logging up with the settings the Python layer has."""
     # Map Python log levels to Rust tracing levels (including TRACE support)
     py2rs = {
         "CRITICAL": "error",
-        "ERROR": "error", 
+        "ERROR": "error",
         "WARNING": "warn",
         "INFO": "info",
         "DEBUG": "debug",
         "TRACE": "trace"  # Support TRACE level for Rust
     }
-    
-    # Use stored Rust level if available (for TRACE support), otherwise map from Python level
-    if '_rust_level' in config:
-        rust_level = config['_rust_level'].lower()
-    else:
-        rust_level = py2rs.get(config['level'], "warn")
-    # Defaulted rather than assigned, so a value the user set is the value the
-    # Rust side reads. That spelling need not be one `EnvFilter` accepts, such
-    # as `warning`, and `canonical_level` in bindings/python/src/logging.rs
-    # resolves it there to a level the filter reads.
-    #
-    # Overwriting it here would work for that case and break another: this
-    # function is idempotent only if what it writes is what it would read back,
-    # and `critical` written back as `error` reads back as ERROR rather than
-    # CRITICAL.
-    #
-    # A level, a format or a target the user set that this module does not
-    # recognise is replaced by its default, which for a level and a format
-    # is the one the Python side fell back to, since the Rust side would fall
-    # back on its own, to warn and to human records on stderr. A level is
-    # written in its Python spelling, which both sides read as the same level
-    # and which reads back unchanged.
-    if '_invalid_log_level' in config:
-        os.environ["ZEUSDB_LOG_LEVEL"] = config['level']
-    if '_invalid_log_format' in config:
-        os.environ["ZEUSDB_LOG_FORMAT"] = config['format']
-    if '_invalid_log_target' in config:
-        os.environ["ZEUSDB_LOG_TARGET"] = config['_default_log_target']
-    os.environ.setdefault("ZEUSDB_LOG_LEVEL", rust_level)
-    os.environ.setdefault("ZEUSDB_LOG_FORMAT", config['format'])
-    
-    # Configure Rust log destination to match Python
-    if config.get('log_file'):
-        os.environ.setdefault("ZEUSDB_LOG_TARGET", "file")
-        os.environ.setdefault("ZEUSDB_LOG_FILE", config['log_file'])
-    else:
-        os.environ.setdefault("ZEUSDB_LOG_TARGET", "stderr")
-
+    _engine._start_logging(
+        level=py2rs[config['rust_level']],
+        json=config['format'] == 'json',
+        target=config['target'],
+        log_file=config['log_file'] or 'zeusdb.log',
+        daily=config['daily'],
+    )
 
 
 def _configure_python_logging(config: Dict[str, Any]):
-    """Configure Python logging with immediate duplicate prevention and enhanced error handling."""
-    
+    """Configure Python logging.
+
+    A record goes to the log file, where one is set and opens, and to the
+    console, where the console is on or no such file is open.
+    """
+    global _log_file_handler
+
     # Get our hierarchical logger
     logger = logging.getLogger('zeusdb.vector')
     logger.setLevel(getattr(logging, config['level']))
@@ -349,158 +346,204 @@ def _configure_python_logging(config: Dict[str, Any]):
     # Prevent duplicate logs immediately when we add handlers
     logger.propagate = False
     logger.handlers.clear()  # Avoid dupes if init runs twice
-    
-    # Create appropriate handlers
-    handlers = []
-    
-    # Console handler (if enabled)
-    if config['console_output']:
-        console_handler = logging.StreamHandler(sys.stderr)
-        console_handler.setLevel(getattr(logging, config['level']))
-        handlers.append(console_handler)
-    
-    # File handler (if specified) with enhanced error context and logging
-    if config.get('log_file'):
-        log_file_path = config['log_file']
-        log_dir = os.path.dirname(log_file_path)
-        
+
+    console_handler = _ConsoleHandler()
+    file_handler = None
+    file_error = None
+    if config['log_file']:
         try:
-            # A path that names a folder names no file. It is refused here,
-            # before any folder is made, and handled below as a file that
-            # cannot be opened.
-            if _names_a_folder(log_file_path):
-                raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), log_file_path)
+            file_handler = _open_log_file(config['log_file'])
+        except OSError as e:
+            file_error = e
 
-            # Ensure directory exists
-            if log_dir:
-                os.makedirs(log_dir, exist_ok=True)
-            
-            file_handler = logging.FileHandler(log_file_path)
-            file_handler.setLevel(getattr(logging, config['level']))
-            handlers.append(file_handler)
-            
-        except (OSError, PermissionError) as e:
-            # Gather detailed error context. The working folder
-            # is read in a guard, since where it is gone os.getcwd() raises
-            # and so does os.path.abspath of a relative path, and a field it
-            # cannot give reads 'unknown'.
-            absolute_path = _or_none(lambda: os.path.abspath(log_file_path))
-            parent_dir = log_dir if log_dir else _or_none(os.getcwd)
-            error_context = {
-                'attempted_path': log_file_path,
-                'absolute_path': absolute_path if absolute_path is not None else 'unknown',
-                'parent_dir': parent_dir if parent_dir is not None else 'unknown',
-                'parent_dir_exists': parent_dir is not None and os.path.exists(parent_dir),
-                'parent_dir_writable': None,
-                'disk_space_available': None,
-                'error_type': type(e).__name__,
-                'error_code': getattr(e, 'errno', None)
-            }
-            
-            # Check parent directory permissions if it exists
-            if log_dir and os.path.exists(log_dir):
-                try:
-                    error_context['parent_dir_writable'] = os.access(log_dir, os.W_OK)
-                except OSError:
-                    error_context['parent_dir_writable'] = False
-            
-            # Check available disk space (cross-platform)
-            try:
-                target_dir = log_dir if log_dir and os.path.exists(log_dir) else os.getcwd()
-                usage = shutil.disk_usage(target_dir)
-                error_context['disk_space_available'] = usage.free
-            except Exception:
-                pass  # Disk space check failed, but that's not critical
-            
-            # Fallback to console if file creation fails
-            if not config['console_output']:
-                # No console output configured, so we need to create an emergency console handler
-                console_handler = logging.StreamHandler(sys.stderr)
-                console_handler.setLevel(logging.ERROR)  # Only errors for fallback
-                console_handler.setFormatter(_create_formatter(config))
-                logger.addHandler(console_handler)
-                
-                # Log the detailed error through the emergency handler
-                logger.error(
-                    "Failed to create log file '%s': %s. Error context: parent_dir='%s', "
-                    "parent_exists=%s, parent_writable=%s, disk_space=%s, error_code=%s",
-                    error_context['attempted_path'],
-                    str(e),
-                    error_context['parent_dir'],
-                    error_context['parent_dir_exists'],
-                    error_context['parent_dir_writable'],
-                    f"{error_context['disk_space_available']:,} bytes" if error_context['disk_space_available'] else "unknown",
-                    error_context['error_code']
-                )
-                return  # Early return since we've set up the fallback handler
-            else:
-                # Console output was already enabled, store error context for later logging
-                config['_file_handler_error'] = {
-                    'exception': str(e),
-                    'context': error_context
-                }
-    
     # Configure formatters and attach handlers
-    for handler in handlers:
-        formatter = _create_formatter(config)
-        handler.setFormatter(formatter)
-        logger.addHandler(handler)
-    
-    # Log any validation warnings or file errors that occurred during setup
-    _log_setup_warnings(logger, config)
-    
-    # Configure warning capture where the level is DEBUG or INFO and the console is on
-    if config['level'] in ('DEBUG', 'INFO') and config['console_output']:
-        logging.captureWarnings(True)
-        warnings_logger = logging.getLogger('py.warnings')
-        warnings_logger.setLevel(logging.WARNING)
+    for handler in (console_handler, file_handler):
+        if handler is not None:
+            handler.setLevel(getattr(logging, config['level']))
+            handler.setFormatter(_create_formatter(config))
+    if config['console_output'] or file_handler is None:
+        logger.addHandler(console_handler)
+    else:
+        file_handler.after = console_handler
+    if file_handler is not None:
+        logger.addHandler(file_handler)
+    _log_file_handler = file_handler
+
+    if file_error is not None:
+        _log_file_error(logger, config['log_file'], file_error)
 
 
-def _log_setup_warnings(logger: logging.Logger, config: Dict[str, Any]) -> None:
-    """Log any warnings or errors that occurred during configuration setup."""
-    
-    # Log invalid environment variable warnings
-    if config.get('_invalid_log_level'):
-        logger.warning(
-            "Invalid ZEUSDB_LOG_LEVEL='%s'. Valid levels: DEBUG, INFO, WARNING, ERROR, CRITICAL, TRACE. Using default: %s",
-            config['_invalid_log_level'], config['level']
-        )
-    
-    if config.get('_invalid_log_format'):
-        logger.warning(
-            "Invalid ZEUSDB_LOG_FORMAT='%s'. Valid formats: human, json. Using default: %s",
-            config['_invalid_log_format'], config['format']
-        )
+def _open_log_file(path):
+    """Open the log file and make its folder.
 
-    if config.get('_invalid_log_target'):
-        logger.warning(
-            "Invalid ZEUSDB_LOG_TARGET='%s'. Valid targets: stdout, stderr, file. Using default: %s",
-            config['_invalid_log_target'], config['_default_log_target']
-        )
-    
-    if config.get('_invalid_console_setting'):
-        logger.warning(
-            "Invalid ZEUSDB_LOG_CONSOLE='%s'. Valid values: true/false, 1/0, yes/no, on/off. Using default: %s",
-            config['_invalid_console_setting'], config['console_output']
-        )
-    
-    # Log file handler error with detailed context (if console output was already enabled)
-    if config.get('_file_handler_error'):
-        error_info = config['_file_handler_error']
-        context = error_info['context']
-        
-        logger.error(
-            "Could not create log file '%s': %s. Using console logging only. "
-            "Diagnostic info - Parent dir: '%s' (exists: %s, writable: %s), "
-            "Available space: %s, Error code: %s",
-            context['attempted_path'],
-            error_info['exception'],
-            context['parent_dir'],
-            context['parent_dir_exists'],
-            context['parent_dir_writable'],
-            f"{context['disk_space_available']:,} bytes" if context['disk_space_available'] else "unknown",
-            context['error_code']
-        )
+    Args:
+        path: The value of ZEUSDB_LOG_FILE.
+
+    Returns:
+        _LogFileHandler: The handler that writes the file.
+
+    Raises:
+        OSError: If path names a folder, or if the file cannot be opened.
+    """
+    # A path that names a folder names no file, so it is refused before any
+    # folder is made.
+    if _names_a_folder(path):
+        raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), path)
+
+    # Ensure directory exists
+    log_dir = os.path.dirname(path)
+    if log_dir:
+        os.makedirs(log_dir, exist_ok=True)
+    return _LogFileHandler(path)
+
+
+def _log_file_error(logger: logging.Logger, path, error) -> None:
+    """Log that the log file cannot be opened, with detailed context."""
+    parent_dir = os.path.dirname(path)
+    exists = os.path.exists(parent_dir)
+    writable = os.access(parent_dir, os.W_OK) if exists else None
+    if not parent_dir:
+        # A bare name is in the working folder, which may be gone.
+        try:
+            parent_dir, exists = os.getcwd(), True
+        except OSError:
+            parent_dir = 'unknown'
+
+    # Check available disk space (cross-platform)
+    try:
+        space = f"{shutil.disk_usage(parent_dir if exists else os.getcwd()).free:,} bytes"
+    except Exception:
+        space = 'unknown'  # Disk space check failed, but that's not critical
+
+    logger.error(
+        "Could not create log file '%s': %s. Using console logging only. "
+        "Diagnostic info - Parent dir: '%s' (exists: %s, writable: %s), "
+        "Available space: %s, Error code: %s",
+        path, error, parent_dir, exists, writable, space, error.errno
+    )
+
+
+def shutdown_logging() -> bool:
+    """Write the log records that wait, and close the log file.
+
+    Python does this when it exits. To read or move the file from the same
+    process, or to end the process with ``os._exit()``, make
+    ``shutdown_logging()`` your last call of the package. The file takes
+    no more records after it, and one of ``get_logger()`` that would go
+    there goes to stderr.
+
+    If the file takes nothing for one second, the call gives up, and the
+    records that wait can be lost. Call it again once the file takes
+    records.
+
+    Returns:
+        bool: ``True`` if the call closed the file. ``False`` if no file
+        was open, or if the call gave up.
+    """
+    # Each is None where it gave up.
+    engine = _engine._close_log_file()
+    python = _log_file_handler is not None and _log_file_handler.end(wait=engine is not None)
+    return None not in (engine, python) and (engine or python)
+
+
+class _ConsoleHandler(logging.StreamHandler):
+    """Writes each record to what sys.stderr is at that moment, up to a
+    setStream() that names another stream."""
+
+    def __init__(self):
+        super().__init__()
+        self._stderr = self.stream
+
+    def emit(self, record):
+        if self.stream is self._stderr:
+            self.stream = self._stderr = sys.stderr
+        super().emit(record)
+
+
+def _open_to_append(path, flags):
+    """An opener for Windows, whose descriptor adds each write to the end of
+    the file in one step, as one of os.O_APPEND does on other systems."""
+    # Makes the file, or raises the error that names it.
+    os.close(os.open(path, flags))
+    return msvcrt.open_osfhandle(_engine._append_handle(path), os.O_NOINHERIT)
+
+
+class _AppendFile(io.FileIO):
+    """The log file, open to add to its end alone.
+
+    write() takes the text of a record and gives it to the system in one call.
+    The record is whole in the file, whatever the engine or another process
+    adds to it.
+    """
+
+    def __init__(self, path):
+        super().__init__(path, 'a', opener=_open_to_append if os.name == 'nt' else None)
+        # The thread in a call to the system that writes the file, or None.
+        self.writer = None
+
+    def write(self, text):
+        data = text.encode('utf-8', 'backslashreplace')
+        self.writer = get_native_id()
+        try:
+            while data:
+                data = data[super().write(data):]
+        finally:
+            self.writer = None
+
+
+class _LogFileHandler(logging.FileHandler):
+    """Writes each record to the log file, up to the end() of the file."""
+
+    def __init__(self, path):
+        super().__init__(path, encoding='utf-8')
+        # The handler that takes the records after end(), or None where they
+        # are on the console already.
+        self.after = None
+        self.ended = False
+        # Whether end() has given up on a record that is not written since.
+        self.gave_up = False
+
+    def _open(self):
+        return _AppendFile(self.baseFilename)
+
+    def emit(self, record):
+        if not self.ended:
+            super().emit(record)
+            self.gave_up = False
+        elif self.after is not None:
+            self.after.handle(record)
+
+    def end(self, wait):
+        """Close the file for good, and return whether it was open.
+
+        Leave the file open and return None where another thread is at a
+        record, and the system holds its writes to the file for one second of
+        this wait, or the rest of its work takes 30 seconds. The system does
+        not hold a write while its thread has a processor or waits for one,
+        where _is_scheduled() tells. Where wait is false, or an earlier call
+        has given up on that record, do so at once.
+        """
+        wait = wait and not self.gave_up
+        # How many turns of the wait found a write of that thread that the
+        # system holds, and how many did not. 20 turns take one second, and
+        # 600 take 30.
+        held = other = 0
+        while not self.lock.acquire(timeout=0.05 if wait else 0):
+            writer = getattr(self.stream, 'writer', None)
+            if writer is not None and not _engine._is_scheduled(writer):
+                held += 1
+            else:
+                other += 1
+            if not wait or held == 20 or other == 600:
+                self.gave_up = True
+                return None
+        try:
+            was_open = self.stream is not None
+            self.ended = True
+            self.close()
+            return was_open
+        finally:
+            self.release()
 
 
 # 1970-01-01T00:00:00Z, the instant a record's time is counted from.
@@ -552,7 +595,7 @@ def _create_formatter(config: Dict[str, Any]) -> logging.Formatter:
         
         format_string = ' - '.join(format_parts)
         
-        formatter = logging.Formatter(
+        formatter = _HumanFormatter(
             format_string,
             datefmt='%Y-%m-%d %H:%M:%S'
         )
@@ -567,6 +610,55 @@ def _create_formatter(config: Dict[str, Any]) -> logging.Formatter:
 _RECORD_ATTRIBUTES = frozenset(
     vars(logging.LogRecord("", logging.INFO, "", 0, "", (), None))
 ) | {"message", "asctime"}
+
+
+def _fields(record, own=()):
+    """Each field that a call added to record, as its name and its value.
+
+    A name in own, the names of the record's own parts, gets an underscore
+    after it, and one more for as long as that is the name of another field.
+    """
+    added = {name: value for name, value in vars(record).items() if name not in _RECORD_ATTRIBUTES}
+    for name, value in added.items():
+        written = name
+        while written in own or (written != name and written in added):
+            written += '_'
+        yield written, value
+
+
+def _text(value):
+    """str(value), or a text that names its class where that raises."""
+    try:
+        return str(value)
+    except Exception:
+        return f'<unprintable {type(value).__name__} object>'
+
+
+def _json_text(value, ensure_ascii=True):
+    """The JSON text of a field's value, on one line.
+
+    What JSON has no type for is written as its str(), be it the value or a
+    part of it, and so is a value that JSON cannot hold for another reason,
+    such as a list that holds itself.
+    """
+    options = {'separators': (',', ':'), 'ensure_ascii': ensure_ascii}
+    try:
+        return json.dumps(value, default=_text, allow_nan=False, **options)
+    except Exception:
+        return json.dumps(_text(value), **options)
+
+
+class _HumanFormatter(logging.Formatter):
+    """Human-readable formatter, which writes each field a call added after
+    the message, as name=value.
+
+    Private. The only consumer is _create_formatter in this module.
+    """
+
+    def formatMessage(self, record):
+        fields = [f' {_json_text(str(name), False)[1:-1]}={_json_text(value, False)}'
+                  for name, value in _fields(record)]
+        return super().formatMessage(record) + ''.join(fields)
 
 
 class _JSONFormatter(logging.Formatter):
@@ -610,24 +702,37 @@ class _JSONFormatter(logging.Formatter):
         
         if record.exc_info:
             log_entry['exception'] = self.formatException(record.exc_info)
+        if record.stack_info:
+            log_entry['stack_info'] = self.formatStack(record.stack_info)
         
         # Add any extra fields from the log record
-        for key, value in record.__dict__.items():
-            if key not in _RECORD_ATTRIBUTES:
-                log_entry[key] = value
-        
-        return json.dumps(log_entry, separators=(',', ':'))
+        fields = [f',{json.dumps(str(name))}:{_json_text(value)}' for name, value in _fields(record, log_entry)]
+        return json.dumps(log_entry, separators=(',', ':'))[:-1] + ''.join(fields) + '}'
 
 def get_logger(name: str | None = None) -> logging.Logger:
-    """
-    Get a logger instance for ZeusDB components.
-    
+    """Return a logger of Python's ``logging`` for records of your own.
+
+    Its records follow the level, the format, and the log file that you
+    set for the package. Where no log file is open, they go to stderr. If
+    you set up ``logging`` before the first import of the package, they go
+    to your handlers instead. Pass your own fields in ``extra``. For the
+    settings, see
+    https://docs.zeusdb.com/en/latest/vector_database/logging.html.
+
     Args:
-        name: Optional name suffix (e.g., 'VectorDatabase')
-              If None, returns the base zeusdb.vector logger
-    
+        name (str, optional): The name of the logger, which stands after
+            ``zeusdb.vector.`` in each record. Defaults to ``None``, which
+            gives the logger ``zeusdb.vector``.
+
     Returns:
-        logging.Logger: Configured logger instance
+        logging.Logger: The logger. The same ``name`` gives the same one.
+
+    Example:
+        >>> from zeusdb_vector_database.logging_config import get_logger
+        >>> logger = get_logger("app")
+        >>> logger.warning("Import done", extra={"records": 3})
+        >>> logger.name
+        'zeusdb.vector.app'
     """
     if name:
         return logging.getLogger(f'zeusdb.vector.{name}')
@@ -657,9 +762,11 @@ ZEUSDB_LOG_TARGET: stdout, stderr, file
 
 ZEUSDB_LOG_CONSOLE: true, false, 1, 0, yes, no, on, off
     Default: true (development, jupyter, ci), false (production, testing)
+    Where no log file is open, the console takes the records of the Python
+    layer with false as well
 
 ZEUSDB_LOG_ROTATION: daily, never
-    Default: never. Read by the Rust layer alone, for the file target
+    Default: never. For the records of the Rust layer in the file target
 
 RUST_LOG: a tracing filter
     Read by the Rust layer alone, ahead of ZEUSDB_LOG_LEVEL
@@ -676,6 +783,10 @@ ZEUSDB_DISABLE_AUTOLOG: true, 1, yes
 
 ENVIRONMENT: production, development, testing, or prod, dev, test
     Used for auto-detection if set explicitly
+
+An unknown value of a ZEUSDB_ variable that the import reads gives a
+UserWarning, and the default is used. Where ZEUSDB_DISABLE_AUTO_LOGGING or its
+alias disables the auto-configuration, the import reads these two alone.
 
 USAGE EXAMPLES:
 

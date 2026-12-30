@@ -32,6 +32,7 @@ import time
 import numpy as np
 import pytest
 
+from helpers import WAIT_AT_A_LOCK
 from zeusdb_vector_database import VectorDatabase
 
 DIM = 32
@@ -1366,3 +1367,215 @@ def test_a_filtered_search_never_deadlocks_against_a_writer(tmp_path, probe_mode
     else:
         assert adds >= 1, f"the add loop never completed an add. {seen}"
         assert removes >= 1, f"the remove loop never removed a record. {seen}"
+
+
+# A process that makes the call named first on the engine's threads, forks,
+# and prints how its child ended. The child makes the same call again. A child
+# whose call never returns is ended by its own alarm.
+_FORK_BETWEEN_TWO_CALLS = """
+import os, signal, sys, warnings
+import numpy as np
+from zeusdb_vector_database import VectorDatabase
+warnings.simplefilter("ignore")
+call, path = sys.argv[1:]
+rows = np.random.default_rng(7).standard_normal((1200, 16)).astype(np.float32)
+quantized = {"type": "pq", "subvectors": 8, "training_size": 1000, "storage_mode": "quantized_with_raw"}
+
+def filled(**settings):
+    index = VectorDatabase().create("hnsw", dim=16, expected_size=1200, **settings)
+    assert index.add({"ids": [str(row) for row in range(1200)], "vectors": rows}).is_success()
+    return index
+
+index = filled(quantization_config=quantized)
+index.save(path)
+
+def search():
+    assert [len(page) for page in index.search(rows[:8], top_k=3)] == [3] * 8
+
+def train():
+    assert filled(quantization_config=quantized).is_quantized()
+
+def load():
+    assert len(VectorDatabase().load(path)) == 1200
+
+calls = {"search": search, "train": train, "load": load}
+calls[call]()
+child = os.fork()
+if child == 0:
+    signal.alarm(60)
+    try:
+        calls[call]()
+    except BaseException:
+        os._exit(1)
+    os._exit(0)
+print("the child ended with", os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]))
+"""
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="os.fork exists on POSIX alone")
+@pytest.mark.parametrize("call", ["search", "train", "load"])
+def test_a_forked_child_ends_a_call_that_runs_on_the_engines_threads(call, tmp_path):
+    """A batch search, a training and a load each run a part of their work on
+    the engine's threads. A child process makes each of them after its parent
+    did, and ends."""
+    done = subprocess.run(
+        [sys.executable, "-c", _FORK_BETWEEN_TWO_CALLS, call, str(tmp_path / "index.zdb")],
+        capture_output=True, text=True, timeout=180)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "the child ended with 0"
+
+
+# A process whose thread waits at a lock of an index, forks, and does so again. It
+# prints how its child ended. The child does the same on the index of its parent
+# or on one of its own, as the first argument says. A child whose call never
+# returns is ended by its own alarm.
+_FORK_BETWEEN_TWO_WAITS = WAIT_AT_A_LOCK + """
+import os, signal, sys, warnings
+from zeusdb_vector_database import VectorDatabase
+warnings.simplefilter("ignore")
+
+def create():
+    return VectorDatabase().create("hnsw", dim=64)
+
+index = create()
+wait_at_a_lock(index)
+child = os.fork()
+if child == 0:
+    signal.alarm(60)
+    try:
+        wait_at_a_lock(index if sys.argv[1] == "parent" else create())
+    except BaseException:
+        os._exit(1)
+    os._exit(0)
+wait_at_a_lock(index)
+print("the child ended with", os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]))
+"""
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="os.fork exists on POSIX alone")
+@pytest.mark.parametrize("owner", ["parent", "child"])
+def test_a_forked_child_waits_at_a_lock_of_an_index_as_its_parent_does(owner):
+    """A thread waits at a lock of an index while other threads add to it. A
+    child process that the thread forks does so too, on the index of its parent
+    and on one of its own, and both end."""
+    done = subprocess.run([sys.executable, "-c", _FORK_BETWEEN_TWO_WAITS, owner],
+                          capture_output=True, text=True, timeout=180)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "the child ended with 0"
+
+
+# A process whose thread makes the first call of its kind, and which forks
+# beside it. The thread stops for up to a second where the call imports the
+# module named second. The third word names the moment of the fork.
+#
+# - "import": once the thread is there.
+# - "hooks": a hook that runs after the engine's own hook before the fork
+#   starts the thread, and the process forks once the thread is there or a
+#   second is over.
+# - "lock": such a hook takes a lock that the thread holds for its call, and
+#   the thread starts the call once that hook runs.
+#
+# The child makes the same call on an index of its own. A child whose call never
+# returns is ended by its own alarm.
+_FORK_BESIDE_A_FIRST_CALL = """
+import builtins, os, signal, sys, threading, warnings
+warnings.simplefilter("ignore")
+call, module, moment = sys.argv[1:]
+there, forked, hooked = threading.Event(), threading.Event(), threading.Event()
+own, plain, first = threading.Lock(), builtins.__import__, None
+
+def importing(name, *rest, **named):
+    if name == module and threading.current_thread() is first:
+        there.set()
+        forked.wait(1)
+    return plain(name, *rest, **named)
+
+def start():
+    global first
+    first = threading.Thread(target=under_lock if moment == "lock" else calls[call], args=[index])
+    first.start()
+    waits = 100 if moment == "hooks" else 6000
+    while waits and first.is_alive() and not there.wait(0.01):
+        waits -= 1
+
+def under_lock(index):
+    with own:
+        there.set()
+        hooked.wait(60)
+        calls[call](index)
+
+def before():
+    if moment == "hooks" and first is None:
+        start()
+    hooked.set()
+    own.acquire()
+
+os.register_at_fork(before=before, after_in_parent=own.release, after_in_child=own.release)
+from zeusdb_vector_database import VectorDatabase
+index, other = (VectorDatabase().create("hnsw", dim=2) for _ in range(2))
+
+calls = {
+    "add": lambda index: index.add([[1.0, 0.0]]),
+    "create": lambda _: VectorDatabase().create("hnsw", dim=2, sparse={"weighting": "dot"}),
+    "list": lambda index: index.search([1.0, 0.0]),
+    "number": lambda index: index.search([np.float32(1.0)] * 2),
+    "query": lambda index: index.query([{"vector": [1.0, 0.0]}]),
+}
+if call in ("list", "number"):
+    import numpy as np
+    index.search(np.zeros((1, 2), np.float32))
+builtins.__import__ = importing
+if moment != "hooks":
+    start()
+child = os.fork()
+if child == 0:
+    signal.alarm(20)
+    try:
+        calls[call](other)
+    except BaseException:
+        os._exit(1)
+    os._exit(0)
+forked.set()
+first.join()
+print("the child ended with", os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]))
+"""
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="os.fork exists on POSIX alone")
+@pytest.mark.parametrize("call, module, moment", [
+    ("add", "numpy.lib", "import"),
+    ("query", "numpy.lib", "import"),
+    ("create", "numpy", "import"),
+    ("number", "numpy", "import"),
+    ("list", "collections.abc", "import"),
+    ("add", "numpy.lib", "hooks"),
+    ("create", "numpy", "hooks"),
+    ("add", "numpy.lib", "lock"),
+])
+def test_a_child_forked_beside_a_first_call_makes_the_same_call(call, module, moment):
+    """A child process that is forked while a thread of its parent makes the
+    first call of its kind makes the same call, and ends. The parent waits for
+    that thread with the interpreter released, or the thread for the fork. The
+    thread goes on where the fork waits for it in turn."""
+    done = subprocess.run([sys.executable, "-c", _FORK_BESIDE_A_FIRST_CALL, call, module, moment],
+                          capture_output=True, text=True, timeout=180)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "the child ended with 0"
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="os.fork exists on POSIX alone")
+def test_neither_the_import_nor_a_fork_loads_numpy():
+    """A process that imports the package, makes an index and forks has loaded
+    no NumPy, and neither has its child."""
+    done = subprocess.run([sys.executable, "-c", """
+import os, sys
+from zeusdb_vector_database import VectorDatabase
+VectorDatabase().create("hnsw", dim=2)
+child = os.fork()
+loaded = "numpy" in sys.modules
+if child == 0:
+    os._exit(loaded)
+print(loaded, os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]))
+"""], capture_output=True, text=True, timeout=180)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "False 0"

@@ -176,8 +176,8 @@ def main():
     print("rather than that the graph shrinks. The fixed table is 1.11 MB at")
     print("this configuration and neither mode has repaid it at 3,000 records.")
     print("The fixed cost does not grow with the record count and the saving")
-    print("does, so both cross into saving as the index grows, quantized_only")
-    print("first because it drops the raw vectors as well.")
+    print("does, so quantized_only crosses into saving as the index grows.")
+    print("quantized_with_raw keeps the raw vectors, so it holds more throughout.")
     print()
     print("total_memory_mb is what the index asked the allocator for, and it")
     print("adds the hash tables that find a record and, on a quantized index,")
@@ -258,8 +258,8 @@ modes: what quantization buys is that the raw column can go to zero
 rather than that the graph shrinks. The fixed table is 1.11 MB at
 this configuration and neither mode has repaid it at 3,000 records.
 The fixed cost does not grow with the record count and the saving
-does, so both cross into saving as the index grows, quantized_only
-first because it drops the raw vectors as well.
+does, so quantized_only crosses into saving as the index grows.
+quantized_with_raw keeps the raw vectors, so it holds more throughout.
 
 total_memory_mb is what the index asked the allocator for, and it
 adds the hash tables that find a record and, on a quantized index,

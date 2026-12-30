@@ -26,8 +26,8 @@
 //! Dropping the [`Flusher`], which the sink owns and the collection owns in
 //! turn. The drop sets the stop flag, wakes the thread and joins it, and the
 //! thread syncs once more before it exits where the file is dirty, so a
-//! collection dropped cleanly leaves nothing for the kernel to write. No
-//! thread outlives the collection it syncs for.
+//! collection dropped cleanly leaves nothing for the kernel to write. The
+//! work of the thread does not outlive the collection it syncs for.
 //!
 //! # A sync that fails
 //!
@@ -62,13 +62,16 @@
 //! because a condition variable waits on the standard guard alone. A roll
 //! waits for the thread's sync holding the sink's guard, and the thread takes
 //! no guard of the collection's, so the wait closes no cycle.
+//!
+//! On unix the join of the thread has a mutex of its own. The thread takes it
+//! once, as its work ends and with the state let go, and the join takes it
+//! holding nothing of this module.
 
 #![allow(clippy::disallowed_types)]
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::thread::JoinHandle;
 use std::time::Duration;
 
 use tracing::{debug, error};
@@ -82,7 +85,7 @@ const LOG_TARGET: &str = "zeusdb_vector_database::journal";
 pub(crate) struct Flusher {
     shared: Arc<Shared>,
     path: PathBuf,
-    thread: Option<JoinHandle<()>>,
+    thread: Option<running::Running>,
 }
 
 #[derive(Debug)]
@@ -145,9 +148,8 @@ impl Flusher {
         });
         let worker = Arc::clone(&shared);
         let worker_path = path.clone();
-        let thread = std::thread::Builder::new()
-            .name("zeusdb-journal-sync".to_string())
-            .spawn(move || run(worker, handle, worker_path, interval))
+        let thread = std::thread::Builder::new().name("zeusdb-journal-sync".to_string());
+        let thread = running::spawn(thread, move || run(worker, handle, worker_path, interval))
             .map_err(|e| Error::JournalIoFailed {
                 path: path.clone(),
                 what: "start the sync thread for",
@@ -262,7 +264,7 @@ impl Drop for Flusher {
         }
         self.shared.wake.notify_one();
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            running::join(thread);
         }
         debug!(target: LOG_TARGET, operation = "journal_sync_thread_stop",
             journal = %self.path.display(),
@@ -329,6 +331,134 @@ fn run(shared: Arc<Shared>, handle: JournalSyncHandle, path: PathBuf, interval: 
             Err(error) => state.failed = Some(error),
         }
         shared.synced.notify_all();
+    }
+}
+
+/// A thread, and a join that waits for its end.
+#[cfg(not(unix))]
+mod running {
+    use std::io;
+    use std::thread::{Builder, JoinHandle};
+
+    pub(super) type Running = JoinHandle<()>;
+
+    #[inline(always)]
+    pub(super) fn spawn(
+        thread: Builder,
+        work: impl FnOnce() + Send + 'static,
+    ) -> io::Result<Running> {
+        thread.spawn(work)
+    }
+
+    #[inline(always)]
+    pub(super) fn join(thread: Running) {
+        let _ = thread.join();
+    }
+}
+
+/// A thread, and a join that waits for the end of its work.
+///
+/// The join returns once the work has ended and all that it holds is dropped. It
+/// does not wait for the system to end the thread.
+#[cfg(unix)]
+mod running {
+    use std::io;
+    use std::sync::{Arc, Condvar, Mutex, PoisonError};
+    use std::thread::Builder;
+
+    #[derive(Debug, Default)]
+    struct End {
+        ended: Mutex<bool>,
+        said: Condvar,
+    }
+
+    #[derive(Debug)]
+    pub(super) struct Running(Arc<End>);
+
+    /// Says at its drop that the work has ended.
+    struct Says(Arc<End>);
+
+    impl Drop for Says {
+        fn drop(&mut self) {
+            *self.0.ended.lock().unwrap_or_else(PoisonError::into_inner) = true;
+            self.0.said.notify_all();
+        }
+    }
+
+    pub(super) fn spawn(
+        thread: Builder,
+        work: impl FnOnce() + Send + 'static,
+    ) -> io::Result<Running> {
+        let end = Arc::new(End::default());
+        let says = Says(Arc::clone(&end));
+        thread.spawn(move || {
+            // Dropped after all that the work holds, also where the work panics.
+            let _says = says;
+            work();
+        })?;
+        Ok(Running(end))
+    }
+
+    pub(super) fn join(thread: Running) {
+        let Running(end) = thread;
+        let ended = end.ended.lock().unwrap_or_else(PoisonError::into_inner);
+        drop(end.said.wait_while(ended, |ended| !*ended));
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::cell::RefCell;
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+
+        /// Its drop waits for the lock.
+        struct Held(Arc<Mutex<()>>);
+
+        impl Drop for Held {
+            fn drop(&mut self) {
+                drop(self.0.lock().unwrap_or_else(PoisonError::into_inner));
+            }
+        }
+
+        fn joins_within_a_minute(running: Running) -> bool {
+            let (joined, its_join) = channel();
+            std::thread::spawn(move || {
+                join(running);
+                joined.send(())
+            });
+            its_join.recv_timeout(Duration::from_secs(60)).is_ok()
+        }
+
+        /// A join returns once the work has ended and all that it holds is dropped,
+        /// also while the system still ends the thread. Here a value of the thread
+        /// waits at its drop for a lock.
+        #[test]
+        fn a_join_does_not_wait_for_the_system_to_end_the_thread() {
+            thread_local! {
+                static AT_THE_END: RefCell<Option<Held>> = const { RefCell::new(None) };
+            }
+            let gate = Arc::new(Mutex::new(()));
+            let held = gate.lock().unwrap();
+            let system = Held(Arc::clone(&gate));
+            let works = Arc::new(());
+            let holds = Arc::clone(&works);
+            let running = spawn(Builder::new(), move || {
+                let _holds = holds;
+                AT_THE_END.set(Some(system));
+            })
+            .unwrap();
+            assert!(joins_within_a_minute(running));
+            assert_eq!(Arc::strong_count(&works), 1);
+            drop(held);
+        }
+
+        /// A join returns where the work panics.
+        #[test]
+        fn a_join_returns_where_the_work_panics() {
+            let running = spawn(Builder::new(), || panic!("the work of a test")).unwrap();
+            assert!(joins_within_a_minute(running));
+        }
     }
 }
 

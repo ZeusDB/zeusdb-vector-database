@@ -239,7 +239,7 @@ pub enum Error {
     DeleteBothSelectors,
     /// `delete` given neither selector
     DeleteNoSelector,
-    /// `remove_where` given a filter that matches every record
+    /// `delete` or `remove_where` given a filter that matches every record
     RemoveWhereMatchesEverything,
     /// `rebuild` given nothing to change
     RebuildWithoutChanges,
@@ -251,9 +251,9 @@ pub enum Error {
         live: usize,
         what: &'static str,
     },
-    /// The quantized codes could not be re-inserted during a compaction
+    /// The records could not be inserted into the rebuilt graph
     ReinsertCodesFailed(String),
-    /// The raw vectors could not be carried over during a compaction
+    /// The raw vectors could not be carried over to the rebuilt graph
     AdoptRawFailed(String),
     /// A vector could not be quantized
     QuantizeFailed(String),
@@ -491,11 +491,14 @@ pub enum Error {
         error: String,
     },
     /// The saved directory moved into place and the folder it sits in could
-    /// not be synced. `kept` names the directory it replaced, kept aside
+    /// not be synced. `kept` names the directory it replaced, kept aside, and
+    /// `journaled` says that the caller holds a collection with a journal,
+    /// which takes no change until a checkpoint commits
     SaveMoveNotDurable {
         target: PathBuf,
         error: String,
         kept: Option<PathBuf>,
+        journaled: bool,
     },
     /// A directory tree could not be removed
     RemoveTreeFailed {
@@ -640,7 +643,7 @@ pub enum Error {
     // ------------------------------------------------------------------
     /// A backup was asked of the directory the collection's journal sits
     /// beside
-    BackupIntoOwnDirectory { path: String },
+    BackupIntoOwnDirectory { path: String, read_only: bool },
     /// A backup was asked of a directory with a journal beside it
     BackupTargetJournaled { path: String, journal: String },
     /// A save was asked of a path holding a file, or a folder of entries and
@@ -762,11 +765,13 @@ pub enum Error {
     // every variant above, and none wider than the widest above.
     // ------------------------------------------------------------------
     /// The refusal `refusal` of a journal a load did not repair, where a
-    /// load with `repair=True` keeps every record before `cut_sequence` and
-    /// cuts the file holding that record at byte `cut_at`. It is raised as
-    /// the refusal's own class
+    /// load with `repair=True` keeps every record through `kept_through` and
+    /// cuts the file holding the record `cut_sequence` at byte `cut_at`. The
+    /// two are one apart but where no file of the journal holds the records
+    /// between them. It is raised as the refusal's own class
     JournalRepairable {
         refusal: Box<Error>,
+        kept_through: u64,
         cut_sequence: u64,
         cut_at: u64,
     },
@@ -791,6 +796,70 @@ pub enum Error {
     /// name leads outside the directory a save writes, or a change asked of
     /// one a load opened read only for that name
     SpaceNameLeadsOutside { name: String },
+
+    // ------------------------------------------------------------------
+    // A journal with no segment, the target of a save, and a directory an
+    // upgrade would write beside a journal. Appended after every variant
+    // above, and none wider than the widest above.
+    // ------------------------------------------------------------------
+    /// A directory whose journal holds no segment, where a save or a load had
+    /// written one there
+    JournalSegmentsMissing {
+        directory: String,
+        journal: String,
+        sequence: u64,
+    },
+    /// A save by a collection that does not record to the journal beside its
+    /// target, which holds a segment or is a journal of format version 1
+    SaveTargetJournaled { path: String, journal: String },
+    /// A load that can write, of a journaled directory below format 5.0.0
+    /// beside a journal that holds a segment, which the upgrade of the
+    /// directory would empty
+    UpgradeBesideJournal {
+        directory: String,
+        version: String,
+        journal: String,
+    },
+
+    // ------------------------------------------------------------------
+    // The operand of a filter operator. Appended after every variant
+    // above, and none wider than the widest above.
+    // ------------------------------------------------------------------
+    /// An operator was given an operand of another kind than the one it
+    /// takes, and `takes` names that kind
+    FilterOperandKind {
+        name: String,
+        op: String,
+        takes: &'static str,
+        found: &'static str,
+    },
+    /// A field was given a mapping that holds no operator
+    FilterFieldEmpty { name: String },
+
+    // ------------------------------------------------------------------
+    // A save in place whose journal then failed. Appended after every
+    // variant above, and none wider than the widest above.
+    // ------------------------------------------------------------------
+    /// A save of a journaled index moved its directory into place, and the
+    /// journal then failed. Where it could not roll onto a segment naming the
+    /// directory, nothing more is recorded until a checkpoint commits. Where
+    /// it rolled and could not sync the deletion of the segment that the load
+    /// passed over, it takes records. `error` is the journal's refusal
+    JournalNotRolled { directory: String, error: String },
+
+    // ------------------------------------------------------------------
+    // A call whose one record is past the journal's ceiling. Appended after
+    // every variant above, and none wider than the widest above.
+    // ------------------------------------------------------------------
+    /// The record of a removal, which names every record the call removes,
+    /// would be above the journal's ceiling
+    JournalRemovalTooLarge { bytes: usize, ceiling: usize },
+    /// The record of a metadata change, which holds all the metadata the call
+    /// gives, would be above the journal's ceiling
+    JournalMetadataTooLarge { bytes: usize, ceiling: usize },
+    /// The record of a new term, which holds the term whole, would be above
+    /// the journal's ceiling
+    JournalTermTooLarge { bytes: usize, ceiling: usize },
 }
 
 impl Error {
@@ -867,6 +936,9 @@ impl Error {
             | SparseValueNotFinite { .. }
             | SparseValuePastBound { .. }
             | JournalRecordTooLarge { .. }
+            | JournalRemovalTooLarge { .. }
+            | JournalMetadataTooLarge { .. }
+            | JournalTermTooLarge { .. }
             | SparseValueNotPositive { .. }
             | SparseValueNotWhole { .. }
             | SparseWeightingInvalid { .. }
@@ -877,7 +949,9 @@ impl Error {
             | FetchTooLarge { .. }
             | FusionConstantInvalid { .. }
             | UnsupportedSpace { .. }
-            | ArgumentNegative { .. } => Exception::Value,
+            | ArgumentNegative { .. }
+            | FilterOperandKind { .. }
+            | FilterFieldEmpty { .. } => Exception::Value,
 
             RecordsAbsent { .. }
             | ListCursorMissing { .. }
@@ -904,7 +978,8 @@ impl Error {
             | CentroidsMissing
             | Int8ScalesMissing
             | IndexDirectoryNotFound { .. }
-            | JournalMissing { .. } => Exception::FileNotFound,
+            | JournalMissing { .. }
+            | JournalSegmentsMissing { .. } => Exception::FileNotFound,
 
             NoQuantizer
             | CompactRefused { .. }
@@ -967,6 +1042,9 @@ impl Error {
             | BackupIntoOwnDirectory { .. }
             | BackupTargetJournaled { .. }
             | JournalTargetJournaled { .. }
+            | SaveTargetJournaled { .. }
+            | UpgradeBesideJournal { .. }
+            | JournalNotRolled { .. }
             | SpaceNameLeadsOutside { .. }
             | TargetNotAnIndex { .. }
             | GraphDumpInvalid { .. }
@@ -984,9 +1062,10 @@ impl Error {
 
     /// `refusal`, of a journal a load did not repair, carrying the cut a
     /// repair of the same journal makes, so its words name `repair=True`.
-    pub fn repairable(refusal: Error, cut_sequence: u64, cut_at: u64) -> Self {
+    pub fn repairable(refusal: Error, kept_through: u64, cut_sequence: u64, cut_at: u64) -> Self {
         Error::JournalRepairable {
             refusal: Box::new(refusal),
+            kept_through,
             cut_sequence,
             cut_at,
         }
@@ -1389,9 +1468,9 @@ impl fmt::Display for Error {
                  select them by metadata, or clear() to empty the index.",
             ),
             RemoveWhereMatchesEverything => f.write_str(
-                "remove_where requires a filter that selects records. An empty filter \
-                 matches every record, so this would delete the whole index. Name the \
-                 records with remove_points(ids) if that is what you want.",
+                "This call requires a filter that selects records, and the one given matches \
+                 every record, so nothing was removed. Pass a filter that selects the records \
+                 to remove, or call clear() to empty the index.",
             ),
             RebuildWithoutChanges => f.write_str(
                 "rebuild() changes m, expected_size, ef_construction or any combination \
@@ -1406,18 +1485,18 @@ impl fmt::Display for Error {
                 what,
             } => write!(
                 f,
-                "Refusing to compact: {} of {} live records have no stored {} to rebuild \
-                 the graph from, so compacting would drop them. The index is unchanged.",
+                "Refusing to rebuild the graph: {} of {} live records have no stored {} to \
+                 rebuild it from, so a rebuild would drop them. The index is unchanged.",
                 missing, live, what
             ),
             ReinsertCodesFailed(error) => write!(
                 f,
-                "Failed to re-insert quantized codes during compact: {}",
+                "Failed to insert the records into the rebuilt graph: {}",
                 error
             ),
             AdoptRawFailed(error) => write!(
                 f,
-                "Failed to carry the raw vectors over during compact: {}",
+                "Failed to carry the raw vectors over to the rebuilt graph: {}",
                 error
             ),
             QuantizeFailed(error) => write!(f, "Failed to quantize vector: {}", error),
@@ -1593,6 +1672,24 @@ impl fmt::Display for Error {
                  record's metadata.",
                 bytes, ceiling
             ),
+            JournalRemovalTooLarge { bytes, ceiling } => write!(
+                f,
+                "The IDs of the records to remove encode to {} bytes and the journal's record \
+                 ceiling is {} bytes. Nothing was removed. Remove the records in several calls.",
+                bytes, ceiling
+            ),
+            JournalMetadataTooLarge { bytes, ceiling } => write!(
+                f,
+                "The metadata encodes to {} bytes and the journal's record ceiling is {} bytes. \
+                 Nothing was changed. Reduce the metadata.",
+                bytes, ceiling
+            ),
+            JournalTermTooLarge { bytes, ceiling } => write!(
+                f,
+                "A term of the text encodes to {} bytes and the journal's record ceiling is {} \
+                 bytes. The record was not added. Shorten that term.",
+                bytes, ceiling
+            ),
             JournalReplayMismatch { detail } => write!(
                 f,
                 "{} Nothing from this record on was applied.",
@@ -1604,7 +1701,7 @@ impl fmt::Display for Error {
                  it is the checkpoint that journal replays onto, so it saves to the \
                  directory the journal sits beside and to no other. Saving to {} would \
                  write a manifest naming a journal that is not beside it, which nothing \
-                 could open.",
+                 could open. Call backup() to write a copy into another directory.",
                 journal, target
             ),
             JournalManifestInvalid { detail } => write!(
@@ -1625,8 +1722,21 @@ impl fmt::Display for Error {
                  and no journal is beside it at {}. Every mutation after sequence {} is in \
                  that file and in no other, so opening the directory without it would lose \
                  them without a word. Put the journal back beside the directory, or open \
-                 the checkpoint alone and accept that loss by name.",
+                 the directory as of its last save with load(checkpoint_only=True).",
                 directory, recorded, file, sequence
+            ),
+            JournalSegmentsMissing {
+                directory,
+                journal,
+                sequence,
+            } => write!(
+                f,
+                "The directory {} was saved with a journal, and the journal at {} holds no \
+                 segment. Any change after sequence {} was in a segment, so the load does not \
+                 open the directory without one. Put the segment files back, or open the \
+                 directory as of its last save with load(checkpoint_only=True). To journal that \
+                 index again, call journal_to() with the same path.",
+                directory, journal, sequence
             ),
             JournalNotThisCollection {
                 file,
@@ -1744,6 +1854,7 @@ impl fmt::Display for Error {
                 target,
                 error,
                 kept,
+                journaled,
             } => {
                 let error = error.strip_suffix('.').unwrap_or(error);
                 match kept {
@@ -1763,7 +1874,14 @@ impl fmt::Display for Error {
                         target.display(),
                         error
                     ),
+                }?;
+                if *journaled {
+                    write!(
+                        f,
+                        " The index has a journal. Call checkpoint() before the next change."
+                    )?;
                 }
+                Ok(())
             }
             RemoveTreeFailed { path, what, error } => write!(
                 f,
@@ -2093,7 +2211,9 @@ impl fmt::Display for Error {
                 f,
                 "The journal segment {} {}. A journal holds the mutations made after one \
                  checkpoint and replays onto that checkpoint alone, so it is not this \
-                 directory's journal and nothing in it was replayed.",
+                 directory's journal and nothing in it was replayed. Put back the directory \
+                 that the journal follows, or open this one as of its last save with \
+                 load(checkpoint_only=True).",
                 file, detail
             ),
             JournalForked { recorded, current } => write!(
@@ -2137,21 +2257,42 @@ impl fmt::Display for Error {
             ),
             JournalRepairable {
                 refusal,
+                kept_through,
                 cut_sequence,
                 cut_at,
             } => {
                 let words = refusal.to_string();
                 let stop = if words.ends_with('.') { "" } else { "." };
+                let (kept, holding) = if kept_through.saturating_add(1) == *cut_sequence {
+                    (format!("before record {cut_sequence}"), "that record".into())
+                } else {
+                    (
+                        format!("through {kept_through}"),
+                        format!("record {cut_sequence}"),
+                    )
+                };
                 write!(
                     f,
-                    "{}{} Restore the journal from a copy, or load the directory with \
-                     repair=True, which keeps every record before record {}, cuts the journal \
-                     at byte {} of the file holding that record, and sets aside record {} and \
-                     every record after it in the journal's quarantine folder.",
-                    words, stop, cut_sequence, cut_at, cut_sequence
+                    "{words}{stop} Restore the journal from a copy, or load the directory with \
+                     repair=True, which keeps every record {kept}, cuts the journal at byte \
+                     {cut_at} of the file holding {holding}, and sets aside record \
+                     {cut_sequence} and every record after it in the journal's quarantine \
+                     folder."
                 )
             }
-            BackupIntoOwnDirectory { path } => write!(
+            BackupIntoOwnDirectory {
+                path,
+                read_only: true,
+            } => write!(
+                f,
+                "This index was read from {} and opened read only, so that directory is its own \
+                 and nothing was written. Call backup() with another directory to write a copy.",
+                path
+            ),
+            BackupIntoOwnDirectory {
+                path,
+                read_only: false,
+            } => write!(
                 f,
                 "This collection's journal sits beside {}, so that directory is the \
                  collection's own, and checkpoint() is what writes it. A backup writes a copy \
@@ -2170,8 +2311,38 @@ impl fmt::Display for Error {
                 "A journal sits beside {} at {}. journal_to() replaces the directory at its \
                  path whole and opens a journal of its own beside it, which would lose that \
                  journal's records, so both are left as they were. Load the directory to carry \
-                 its journal on, or journal into another path.",
+                 its journal on, if the directory names that journal. Otherwise, journal into \
+                 another path. If no index uses that journal and you do not need its changes, \
+                 move it away first.",
                 path, journal
+            ),
+            SaveTargetJournaled { path, journal } => write!(
+                f,
+                "A journal sits beside {} at {}. save() replaces the directory at its path \
+                 whole, and a load of the new directory would not read that journal, so nothing \
+                 was written. Save into another path. If no index uses that journal and you do \
+                 not need its changes, move it away first.",
+                path, journal
+            ),
+            UpgradeBesideJournal {
+                directory,
+                version,
+                journal,
+            } => write!(
+                f,
+                "The directory {} is at format {}, and the journal beside it at {} belongs to \
+                 another directory that was at that path. A load of this directory upgrades it \
+                 and empties that journal, so it was refused, and both are left as they were. If \
+                 you do not need that journal's changes, move the journal away first. Otherwise \
+                 put back the directory that the journal belongs to.",
+                directory, version, journal
+            ),
+            JournalNotRolled { directory, error } => write!(
+                f,
+                "{}. The index is saved in {} and has a journal. Call checkpoint() before the \
+                 next change.",
+                error.strip_suffix('.').unwrap_or(error),
+                directory
             ),
             SpaceNameNotOneFolder { name, reason } => write!(
                 f,
@@ -2362,8 +2533,53 @@ impl fmt::Display for Error {
             ArgumentNegative { name, value } => {
                 write!(f, "{} cannot be negative, got {}", name, value)
             }
+            FilterOperandKind {
+                name,
+                op,
+                takes,
+                found,
+            } => write!(
+                f,
+                "\"{}\" takes {}, and {{\"{}\": {{\"{}\": ...}}}} was given {}.",
+                op, takes, name, op, found
+            ),
+            FilterFieldEmpty { name } => write!(
+                f,
+                "{{\"{}\": {{}}}} names no operator. Give the field one, for example \
+                 {{\"{}\": {{\"exists\": True}}}}, or leave the field out.",
+                name, name
+            ),
         }
     }
 }
 
 impl std::error::Error for Error {}
+
+#[cfg(test)]
+mod tests {
+    use super::Error;
+
+    /// `compact` and `rebuild` both rebuild the graph, and training does, so
+    /// the words of one that fails speak of the graph and name no call.
+    #[test]
+    fn a_failed_rebuild_of_the_graph_names_no_call() {
+        let refused = Error::CompactRefused {
+            missing: 2,
+            live: 5,
+            what: "vector",
+        };
+        assert_eq!(
+            refused.to_string(),
+            "Refusing to rebuild the graph: 2 of 5 live records have no stored vector to rebuild \
+             it from, so a rebuild would drop them. The index is unchanged."
+        );
+        assert_eq!(
+            Error::ReinsertCodesFailed("full".to_string()).to_string(),
+            "Failed to insert the records into the rebuilt graph: full"
+        );
+        assert_eq!(
+            Error::AdoptRawFailed("short".to_string()).to_string(),
+            "Failed to carry the raw vectors over to the rebuilt graph: short"
+        );
+    }
+}

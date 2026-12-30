@@ -6,11 +6,12 @@
 //! space applies. A two arm query returns the reciprocal rank fusion of the
 //! two arms' pages computed by `fuse` from those pages, cut to `k` with the
 //! tie at the boundary ordered by external id, and `explain` reports the
-//! plan the page carries. A filter admitting every live record above the
-//! dense scan threshold is planned as no filter and returns the unfiltered
-//! page. Every rule a query has to satisfy refuses at the door. And
-//! `records`, `list` and a query hand every record's metadata over with its
-//! names in code point order.
+//! plan the page carries. A query over several arms that names no fetch takes
+//! five times its page from each, up to the largest fetch. A filter admitting
+//! every live record above the dense scan threshold is planned as no filter
+//! and returns the unfiltered page. Every rule a query has to satisfy refuses
+//! at the door. And `records`, `list` and a query hand every record's metadata
+//! over with its names in code point order.
 
 use std::collections::HashMap;
 
@@ -380,6 +381,38 @@ fn two_arms_fuse_by_rank_and_explain_reports_the_plan() {
         assert!(page.plan.arms[1].cost.exact);
         assert_eq!(collection.explain(&query).unwrap(), page.plan);
         assert_eq!(collection.query(&query).unwrap(), page, "reproducible");
+    }
+}
+
+/// A query over several arms that names no fetch takes five times its page
+/// from each arm, up to the largest fetch, and `explain` reports the fetch
+/// the page was made with. So every page size a query takes gives a page.
+#[test]
+fn the_default_fetch_of_several_arms_ends_at_the_largest_fetch() {
+    let (collection, _) = corpus(50, 2);
+    let vector = dense_query(1);
+    let sparse = sparse_query();
+    let arms = [
+        Arm::Dense {
+            vector: &vector,
+            ef: None,
+            rerank: None,
+        },
+        Arm::Sparse {
+            vector: sparse.as_ref(),
+            idf: IdfScope::Corpus,
+        },
+    ];
+    for (k, fetch) in [(13_107, 65_535), (13_108, 65_536), (65_536, 65_536)] {
+        let query = Query::new(&arms, k);
+        let page = collection.query(&query).unwrap();
+        assert_eq!(page.hits.len(), 50, "k {k}");
+        assert!(
+            page.plan.arms.iter().all(|arm| arm.fetch == fetch),
+            "k {k}: {:?}",
+            page.plan.arms
+        );
+        assert_eq!(collection.explain(&query).unwrap(), page.plan, "k {k}");
     }
 }
 

@@ -8,11 +8,10 @@
 //! assertion rather than a convention.
 //!
 //! A recursive read is not a deadlock on its own. It becomes one when a writer
-//! queues between the two acquisitions, because the standard library queues
-//! readers behind a waiting writer, so a single threaded test passes on a build
-//! that carries one. The assertion fires on the second acquisition itself, with
-//! no writer and no scheduling, so an ordinary `pytest tests` on a debug build
-//! reaches it.
+//! queues between the two acquisitions, because a reader queues behind a waiting
+//! writer, so a single threaded test passes on a build that carries one. The
+//! assertion fires on the second acquisition itself, with no writer and no
+//! scheduling, so an ordinary `pytest tests` on a debug build reaches it.
 //!
 //! It catches order inversion too, which is a property of two call paths rather
 //! than of one function.
@@ -21,7 +20,7 @@
 //!
 //! In release, nothing. The rank is a field that exists only under
 //! `debug_assertions`, the tracked types are `#[repr(transparent)]` over the
-//! standard ones there, the guards have no `Drop` of their own, and every
+//! locks they wrap there, the guards have no `Drop` of their own, and every
 //! registry call is behind `#[cfg(debug_assertions)]`.
 //! `tests::a_tracked_lock_is_the_size_of_the_lock_it_wraps` asserts the
 //! sizes, and it is not gated on `debug_assertions`, so it runs on a release
@@ -48,9 +47,9 @@
 //!
 //! `clippy.toml` disallows `std::sync::RwLock` and `std::sync::Mutex` by name,
 //! and the lint gate runs `-D warnings`, so a bare lock anywhere in the crate
-//! fails the build. `flusher` here, and `pq` and `graph` in zeusdb-vector-core,
-//! legitimately hold one and carry a module level allow that says why. This
-//! file carries one because it is where the wrapping happens.
+//! fails the build. `flusher` here, and `pq`, `rwlock` and `graph` in
+//! zeusdb-vector-core, legitimately hold one and carry a module level allow that
+//! says why. This file carries one because it is where the wrapping happens.
 //!
 //! # What it tracks
 //!
@@ -65,7 +64,8 @@
 
 #![allow(clippy::disallowed_types)]
 
-use std::sync::{LockResult, Mutex, PoisonError, RwLock};
+use std::sync::{LockResult, Mutex, MutexGuard, PoisonError};
+use zeusdb_vector_core::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 /// The declared acquisition order, as a rank per lock.
 ///
@@ -287,9 +287,9 @@ fn enter(rank: u8) {
         assert!(
             !held.contains(&rank),
             "this thread already holds {}, and taking the same guard twice on one \
-             thread is forbidden even for reads. The standard library queues readers \
-             behind a waiting writer, so the second acquisition blocks forever the \
-             moment a writer lands between them. Held: {:?}",
+             thread is forbidden even for reads. A reader queues behind a waiting \
+             writer, so the second acquisition blocks forever the moment a writer \
+             lands between them. Held: {:?}",
             name_of(rank),
             held.iter().map(|&r| name_of(r)).collect::<Vec<_>>()
         );
@@ -398,11 +398,11 @@ fn waits(name: &str, wait: Wait) {
     });
 }
 
-/// The standard lock's own acquisition through `$take`, being `read`,
+/// The wrapped lock's own acquisition through `$take`, being `read`,
 /// `write` or `lock`. In the tests alone it tries `$try` first, and where
-/// another thread holds the lock it calls this thread's wait hook before it
-/// waits and once it has taken the lock; see `WAIT_HOOK`. Every other
-/// build compiles the acquisition as written.
+/// the lock is not free it calls this thread's wait hook before it waits and
+/// once it has taken the lock; see `WAIT_HOOK`. Every other build compiles the
+/// acquisition as written.
 #[cfg(not(test))]
 macro_rules! acquire {
     ($lock:expr, $take:ident, $try:ident) => {
@@ -487,7 +487,8 @@ impl<T> RwLockAt<T> {
     }
 
     /// The read guard where the lock is free to read now, taken without
-    /// waiting, and `None` where a writer holds it or a panic poisoned it.
+    /// waiting, and `None` where a writer holds it, a thread waits for it or a
+    /// panic poisoned it.
     ///
     /// Held to the order and to the rule against a second acquisition as
     /// `read` is, since the guard it returns is held the same way, and a
@@ -594,7 +595,7 @@ impl<T> MutexAt<T> {
 
 /// Declare one guard type, its dereference and its release.
 ///
-/// Three guards differing only in the standard type they wrap. Written out
+/// Three guards differing only in the type they wrap. Written out
 /// three times it is the same forty lines three times over, and the part that
 /// has to be identical between them is exactly the part a macro makes
 /// identical.
@@ -604,11 +605,11 @@ macro_rules! guard {
         /// dropped.
         ///
         /// In release it is a `#[repr(transparent)]` wrapper with no `Drop` of
-        /// its own, so it is the standard guard by another name and the
-        /// standard guard's own release is all that runs.
+        /// its own, so it is the wrapped guard by another name and that
+        /// guard's own release is all that runs.
         #[cfg_attr(not(debug_assertions), repr(transparent))]
         pub struct $name<'a, T> {
-            inner: std::sync::$inner<'a, T>,
+            inner: $inner<'a, T>,
             #[cfg(debug_assertions)]
             rank: u8,
         }
@@ -662,9 +663,8 @@ mod tests {
     #![allow(clippy::disallowed_types)]
 
     use super::*;
-    use std::sync::{RwLockReadGuard, RwLockWriteGuard};
 
-    /// In release the wrapper is the standard lock's size, so the rank costs
+    /// In release the wrapper has the size of the lock it wraps, so the rank costs
     /// no memory. In debug the rank is one byte, and what it costs is that
     /// byte and its padding.
     #[test]

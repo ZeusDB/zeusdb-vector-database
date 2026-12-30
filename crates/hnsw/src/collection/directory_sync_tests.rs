@@ -28,11 +28,15 @@ use zeusdb_vector_core::{
 use zeusdb_vector_sparse::SparseConfig;
 
 use super::journal_support::{
-    copy_fixture, damaged_journal, holds_fixture, sink_over, FaultyStorage, Segments, TempDir,
-    FIXTURES,
+    after_a_failed_roll, copy_fixture, damaged_journal, holds_fixture, quarantine_of, set_aside,
+    sink_over, warned, FaultyStorage, Segments, TempDir, FIXTURES,
 };
 use super::{Collection, Declaration, ParsedRecord, SparseHalf};
 use crate::journal::{journal_path, Durability, JournalPolicy};
+
+/// How the words of a save whose move is not durable end for the caller of a
+/// collection with a journal.
+const NEXT_CHANGE: &str = " The index has a journal. Call checkpoint() before the next change.";
 
 fn declaration() -> Declaration {
     Declaration::validate(2, "l2", 4, 50, 100, vec![]).unwrap()
@@ -162,8 +166,9 @@ fn call_bytes() -> u64 {
 
 /// A directory journaled at `path` holding five records, checkpointed, and
 /// two more, with the segment the checkpoint deleted put back, as a crash
-/// inside the checkpoint's deletion leaves it. The load that opens it
-/// deletes that stale segment. Returns the ids the directory holds.
+/// inside the checkpoint's deletion leaves it. The load that opens it moves
+/// that stale segment into the quarantine. Returns the ids the directory
+/// holds.
 fn with_a_stale_segment(path: &Path) -> Vec<String> {
     let collection = journaled(path);
     add(&collection, 0..5);
@@ -256,8 +261,9 @@ fn a_failed_directory_sync_at_a_roll_by_size_stops_the_index_until_a_checkpoint(
 
 /// A sync of the journal's directory that fails in a checkpoint's roll,
 /// once the segment naming the checkpoint is created or once the segments
-/// it holds are deleted, makes the checkpoint raise and stops the index
-/// until a checkpoint commits.
+/// it holds are deleted, makes the checkpoint raise, naming the directory it
+/// saved and the checkpoint that comes next, and stops the index until a
+/// checkpoint commits.
 #[test]
 fn a_checkpoint_whose_roll_fails_its_directory_sync_raises_and_stops_the_index() {
     for (passed, what) in [(0, "its segment's creation"), (1, "its deletions")] {
@@ -285,8 +291,9 @@ fn a_checkpoint_whose_roll_fails_its_directory_sync_raises_and_stops_the_index()
         assert_eq!(
             checkpointed,
             format!(
-                "Failed to roll the journal {}: {reason}",
-                journal_path(&path).unwrap().display()
+                "Failed to roll the journal {}: {reason}{}",
+                journal_path(&path).unwrap().display(),
+                after_a_failed_roll(&path)
             ),
             "{what}"
         );
@@ -361,7 +368,11 @@ fn journal_to_whose_first_segment_does_not_sync_raises_and_stops_the_index() {
                   journal takes nothing more until checkpoint() succeeds.";
     assert_eq!(
         failure_of(opened, "journal_to whose first segment does not sync"),
-        format!("Failed to roll the journal {}: {reason}", journal.display())
+        format!(
+            "Failed to roll the journal {}: {reason}{}",
+            journal.display(),
+            after_a_failed_roll(&path)
+        )
     );
     assert_eq!(
         refused_add(&collection, 2, "the call after it"),
@@ -448,10 +459,12 @@ fn journal_to_whose_checkpoint_fails_before_its_directory_is_in_place_journals_n
         collection.journal_to(path.to_str().unwrap(), Durability::PerCall)
     });
     assert!(spent, "the folder's last sync was asked");
+    let refusal = opened.unwrap_err();
     assert!(
-        matches!(opened, Err(Error::SaveMoveNotDurable { .. })),
-        "{opened:?}"
+        matches!(refusal, Error::SaveMoveNotDurable { .. }),
+        "{refusal:?}"
     );
+    assert!(refusal.to_string().ends_with(NEXT_CHANGE), "{refusal}");
     assert!(collection.journal_status().is_some(), "the journal stays");
     let refused = collection.add_records(vec![record(2)], vec![], false);
     assert_eq!(refused.total_errors, 1, "the journal takes nothing");
@@ -461,6 +474,58 @@ fn journal_to_whose_checkpoint_fails_before_its_directory_is_in_place_journals_n
     drop(collection);
     let (recovered, _) = recover(&path).unwrap();
     assert_eq!(ids(&recovered), before);
+}
+
+/// A save that moves its directory into place, in a folder that then does not
+/// sync, tells the caller of a collection with a journal to checkpoint before
+/// the next change. A collection with no journal takes changes, and so does
+/// one that wrote a copy, so neither is told that.
+#[test]
+fn a_move_that_is_not_durable_names_the_checkpoint_where_there_is_a_journal() {
+    let temp = TempDir::new("directory-sync-tests");
+    let path = temp.at("kept.zdb");
+    let dir = path.to_str().unwrap();
+    let copy = temp.at("copy.zdb");
+    let journaled = journaled(&path);
+    add(&journaled, 0..2);
+    let plain = Collection::build(declaration(), None);
+    add(&plain, 0..2);
+    let plain_path = temp.at("plain.zdb");
+    type Call<'a> = Box<dyn Fn() -> Result<(), Error> + 'a>;
+    let calls: [(&str, Call<'_>, bool); 4] = [
+        ("checkpoint", Box::new(|| journaled.checkpoint()), true),
+        ("save", Box::new(|| journaled.save(dir)), true),
+        (
+            "backup",
+            Box::new(|| journaled.backup(copy.to_str().unwrap()).map(|_| ())),
+            false,
+        ),
+        (
+            "save without a journal",
+            Box::new(|| plain.save(plain_path.to_str().unwrap())),
+            false,
+        ),
+    ];
+    for (name, call, told) in calls {
+        // The second time, the call replaces a directory, which the words name.
+        for replaced in [false, true] {
+            let (saved, spent) = failing_sync(&temp.0, 0, &call);
+            assert!(spent, "{name}, {replaced}: the folder's sync was asked");
+            let refusal = saved.unwrap_err();
+            assert!(
+                matches!(refusal, Error::SaveMoveNotDurable { .. }),
+                "{name}, {replaced}: {refusal:?}"
+            );
+            let words = refusal.to_string();
+            assert_eq!(words.ends_with(NEXT_CHANGE), told, "{name}: {words}");
+            assert_eq!(words.contains("checkpoint()"), told, "{name}: {words}");
+            // This one lands, and removes a directory that was kept aside.
+            call().unwrap();
+        }
+    }
+    journaled.checkpoint().unwrap();
+    add(&journaled, 2..3);
+    add(&plain, 2..3);
 }
 
 /// A checkpoint makes through the system's own call its syncs of the
@@ -522,37 +587,59 @@ fn a_load_whose_journal_does_not_sync_fails() {
     );
 }
 
-/// A load that deletes a stale segment fails where the journal's directory
-/// does not sync after the deletion. The sync failed is the load's last of
-/// the journal's directory, found by a first load of a copy.
+/// A load that moves a stale segment into the quarantine fails where the
+/// journal's directory does not sync after the move. The sync failed is the
+/// load's last of the journal's directory, found by a first load of a copy.
+/// The log record before the move names the folder, the segment is whole in
+/// it, and the next load opens with every record.
 #[test]
-fn a_load_whose_stale_segments_removal_does_not_sync_fails() {
+fn a_load_whose_moved_segments_do_not_sync_fails_and_loses_none() {
     let temp = TempDir::new("directory-sync-tests");
     let counted = temp.at("counted.zdb");
     with_a_stale_segment(&counted);
     let asked = syncs_asked(&journal_path(&counted).unwrap(), || {
         drop(recover(&counted).unwrap());
     });
-    assert_eq!(asked, 2, "the load syncs the journal's directory twice");
+    assert_eq!(
+        asked, 3,
+        "the load syncs the journal's directory three times"
+    );
 
     let path = temp.at("stale.zdb");
-    with_a_stale_segment(&path);
+    let before = with_a_stale_segment(&path);
+    let mut stale = Segments::of(&path);
+    stale.numbers.pop();
+    stale.bytes.pop();
     let journal = journal_path(&path).unwrap();
-    let (loaded, spent) = failing_sync(&journal, asked - 1, || recover(&path));
-    assert!(spent, "the sync after the deletion was asked");
+    let ((loaded, spent), said) = warned(|| failing_sync(&journal, asked - 1, || recover(&path)));
+    assert!(spent, "the sync after the move was asked");
     assert_eq!(
-        failure_of(loaded, "a load whose stale segment's removal does not sync"),
+        failure_of(loaded, "a load whose moved segment does not sync"),
         format!(
             "Failed to sync the entries of the journal {}: injected: the device refused it",
             journal.display()
         )
     );
+    let held = set_aside(&stale);
+    let folder = journal.join("quarantine").join(&held.1[0]);
+    let named = format!("quarantine={} ", folder.display());
+    let [record] = &said[..] else {
+        panic!("one log record is made: {said:?}")
+    };
+    assert!(
+        record.contains("journal_set_aside") && record.contains(&named),
+        "{record}"
+    );
+    assert_eq!(quarantine_of(&path), held);
+    let (opened, report) = recover(&path).unwrap();
+    assert_eq!(ids(&opened), before);
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
 }
 
 /// A load makes the index directory's name durable before it changes the
 /// journal, since a save in an earlier process may have moved the directory
-/// into place without that sync landing, and the stale segments it deletes
-/// are held by that directory alone. A sync of the folder it sits in that
+/// into place without that sync landing, and the records in the stale segments
+/// it moves are held by that directory alone. A sync of the folder it sits in that
 /// fails fails the load, and the stale segment stays.
 #[test]
 fn a_load_whose_directory_does_not_sync_fails_and_changes_nothing() {
@@ -792,7 +879,7 @@ fn a_checkpoint_whose_folder_does_not_sync_raises_and_stops_the_index() {
         format!(
             "The saved index is in place at {}, and the folder it sits in could not be synced: \
              injected: the device refused it. The move may not survive a power loss, so the \
-             index it replaced is kept at {} until the next save.",
+             index it replaced is kept at {} until the next save.{NEXT_CHANGE}",
             path.display(),
             temp.at("moved.zdb.zdbold").display()
         )

@@ -33,7 +33,9 @@
 //! a marker naming the directory's own snapshot, so the next repair takes
 //! the checkpoint. One killed after the checkpoint leaves a marker naming a
 //! snapshot the directory no longer has, which the next repair removes
-//! alone. A load that does not repair leaves the quarantine alone.
+//! alone. A load that does not repair leaves the folder of a repair as it is.
+//! Both note a repair that stopped, so that a caller learns what it set aside
+//! and where.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -45,7 +47,7 @@ use zeusdb_vector_core::{
     SEGMENT_HEADER_BYTES,
 };
 
-use crate::journal::{id_from_hex, id_hex, Damage, Repair};
+use crate::journal::{id_from_hex, id_hex, Damage, Note, Repair};
 
 /// The target the log records in this module carry, the journal's.
 const LOG_TARGET: &str = "zeusdb_vector_database::journal";
@@ -55,6 +57,9 @@ const UNSEALED: &str = "UNSEALED";
 
 /// The file that records what a repair set aside.
 const REPORT: &str = "repair.json";
+
+/// Every kind of damage a repair names in its report.
+const KINDS: [&str; 5] = ["corrupt", "header", "structure", "decode", "apply"];
 
 /// One file a repair sets aside.
 pub(super) struct Aside<'a> {
@@ -86,7 +91,8 @@ pub(super) struct Plan<'a> {
     /// The stale segments set aside whole, by the number each file is named
     /// for, which the repair removes.
     pub(super) stale: Vec<u64>,
-    /// The last sequence the repair keeps.
+    /// The last sequence the repair keeps, which is the one before the cut but
+    /// where no file of the journal holds the records before it.
     pub(super) kept_through: u64,
     /// The snapshot of the checkpoint the journal follows, where the
     /// directory records one.
@@ -168,8 +174,8 @@ fn damage_of(cut: &Cut, file: &str) -> Damage {
 /// The plan for a journal of segments: every segment in `stale` whole, and
 /// where `cut` is given, the part of the segment the cut is in from the cut
 /// on, whole where the cut takes the segment whole, and every later segment
-/// whole. `reached` is the last sequence the reading kept, which the repair
-/// keeps where it cuts nothing. `None` where there is nothing to set aside.
+/// whole. `reached` is the last sequence the reading kept, and the repair
+/// keeps no record past it. `None` where there is nothing to set aside.
 pub(super) fn plan_segments<'a>(
     cut: Option<&Cut>,
     stale: &[StaleSegment],
@@ -254,7 +260,7 @@ pub(super) fn plan_segments<'a>(
     }
     Some(Plan {
         damage: damage?,
-        kept_through: cut.map_or(reached, |cut| cut.sequence.saturating_sub(1)),
+        kept_through: cut.map_or(reached, |cut| reached.min(cut.sequence.saturating_sub(1))),
         cut: planned,
         stale: stale.iter().map(|segment| segment.number).collect(),
         snapshot,
@@ -506,6 +512,63 @@ pub(super) fn unfinished(journal: &dyn JournalDir) -> Vec<(String, Option<u128>)
             (folder, snapshot)
         })
         .collect()
+}
+
+/// A note of each of `folders`, which [`unfinished`] found, from its report.
+/// A load that repairs finishes every one of them, and notes every one. Any
+/// other notes one that follows a checkpoint in `snapshots`, being the
+/// directory's own or the one before it, which the repair's checkpoint
+/// replaced.
+pub(super) fn notes_of(
+    journal: &dyn JournalDir,
+    folders: &[(String, Option<u128>)],
+    snapshots: &[Option<u128>],
+    repairing: bool,
+) -> Vec<Note> {
+    folders
+        .iter()
+        .filter(|(_, snapshot)| repairing || snapshots.contains(snapshot))
+        .filter_map(|(folder, _)| {
+            let report = read_report(journal, folder)?;
+            let kind = KINDS
+                .into_iter()
+                .find(|kind| *kind == report.damage.kind)
+                .unwrap_or("unknown");
+            Some(Note::RepairStopped {
+                damage: Damage {
+                    kind,
+                    segment: report.damage.segment,
+                    at: report.damage.at,
+                    sequence: report.damage.sequence,
+                    detail: report.damage.detail,
+                },
+                repair: Repair {
+                    kept_through: report.kept_through,
+                    discarded_from: report.cut.map(|cut| cut.sequence),
+                    records_discarded: report.records_discarded,
+                    bytes_discarded: report.bytes_discarded,
+                    quarantine: Some(PathBuf::from(journal.quarantine().locate(folder))),
+                },
+                repairing,
+            })
+        })
+        .collect()
+}
+
+/// Whether an unfinished repair of the journal that follows the checkpoint at
+/// `snapshot` and `sequence` set aside every record past that checkpoint, so
+/// a journal that holds no segment is as its cut left it. A repair that kept
+/// a record past the checkpoint left the segment that holds it.
+pub(super) fn set_every_record_aside(
+    journal: &dyn JournalDir,
+    snapshot: Option<u128>,
+    sequence: u64,
+) -> bool {
+    unfinished(journal)
+        .into_iter()
+        .filter(|(_, named)| *named == snapshot)
+        .filter_map(|(folder, _)| read_report(journal, &folder))
+        .any(|report| report.kept_through <= sequence)
 }
 
 /// Remove the marker from each of `folders`, once the checkpoint that seals

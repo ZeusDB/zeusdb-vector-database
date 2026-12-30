@@ -12,6 +12,7 @@ term frequency weighting to the weighting by hand, and a fused page to the
 reciprocal rank fusion by hand of the two arms' own pages.
 """
 
+import collections
 import json
 import math
 import os
@@ -195,18 +196,21 @@ def test_create_with_a_tokenizer_weights_by_term_frequency_by_default(tmp_path):
     ({"name": ""}, ValueError, "A space name must not be empty"),
     ({"name": "default"}, ValueError, "Space 'default' is declared twice"),
     ({"name": 3}, TypeError, "sparse['name'] must be a str"),
-    ({"weighting": "bm26"}, ValueError, "unknown variant `bm26`, expected `dot` or `bm25`"),
+    ({"weighting": "bm26"}, ValueError, "'k1': 1.2, 'b': 0.75}, got 'bm26'"),
     ({"weighting": {"type": "bm25", "b": 1.5}}, ValueError,
      "Term weighting parameter b is 1.5, and it must be between zero and one"),
     ({"weighting": {"type": "bm25", "k1": -1}}, ValueError,
      "Term weighting parameter k1 is -1, and it must be finite and at least zero"),
-    ({"weighting": {"type": "bm25", "k1": "x"}}, ValueError, "expected f32"),
-    ({"weighting": {"k1": 1.0}}, ValueError, "missing field `type`"),
-    ({"weighting": 7}, ValueError, "could not be read"),
+    ({"weighting": {"type": "bm25", "k1": "x"}}, ValueError,
+     "sparse['weighting']['k1'] must be a number, got str"),
+    ({"weighting": {"k1": 1.0}}, ValueError, "sparse['weighting'] is missing 'type'"),
+    ({"weighting": 7}, ValueError, "sparse['weighting'] must be 'dot', 'bm25' or a dict"),
+    ({"unlink": 7}, ValueError, "sparse['unlink'] must be 'lazy', 'strand' or 'eager', got int"),
     ({"unlink": "sometimes"}, ValueError,
-     "unknown variant `sometimes`, expected one of `strand`, `lazy`, `eager`"),
-    ({"lazy_threshold_percent": -1}, ValueError, "expected u32"),
-    ({"lazy_threshold_percent": "ten"}, ValueError, "expected u32"),
+     "sparse['unlink'] must be 'lazy', 'strand' or 'eager', got 'sometimes'"),
+    ({"lazy_threshold_percent": -1}, ValueError, "must be between 0 and 100, got -1"),
+    ({"lazy_threshold_percent": 101}, ValueError, "must be between 0 and 100, got 101"),
+    ({"lazy_threshold_percent": "ten"}, ValueError, "must be an integer between 0 and 100, got str"),
     ({"tokenizer": "external"}, ValueError, "without supplying it"),
     ({"tokenizer": "banana"}, ValueError, "names a tokenizer this build does not have"),
     ({"tokenizer": 3}, TypeError, "must be 'simple' or a callable"),
@@ -220,6 +224,35 @@ def test_create_refuses_a_bad_sparse_declaration(sparse, klass, fragment):
     with pytest.raises(klass) as created:
         VectorDatabase().create("hnsw", dim=DIM, space="l2", expected_size=50, sparse=sparse)
     assert str(created.value) == str(raised.value)
+
+
+@pytest.mark.parametrize("percent", [101, 2 ** 32 - 1])
+def test_a_lazy_threshold_percent_past_100_is_refused_by_create_and_opens(percent, tmp_path):
+    """The range is create()'s alone. A directory that records a larger share
+    opens, takes and removes records, and records the same share when it is
+    saved again."""
+    with pytest.raises(ValueError, match="must be between 0 and 100"):
+        VectorDatabase().create("hnsw", dim=DIM, sparse={"lazy_threshold_percent": percent})
+    index = with_sparse()
+    index.add([{"id": f"r{i}", "vector": vec(i), "sparse": sparse_vector((1, 1.0), (i + 2, 2.0))}
+               for i in range(6)])
+    path = tmp_path / "past.zdb"
+    index.save(str(path))
+    config = json.loads((path / "config.json").read_text(encoding="utf-8"))
+    config["spaces"][0]["index"]["lazy_threshold_percent"] = percent
+    (path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    repair_manifest(path, "config.json")
+
+    loaded = VectorDatabase().load(str(path))
+    assert loaded.delete(ids=["r0", "r1"]) == 2
+    assert loaded.add({"id": "r6", "vector": vec(6), "sparse": sparse_vector((1, 9.0))}).is_success()
+    page = loaded.query(arms=[{"sparse": sparse_vector((1, 1.0))}], top_k=10)
+    assert ids(page) == ["r6", "r2", "r3", "r4", "r5"]
+    again = tmp_path / "again.zdb"
+    loaded.save(str(again))
+    saved = json.loads((again / "config.json").read_text(encoding="utf-8"))
+    assert saved["spaces"][0]["index"]["lazy_threshold_percent"] == percent
+    assert len(VectorDatabase().load(str(again))) == 5
 
 
 def test_create_refuses_a_sparse_declaration_that_is_not_a_mapping():
@@ -1088,6 +1121,21 @@ def test_explain_reports_the_plan_without_running_the_query():
     assert sparse_keys(index)["term_count"] == "5"
 
 
+def test_the_default_fetch_of_several_arms_ends_at_the_largest_fetch():
+    """Where a query over several arms names no fetch, each arm gives five
+    times `top_k` candidates, up to 65,536, so every `top_k` that query()
+    takes gives a page."""
+    index = with_sparse()
+    corpus(index, n=80)
+    arms = [{"vector": vec(1)}, {"sparse": sparse_vector((3, 1.0), (7, 0.5), (11, 2.0))}]
+    for top_k, fetch in [(13_107, 65_535), (13_108, 65_536), (65_536, 65_536)]:
+        plan = index.explain(arms=arms, top_k=top_k)
+        assert [arm["fetch"] for arm in plan["arms"]] == [fetch, fetch], top_k
+        page = index.query(arms=arms, top_k=top_k)
+        assert len(page) == 80, top_k
+        assert page == index.query(arms=arms, top_k=top_k, fetch=fetch), top_k
+
+
 @pytest.mark.parametrize("arms,klass,fragment", [
     ("nope", TypeError, "arms must be a list of dicts"),
     ({"vector": [1.0] * DIM}, TypeError, "arms must be a list of dicts"),
@@ -1109,6 +1157,10 @@ def test_explain_reports_the_plan_without_running_the_query():
     ([{"vector": []}], ValueError, "Search vector cannot be empty"),
     ([{"vector": [math.nan] + [0.0] * (DIM - 1)}], ValueError, "Search vector contains invalid value at index 0"),
     ([{"vector": "abc"}], TypeError, "arms[0]['vector'] must be a list of numbers or a one dimensional array, got str"),
+    ([{"vector": [1.0, "b"]}], TypeError, "a one dimensional array, got a list whose item 1 is str"),
+    ([{"vector": [[1.0] * DIM]}], TypeError, "a one dimensional array, got a list whose item 0 is list"),
+    ([{"vector": np.ones((1, DIM), dtype=np.float32)}], TypeError,
+     "a one dimensional array, got an array of 2 dimensions and dtype float32"),
     ([{"vector": [1.0] * DIM, "ef_search": 131_073}], ValueError, "ef_search must be at most 131072"),
     ([{"sparse": {"dims": [2, 1], "values": [1.0, 1.0]}}], ValueError,
      "Sparse vector dims must be strictly increasing"),
@@ -1130,6 +1182,85 @@ def test_query_and_explain_refuse_a_malformed_query(arms, klass, fragment):
     # Nothing ran and nothing changed.
     assert len(index) == 1
     assert sparse_keys(index)["term_count"] == "2"
+
+
+DENSE_ARM = {"vector": [1.0] * DIM}
+
+
+@pytest.mark.parametrize("arms,klass,words", [
+    ([{**DENSE_ARM, "ef_search": 50.0}], TypeError, "arms[0]['ef_search'] must be an integer, got float"),
+    ([{"text": "x"}, {**DENSE_ARM, "ef_search": "50"}], TypeError,
+     "arms[1]['ef_search'] must be an integer, got str"),
+    ([{**DENSE_ARM, "rerank": [5]}], TypeError, "arms[0]['rerank'] must be an integer, got list"),
+    ([{**DENSE_ARM, "rerank": 2 ** 64}], OverflowError,
+     "arms[0]['rerank'] must be an integer that fits in 64 bits, got 18446744073709551616"),
+    ([{**DENSE_ARM, 5: 1}], TypeError, "arms[0] keys must be strings, got int"),
+    ([{"text": "x", None: 1}], TypeError, "arms[0] keys must be strings, got NoneType"),
+    ([{**DENSE_ARM, "rerank\ud800": 1}], ValueError,
+     "arms[0] carries 'rerank\\ud800', which a 'vector' arm does not take. It takes 'vector', "
+     "'ef_search', 'rerank'."),
+    ([{"text": "x\ud800"}], ValueError,
+     "arms[0]['text'] is a str holding a lone surrogate, which a text cannot hold, so remove it"),
+], ids=["ef-search-float", "second-arm", "rerank-list", "past-64-bits", "int-key", "none-key",
+        "surrogate-key", "surrogate-text"])
+def test_what_an_arm_holds_is_refused_by_the_arm_and_its_key(arms, klass, words):
+    """A count, a key or a text of an arm that the arm cannot take is refused
+    naming the arm, the key and what it takes."""
+    index = with_text()
+    for method in (index.query, index.explain):
+        with pytest.raises(klass) as raised:
+            method(arms=arms)
+        assert str(raised.value) == words
+
+
+def test_a_query_refused_for_a_value_leaves_its_arms_as_they_were():
+    """query() and explain() name the value that refuses a dense arm, and add
+    no key to any arm, a defaultdict included, so they take the same arms once
+    the value is finite."""
+    index = with_text()
+    for value, named in [(math.nan, "NaN"), (math.inf, "inf"),
+                         (1e300, "1e300, which a float32 holds as inf")]:
+        for method in (index.query, index.explain):
+            arms = [collections.defaultdict(list, text="x"),
+                    collections.defaultdict(list, vector=[0.0, value] + [0.0] * (DIM - 2))]
+            with pytest.raises(ValueError) as raised:
+                method(arms=arms)
+            assert str(raised.value) == f"Search vector contains invalid value at index 1: {named}"
+            assert [list(arm) for arm in arms] == [["text"], ["vector"]]
+            arms[1]["vector"][1] = 0.0
+            method(arms=arms)
+
+
+@pytest.mark.parametrize("fusion,klass,words", [
+    ({"type": 5}, TypeError, "fusion['type'] must be a str, got int"),
+    ({"type": "rrf", "k": "60"}, TypeError, "fusion['k'] must be a number, got str"),
+    ({"type": "rrf", 5: 1}, TypeError, "fusion keys must be strings, got int"),
+    ({"type": "rrf", "k\ud800": 1}, ValueError,
+     "fusion carries 'k\\ud800', and a fusion is {'type': 'rrf', 'k': 60.0}."),
+    ({"type": "rrf\ud800"}, ValueError,
+     "fusion type 'rrf\ufffd\ufffd\ufffd' is not one this build has. 'rrf' fuses the arms' pages "
+     "by reciprocal rank, being 1 / (k + rank) summed over the pages a record appears on."),
+], ids=["type", "k", "int-key", "surrogate-key", "surrogate-type"])
+def test_what_a_fusion_holds_is_refused_by_its_key(fusion, klass, words):
+    """A type, a k or a key that a fusion cannot take is refused naming it and
+    the type given."""
+    index = with_text()
+    for method in (index.query, index.explain):
+        with pytest.raises(klass) as raised:
+            method(arms=[DENSE_ARM, {"text": "x"}], fusion=fusion)
+        assert str(raised.value) == words
+
+
+def test_a_text_that_holds_a_lone_surrogate_is_refused_for_what_it_holds():
+    """A record's text holding a lone surrogate is that record's error, which
+    says what the text holds, and the records beside it are stored."""
+    index = with_text()
+    words = "'text' is a str holding a lone surrogate, which a text cannot hold, so remove it"
+    added = index.add([{"id": "a", "vector": vec(1), "text": "x\ud800"},
+                       {"id": "b", "vector": vec(2), "text": "x"}])
+    assert (added.ids, added.errors) == (["b"], [f"Vector a: {words}"])
+    batch = index.add({"ids": ["c"], "vectors": [vec(3)], "texts": ["\ud800"]})
+    assert (batch.ids, batch.errors) == ([], [f"Vector c: {words}"])
 
 
 @pytest.mark.parametrize("kwargs,klass,fragment", [

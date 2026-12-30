@@ -998,12 +998,19 @@ fn a_segment_from_another_collection_or_another_name_is_refused() {
 /// Rule 2. A segment naming another checkpoint is stale when the directory
 /// holds every record it holds, and refused, naming both checkpoints, when
 /// it holds a record above the directory's sequence, which is what a journal
-/// copied beside another checkpoint of its own collection holds.
+/// copied beside another checkpoint of its own collection holds. The reading
+/// says where the last stale segment ends, being its last whole record.
 #[test]
 fn a_segment_of_another_checkpoint_is_stale_or_refused() {
     let built = build(1, &[(base(STALE, 0), vec![Call::Committed(4)])]);
+    let mut cut = built.clone();
+    cut.segments[0].pop();
+    let files = cut.files();
+    let contents = cut.read(&files, &expected_at(5)).unwrap();
+    assert_eq!(contents.stale_end, Some(4));
     let files = built.files();
     let contents = built.read(&files, &expected_at(5)).unwrap();
+    assert_eq!(contents.stale_end, Some(5));
     assert_eq!(contents.skipped, 4);
     assert!(contents.records.is_empty());
     assert_eq!(contents.active, None, "no segment names the checkpoint yet");
@@ -1027,6 +1034,92 @@ fn a_segment_of_another_checkpoint_is_stale_or_refused() {
         }
         other => panic!("expected a refusal, got {other:?}"),
     }
+}
+
+/// Rule 2. A segment naming a checkpoint that is not earlier than the
+/// directory's holds no record that the directory holds, so one whose first
+/// record does not read is refused at either reading, naming the byte. Such a
+/// checkpoint is later, with a change between the two or none, or another
+/// copy's at the directory's own sequence and generation. A segment that ends
+/// at its header is stale, and so is one naming an earlier checkpoint where a
+/// record does not read.
+#[test]
+fn a_segment_that_does_not_read_is_refused_unless_its_checkpoint_is_earlier() {
+    let named = |sequence, generation| SegmentBase {
+        generation,
+        ..base(STALE, sequence)
+    };
+    let readings = |built: &Built, sequence: u64| {
+        let files = built.files();
+        let expected = expected_at(sequence);
+        [
+            built.read(&files, &expected),
+            read_for_repair(built, &files, &expected),
+        ]
+        .map(|read| read.map(|contents| (contents.skipped, contents.stale_end)))
+    };
+    let damaged = |first: u64, base: SegmentBase| {
+        let mut damaged = build(first, &[(base, vec![Call::Committed(2)])]);
+        damaged.segments[0][SEGMENT_HEADER_BYTES + 20] ^= 1;
+        damaged
+    };
+    for (generation, sequence) in [(4, 0), (4, 2), (3, 2)] {
+        let other = named(2, generation);
+        let mut cut = build(3, &[(other, vec![Call::Committed(2)])]);
+        cut.segments[0].truncate(SEGMENT_HEADER_BYTES + 9);
+        for built in [damaged(3, other), cut] {
+            for read in readings(&built, sequence) {
+                match read {
+                    Err(Error::JournalNotThisCheckpoint { file, detail }) => {
+                        assert_eq!(file, "00000000000000000003.zdbseg");
+                        assert_eq!(
+                            detail,
+                            format!(
+                                "follows the checkpoint at sequence 2 with snapshot \
+                                 {STALE:032x} and holds record 3 at byte 128, which does not \
+                                 read, and the directory beside it is the checkpoint at \
+                                 sequence {sequence} with snapshot {LIVE:032x}"
+                            )
+                        );
+                    }
+                    other => panic!("expected a refusal, got {other:?}"),
+                }
+            }
+        }
+        for read in readings(&build(3, &[(other, vec![])]), sequence) {
+            assert_eq!(read.unwrap(), (0, Some(2)));
+        }
+    }
+    for (first, earlier, sequence) in [(1, named(0, 2), 5), (3, named(2, 2), 2)] {
+        for read in readings(&damaged(first, earlier), sequence) {
+            assert_eq!(read.unwrap(), (0, Some(first + 2)));
+        }
+    }
+}
+
+/// The end of the last stale segment is that of its last whole record, past
+/// one that does not read, and a segment that ends at its header ends at the
+/// sequence before its first.
+#[test]
+fn the_last_whole_record_is_found_past_a_damaged_one() {
+    let calls = vec![Call::Committed(2), Call::Committed(3)];
+    let built = build(1, &[(base(STALE, 0), calls), (base(STALE, 0), vec![])]);
+    let end = |built: &Built| {
+        let files = built.files();
+        built.read(&files, &expected_at(9)).unwrap().stale_end
+    };
+    assert_eq!(end(&built), Some(7));
+    let mut damaged = built.clone();
+    damaged.numbers.pop();
+    damaged.segments.pop();
+    let second = damaged.known[1].at;
+    damaged.segments[0][second + 20] ^= 1;
+    assert_eq!(end(&damaged), Some(7), "the records after the damage read");
+    let last = damaged.known[6].at;
+    damaged.segments[0].truncate(last + 5);
+    assert_eq!(end(&damaged), Some(6), "the last record is cut");
+    damaged.segments[0].truncate(second + 25);
+    assert_eq!(end(&damaged), Some(1), "one whole record is left");
 }
 
 /// Rule 3. Stale segments come first, the first live segment begins at the
@@ -1179,6 +1272,207 @@ fn a_torn_creation_is_the_last_segment_alone() {
         first_torn.read(&first_torn.files(), &expected_at(0)),
         Err(Error::JournalHeaderInvalid { .. })
     ));
+}
+
+/// `built` with one more segment, numbered `number`, that follows `follows`
+/// and ends at its header.
+fn followed_by(built: &Built, follows: SegmentBase, number: u64) -> Built {
+    let mut with = built.clone();
+    with.numbers.push(number);
+    with.segments
+        .push(encode_segment_header(&segment_header(follows, number)).to_vec());
+    with
+}
+
+/// Rule 3's exception. A last segment that follows another checkpoint's
+/// snapshot and ends at its header is passed over at either reading. The
+/// segments before it read as they do without it, being an empty one, one with
+/// calls, two with calls, one with a torn tail, or one whose creation a crash
+/// interrupted, alone or after another.
+#[test]
+fn a_last_segment_of_another_checkpoint_that_ends_at_its_header_is_passed_over() {
+    let own = |calls: Vec<Call>| (base(LIVE, 4), calls);
+    let mut before = vec![
+        build(5, &[own(vec![])]),
+        build(5, &[own(vec![Call::Committed(2)])]),
+        build(
+            5,
+            &[
+                own(vec![Call::Committed(2)]),
+                own(vec![Call::AbortedAfterCommit(1)]),
+            ],
+        ),
+        build(5, &[own(vec![Call::Committed(2), Call::Open(1)])]),
+    ];
+    for torn in [0, 40, SEGMENT_HEADER_BYTES] {
+        for calls in [vec![], vec![Call::Committed(2)]] {
+            let mut stopped = build(5, &[own(calls.clone()), own(vec![])]);
+            if calls.is_empty() {
+                stopped = build(5, &[own(vec![])]);
+            }
+            *stopped.segments.last_mut().unwrap() = vec![0; torn];
+            before.push(stopped);
+        }
+    }
+    let earlier = SegmentBase {
+        generation: 2,
+        ..base(STALE, 3)
+    };
+    for built in &before {
+        let files = built.files();
+        let alone = built.read(&files, &expected_at(4)).unwrap();
+        for follows in [base(STALE, 19), base(STALE, 4), earlier] {
+            let with = followed_by(built, follows, 20);
+            let files = with.files();
+            let contents = with.read(&files, &expected_at(4)).unwrap();
+            let repair = read_for_repair(&with, &files, &expected_at(4)).unwrap();
+            for contents in [contents, repair] {
+                assert_eq!(states(&contents), states(&alone));
+                assert_eq!(contents.damage, alone.damage);
+                assert_eq!(contents.good_bytes, alone.good_bytes);
+                assert_eq!(contents.next_sequence, alone.next_sequence);
+                assert_eq!(contents.kept_through, alone.kept_through);
+                assert_eq!(contents.active, alone.active);
+                assert_eq!(contents.torn_creation, alone.torn_creation);
+                assert_eq!(contents.cut, None);
+                assert!(contents.stale_set_aside.is_empty());
+                assert_eq!(contents.stale_end, Some(19));
+                let last = contents.segments.last().unwrap();
+                assert!(last.stale && last.number == 20, "{last:?}");
+            }
+        }
+    }
+}
+
+/// Rule 3 holds for every other segment after one that names the directory's
+/// checkpoint. One of another checkpoint with a byte past its header is
+/// refused, and so is one that is not the last, at either reading. A last one
+/// of another collection is refused as that.
+#[test]
+fn a_segment_after_a_live_one_is_refused_where_it_is_not_passed_over() {
+    for calls in [vec![], vec![Call::Committed(2)]] {
+        let built = build(5, &[(base(LIVE, 4), calls)]);
+        let mut longer = followed_by(&built, base(STALE, 19), 20);
+        longer.segments[1].push(0);
+        let followed = followed_by(&built, base(STALE, 19), 20);
+        let later = followed_by(&followed, base(STALE, 29), 30);
+        let own = followed_by(&followed, base(LIVE, 4), 30);
+        for refused in [longer, later, own] {
+            let files = refused.files();
+            for read in [
+                refused.read(&files, &expected_at(4)),
+                read_for_repair(&refused, &files, &expected_at(4)),
+            ] {
+                match read {
+                    Err(Error::JournalSegmentsInvalid { detail, .. }) => assert_eq!(
+                        detail,
+                        "the segment 00000000000000000020.zdbseg names another checkpoint and \
+                         follows one naming the directory's"
+                    ),
+                    other => panic!("expected a refusal, got {other:?}"),
+                }
+            }
+        }
+        let mut other = followed;
+        other.segments[1][24..40].copy_from_slice(&(COLLECTION ^ 1).to_le_bytes());
+        restamp_segment_header(&mut other.segments[1]);
+        let files = other.files();
+        for read in [
+            other.read(&files, &expected_at(4)),
+            read_for_repair(&other, &files, &expected_at(4)),
+        ] {
+            assert!(
+                matches!(read, Err(Error::JournalNotThisCollection { .. })),
+                "{read:?}"
+            );
+        }
+    }
+}
+
+/// A last segment that ends at its header and names another collection,
+/// another sequence than its file, or the directory's checkpoint at another
+/// sequence, is not passed over, so a repair that cuts before it sets it aside
+/// with the rest.
+#[test]
+fn a_last_segment_of_another_collection_or_name_is_not_passed_over() {
+    let mut damaged = build(5, &[(base(LIVE, 4), vec![Call::Committed(2)])]);
+    damaged.segments[0][0] ^= 1;
+    let built = followed_by(&damaged, base(STALE, 19), 20);
+    let mut foreign = built.clone();
+    foreign.segments[1][24..40].copy_from_slice(&(COLLECTION ^ 1).to_le_bytes());
+    let mut renamed = built.clone();
+    renamed.segments[1][88..96].copy_from_slice(&21u64.to_le_bytes());
+    let own = followed_by(&damaged, base(LIVE, 19), 20);
+    for (mut built, passed_over) in [
+        (built, Some(20)),
+        (foreign, None),
+        (renamed, None),
+        (own, None),
+    ] {
+        restamp_segment_header(&mut built.segments[1]);
+        let files = built.files();
+        let contents = read_for_repair(&built, &files, &expected_at(4)).unwrap();
+        assert_eq!(contents.passed_over, passed_over);
+        assert_eq!(contents.cut.map(|cut| (cut.segment, cut.at)), Some((5, 0)));
+    }
+}
+
+/// Rule 3 holds for a last segment that names the directory's checkpoint.
+/// With a gap before it, it is refused with records in it and without, since
+/// the records of the gap are in no segment, and a reading for a repair cuts
+/// at it. That is so with a segment after it that is passed over. One that
+/// comes first and past the sequence after the checkpoint is refused at
+/// either reading.
+#[test]
+fn a_last_segment_of_the_directorys_checkpoint_after_a_gap_is_refused() {
+    for calls in [vec![], vec![Call::Committed(1)]] {
+        for passed_over in [false, true] {
+            let own = |calls: Vec<Call>| (base(LIVE, 4), calls);
+            let mut built = build(
+                5,
+                &[
+                    own(vec![Call::Committed(2)]),
+                    own(vec![Call::Committed(2)]),
+                    own(calls.clone()),
+                ],
+            );
+            built.numbers.remove(1);
+            built.segments.remove(1);
+            let mut first = built.clone();
+            first.numbers.remove(0);
+            first.segments.remove(0);
+            if passed_over {
+                built = followed_by(&built, base(STALE, 19), 20);
+                first = followed_by(&first, base(STALE, 19), 20);
+            }
+            let files = built.files();
+            match built.read(&files, &expected_at(4)) {
+                Err(Error::JournalSegmentsInvalid { detail, .. }) => assert_eq!(
+                    detail,
+                    "the segment 00000000000000000011.zdbseg begins at sequence 11 and the \
+                     segment before it ends at 7"
+                ),
+                other => panic!("expected a refusal, got {other:?}"),
+            }
+            let (cut, kept) = repaired(&built, &expected_at(4));
+            let cut = cut.unwrap();
+            assert_eq!((cut.segment, cut.at, cut.kind), (11, 0, "structure"));
+            assert_eq!(kept, committed_seqs(5..7));
+            let files = first.files();
+            for read in [
+                first.read(&files, &expected_at(4)),
+                read_for_repair(&first, &files, &expected_at(4)),
+            ] {
+                assert!(
+                    matches!(
+                        read,
+                        Err(Error::JournalStartsAfterCheckpoint { first: 11, .. })
+                    ),
+                    "{read:?}"
+                );
+            }
+        }
+    }
 }
 
 /// Rules 5 and 7. Records after the last boundary form a torn tail, cut at
@@ -1502,8 +1796,9 @@ impl Arm {
 /// its bytes first, which is what a device that fills part way leaves.
 /// `dir_syncs` fails a sync of the directory's own entries, `full_syncs`
 /// a sync of a file's data and length together, which a segment's header
-/// takes, `removes` the deletion of a segment, and `opens` the opening of a
-/// segment for writing.
+/// takes, `removes` the deletion of a segment, `asides` its move into the
+/// quarantine, `quarantine_syncs` a sync of a folder there, and `opens` the
+/// opening of a segment for writing.
 #[derive(Debug, Default)]
 struct Faults {
     writes: Arm,
@@ -1513,6 +1808,8 @@ struct Faults {
     dir_syncs: Arm,
     full_syncs: Arm,
     removes: Arm,
+    asides: Arm,
+    quarantine_syncs: Arm,
     opens: Arm,
     /// The segment the last sync reached, by its number.
     last_synced: AtomicUsize,
@@ -1565,6 +1862,12 @@ impl JournalDir for FaultyDir {
             number,
         }))
     }
+    fn permit_writes(&self, number: u64, permitted: bool) -> std::io::Result<bool> {
+        self.inner.permit_writes(number, permitted)
+    }
+    fn mark_changed(&self, number: u64) -> std::io::Result<()> {
+        self.inner.mark_changed(number)
+    }
     fn remove_segment(&self, number: u64) -> std::io::Result<()> {
         if self.faults.removes.trips() {
             return Err(injected());
@@ -1576,6 +1879,12 @@ impl JournalDir for FaultyDir {
             return Err(injected());
         }
         self.inner.sync()
+    }
+    fn set_segment_aside(&self, number: u64, folder: &str) -> std::io::Result<()> {
+        if self.faults.asides.trips() {
+            return Err(injected());
+        }
+        self.inner.set_segment_aside(number, folder)
     }
     fn segment_path(&self, number: u64) -> PathBuf {
         self.inner.segment_path(number)
@@ -1590,6 +1899,9 @@ impl JournalDir for FaultyDir {
         self.inner.quarantine_folders()
     }
     fn sync_quarantine(&self, folder: &str) -> std::io::Result<()> {
+        if self.faults.quarantine_syncs.trips() {
+            return Err(injected());
+        }
         self.inner.sync_quarantine(folder)
     }
 }
@@ -1783,13 +2095,68 @@ fn the_next_roll_lands(
     assert!(problems.is_empty(), "{problems:#?}");
 }
 
+/// Arm the step `step` of the writing of a header over the one of a segment
+/// that stands: its opening, its write or its sync.
+fn arm_a_rewrite(faults: &Faults, step: usize) {
+    [&faults.opens, &faults.writes, &faults.full_syncs][step].arm(0, 1);
+}
+
+/// The reason a writer gives where the segment `number` could not take the
+/// header of a checkpoint.
+fn could_not_give_way(number: u64) -> String {
+    format!(
+        "the segment numbered {number} could not give way to the checkpoint's (injected: the \
+         device refused it), so the journal takes nothing more until checkpoint() succeeds."
+    )
+}
+
 /// The roll of a checkpoint that follows the last one with no commit
-/// between replaces the empty segment that one left. Where that segment
-/// cannot be removed it stays in the journal, in `segments` and in
-/// `journal_bytes`, the roll is refused and the writer takes nothing more,
-/// and the roll of the next checkpoint removes it and lands.
+/// between writes its header over that of the empty segment that one left.
+/// Where that segment does not open, take the header or sync, it stays in
+/// the journal, in `segments` and in `journal_bytes`, the roll is refused and
+/// the writer takes nothing more, and the roll of the next checkpoint writes
+/// it and lands.
 #[test]
-fn an_empty_segment_a_roll_cannot_remove_gives_way_at_the_next_roll() {
+fn an_empty_segment_a_roll_cannot_write_gives_way_at_the_next_roll() {
+    for step in 0..3 {
+        let (_tmp, storage) = journal_storage();
+        let (dir, faults) = faulty(&storage);
+        let mut writer = started(dir);
+        writer.append(OperationKind::Insert, b"one").unwrap();
+        writer.commit(CommitMode::Sync).unwrap();
+        let reached = writer.sequence_reached();
+        writer.roll_to(base(LIVE + 1, reached)).unwrap();
+        arm_a_rewrite(&faults, step);
+        let reason = could_not_give_way(reached + 1);
+        assert_eq!(
+            message(writer.roll_to(base(LIVE + 2, reached)).unwrap_err()),
+            format!(
+                "Failed to roll the journal {}: {reason}",
+                storage.journal_path().display()
+            ),
+            "step {step}"
+        );
+        assert_eq!(
+            load(&storage).numbers,
+            vec![reached + 1],
+            "step {step}: the empty segment stands"
+        );
+        let mut problems = Vec::new();
+        counts_every_segment(&writer, &storage, &mut problems);
+        assert_eq!(
+            refused_append(&mut writer, "the append after the refused roll"),
+            append_refusal(&storage, &reason),
+            "step {step}"
+        );
+        the_next_roll_lands(writer, &storage, base(LIVE + 3, reached), problems);
+    }
+}
+
+/// Two checkpoints with no commit between, where the storage neither removes
+/// nor creates a segment, both roll, since the second writes over the
+/// segment of the first. The journal holds that segment at every step.
+#[test]
+fn a_roll_onto_the_empty_segment_removes_and_creates_none() {
     let (_tmp, storage) = journal_storage();
     let (dir, faults) = faulty(&storage);
     let mut writer = started(dir);
@@ -1798,83 +2165,70 @@ fn an_empty_segment_a_roll_cannot_remove_gives_way_at_the_next_roll() {
     let reached = writer.sequence_reached();
     writer.roll_to(base(LIVE + 1, reached)).unwrap();
     faults.removes.arm(0, 1);
-    let reason = format!(
-        "the empty segment numbered {} could not give way to the checkpoint's (injected: the \
-         device refused it), so the journal takes nothing more until checkpoint() succeeds.",
-        reached + 1
-    );
-    assert_eq!(
-        message(writer.roll_to(base(LIVE + 2, reached)).unwrap_err()),
-        format!(
-            "Failed to roll the journal {}: {reason}",
-            storage.journal_path().display()
-        )
-    );
-    assert_eq!(
-        load(&storage).numbers,
-        vec![reached + 1],
-        "the empty segment stands"
-    );
-    let mut problems = Vec::new();
-    counts_every_segment(&writer, &storage, &mut problems);
-    assert_eq!(
-        refused_append(&mut writer, "the append after the refused roll"),
-        append_refusal(&storage, &reason)
-    );
-    the_next_roll_lands(writer, &storage, base(LIVE + 3, reached), problems);
+    faults.creates.arm(0, 1);
+    the_next_roll_lands(writer, &storage, base(LIVE + 2, reached), Vec::new());
+    for arm in [&faults.removes, &faults.creates] {
+        assert_eq!(arm.fail.load(Ordering::SeqCst), 1, "not asked for");
+    }
 }
 
 /// A resume over a journal whose one segment is the empty one a checkpoint
-/// left, naming the checkpoint before the directory's, gives that segment
-/// way to the one naming the directory's. Where its removal fails for a
-/// reason other than a refusal of writes, as another handle that holds it
-/// open gives on Windows, the resume is taken: the segment stays in the
-/// journal, in `segments` and in `journal_bytes`, the writer takes nothing,
-/// and the roll of the next checkpoint removes it and lands.
+/// left, naming the checkpoint before the directory's, or one whose creation
+/// a crash interrupted, writes the header of the directory's checkpoint over
+/// it. Where that fails for a reason other than a refusal of writes, as
+/// another handle that holds the segment gives on Windows, the resume is
+/// taken: the segment stays in the journal, in `segments` and in
+/// `journal_bytes`, the writer takes nothing, and the roll of the next
+/// checkpoint writes it and lands. `journal_bytes` counts no byte of one
+/// whose creation a crash interrupted.
 #[test]
-fn an_empty_segment_a_resume_cannot_remove_gives_way_at_the_next_roll() {
-    let (_tmp, storage) = journal_storage();
-    let mut writer = started(storage.journal_dir());
-    writer.append(OperationKind::Insert, b"one").unwrap();
-    writer.commit(CommitMode::Sync).unwrap();
-    let reached = writer.sequence_reached();
-    writer.roll_to(base(LIVE + 1, reached)).unwrap();
-    drop(writer);
-    let follows = base(LIVE + 2, reached);
-    let loaded = load(&storage);
-    let contents = loaded
-        .read(&Expected {
-            collection_id: COLLECTION,
-            base: follows,
-        })
-        .unwrap();
-    assert!(
-        contents.active.is_none(),
-        "the empty segment names the checkpoint before"
-    );
-    let (dir, faults) = faulty(&storage);
-    faults.removes.arm(0, 1);
-    let mut writer = match JournalWriter::resume(dir, COLLECTION, follows, &contents) {
-        Ok(writer) => writer,
-        Err(failure) => panic!("the resume is refused: {}", message(failure.error)),
-    };
-    assert_eq!(
-        load(&storage).numbers,
-        vec![reached + 1],
-        "the empty segment stands"
-    );
-    let mut problems = Vec::new();
-    counts_every_segment(&writer, &storage, &mut problems);
-    let reason = format!(
-        "the empty segment numbered {} could not give way to the checkpoint's (injected: the \
-         device refused it), so the journal takes nothing more until checkpoint() succeeds.",
-        reached + 1
-    );
-    assert_eq!(
-        refused_append(&mut writer, "the append after the resume"),
-        append_refusal(&storage, &reason)
-    );
-    the_next_roll_lands(writer, &storage, base(LIVE + 3, reached), problems);
+fn a_segment_a_resume_cannot_write_gives_way_at_the_next_roll() {
+    for (step, torn) in [(0, false), (1, false), (2, false), (0, true), (1, true)] {
+        let (_tmp, storage) = journal_storage();
+        let mut writer = started(storage.journal_dir());
+        writer.append(OperationKind::Insert, b"one").unwrap();
+        writer.commit(CommitMode::Sync).unwrap();
+        let reached = writer.sequence_reached();
+        writer.roll_to(base(LIVE + 1, reached)).unwrap();
+        drop(writer);
+        if torn {
+            let file = storage.journal_dir().open_segment(reached + 1).unwrap();
+            file.set_len(0).unwrap();
+        }
+        let follows = base(LIVE + 2, reached);
+        let loaded = load(&storage);
+        let contents = loaded
+            .read(&Expected {
+                collection_id: COLLECTION,
+                base: follows,
+            })
+            .unwrap();
+        assert!(
+            contents.active.is_none(),
+            "the empty segment names the checkpoint before"
+        );
+        let (dir, faults) = faulty(&storage);
+        arm_a_rewrite(&faults, step);
+        let mut writer = match JournalWriter::resume(dir, COLLECTION, follows, &contents) {
+            Ok(writer) => writer,
+            Err(failure) => panic!("the resume is refused: {}", message(failure.error)),
+        };
+        assert_eq!(
+            load(&storage).numbers,
+            vec![reached + 1],
+            "step {step}, torn {torn}: the segment stands"
+        );
+        let mut problems = Vec::new();
+        if !(torn && step > 0) {
+            counts_every_segment(&writer, &storage, &mut problems);
+        }
+        assert_eq!(
+            refused_append(&mut writer, "the append after the resume"),
+            append_refusal(&storage, &could_not_give_way(reached + 1)),
+            "step {step}, torn {torn}"
+        );
+        the_next_roll_lands(writer, &storage, base(LIVE + 3, reached), problems);
+    }
 }
 
 /// A resume whose active segment will not open for writing, for a reason
@@ -1945,7 +2299,7 @@ fn an_active_segment_a_resume_cannot_open_stays_and_the_next_roll_lands() {
 /// A segment the roll of a checkpoint creates whose header does not reach
 /// the device, and whose removal fails, stays in the journal and is
 /// counted, and the writer takes nothing more. The roll of the next
-/// checkpoint removes it and lands.
+/// checkpoint writes over it and lands.
 #[test]
 fn a_segment_a_checkpoint_abandons_gives_way_at_the_next_roll() {
     abandoned_segment_gives_way(false);
@@ -1958,7 +2312,7 @@ fn a_segment_a_roll_by_size_abandons_gives_way_at_the_next_roll() {
 }
 
 /// A segment whose header and removal fail, in the roll of a checkpoint or
-/// in a roll by size, and the roll of the next checkpoint that removes it.
+/// in a roll by size, and the roll of the next checkpoint that writes it.
 fn abandoned_segment_gives_way(by_size: bool) {
     if by_size {
         set_segment_roll_bytes(200);
@@ -2402,7 +2756,7 @@ fn a_failed_seal_stops_the_writer_until_a_checkpoint() {
 
 /// A checkpoint rolls onto a segment naming it, at the sequence after the
 /// one it holds, and deletes every segment it holds. An empty active segment
-/// named for that sequence gives way first.
+/// named for that sequence takes the new header.
 #[test]
 fn a_checkpoint_rolls_onto_a_segment_naming_it() {
     set_segment_roll_bytes(300);
@@ -2495,8 +2849,8 @@ fn append_refusal(storage: &FsStorage, reason: &str) -> String {
 /// filled the segment returns with its call committed in the full segment,
 /// the writer moves onto the new segment, which holds no record, every
 /// append after it is refused in words that name the directory's sync and
-/// the checkpoint, and the roll of a checkpoint gives way to the empty
-/// segment and lets the writer append again.
+/// the checkpoint, and the roll of a checkpoint takes the empty segment and
+/// lets the writer append again.
 #[test]
 fn a_failed_directory_sync_at_a_roll_by_size_stops_the_writer_until_a_checkpoint() {
     for mode in [CommitMode::Sync, CommitMode::Deferred] {
@@ -2733,36 +3087,506 @@ fn a_resumed_writer_syncs_the_journals_directory_before_it_appends() {
     }
 }
 
-/// The removal of the stale segments a resumed journal holds syncs the
-/// journal's directory and returns a sync that fails.
+/// Write the segments of `built` into the journal at `storage`.
+fn place(storage: &FsStorage, built: &Built) {
+    for (number, bytes) in built.numbers.iter().zip(&built.segments) {
+        let file = storage.journal_dir().create_segment(*number).unwrap();
+        file.write_all(bytes).unwrap();
+    }
+}
+
+/// A writer resumed through `dir` over the journal at `storage`, for the
+/// checkpoint at `sequence` that `follows` names.
+fn resumed(
+    dir: Box<dyn JournalDir>,
+    storage: &FsStorage,
+    follows: u128,
+    sequence: u64,
+) -> Result<JournalWriter, ResumeFailure> {
+    let base = base(follows, sequence);
+    let expected = Expected {
+        collection_id: COLLECTION,
+        base,
+    };
+    let loaded = load(storage);
+    let contents = loaded.read(&expected).unwrap();
+    JournalWriter::resume(dir, COLLECTION, base, &contents)
+}
+
+/// The bytes of the segment `number` in the folder `folder` of the
+/// quarantine of the journal at `storage`.
+fn aside(storage: &FsStorage, folder: &str, number: u64) -> Option<Vec<u8>> {
+    let name = format!("{folder}/{number:020}.zdbseg");
+    storage.journal_dir().quarantine().read(&name).ok()
+}
+
+/// The folder that takes the segments of the checkpoint [`STALE`] names.
+fn stale_folder() -> String {
+    format!("{STALE:032x}-aside")
+}
+
+/// Two stale segments, one numbered 1 and one numbered 4, with records up to
+/// sequence 3 and 6.
+fn two_stale() -> Built {
+    let calls = || vec![Call::Committed(2)];
+    build(1, &[(base(STALE, 0), calls()), (base(STALE, 0), calls())])
+}
+
+/// A stale segment with a byte past its header goes whole into the folder of
+/// the quarantine that its checkpoint names, and one that ends at its header
+/// is deleted. The journal then holds the segment that names the directory.
 #[test]
-fn a_failed_directory_sync_after_stale_segments_go_is_returned() {
+fn a_stale_segment_with_a_record_is_moved_and_one_that_is_its_header_goes() {
     let (_tmp, storage) = journal_storage();
-    let mut writer = started(storage.journal_dir());
-    writer.append(OperationKind::Insert, b"r0").unwrap();
-    writer.commit(CommitMode::Sync).unwrap();
-    let reached = writer.sequence_reached();
-    drop(writer);
-    let follows = base(LIVE + 1, reached);
-    let loaded = load(&storage);
-    let contents = loaded
-        .read(&Expected {
-            collection_id: COLLECTION,
-            base: follows,
-        })
-        .unwrap();
+    let built = build(
+        1,
+        &[
+            (base(STALE, 0), vec![Call::Committed(2)]),
+            (base(STALE, 0), vec![]),
+        ],
+    );
+    place(&storage, &built);
+    let mut writer = resumed(storage.journal_dir(), &storage, LIVE, 5).unwrap();
+    assert_eq!(writer.set_stale_aside().unwrap(), Some(stale_folder()));
+    assert_eq!(load(&storage).numbers, vec![6]);
+    assert_eq!(
+        aside(&storage, &stale_folder(), 1),
+        Some(built.segments[0].clone())
+    );
+    assert_eq!(aside(&storage, &stale_folder(), 4), None);
+    let mut problems = Vec::new();
+    counts_every_segment(&writer, &storage, &mut problems);
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+/// A journal whose stale segments all end at their headers gets no
+/// quarantine folder.
+#[test]
+fn stale_segments_with_no_record_leave_no_quarantine_folder() {
+    let (_tmp, storage) = journal_storage();
+    place(&storage, &build(1, &[(base(STALE, 0), vec![])]));
+    let mut writer = resumed(storage.journal_dir(), &storage, LIVE, 5).unwrap();
+    assert_eq!(writer.set_stale_aside().unwrap(), None);
+    assert_eq!(load(&storage).numbers, vec![6]);
+    let folders = storage.journal_dir().quarantine_folders().unwrap();
+    assert!(folders.is_empty(), "{folders:?}");
+}
+
+/// A stale segment under the name the new one takes, with a byte past its
+/// header and no whole record, is copied whole into the quarantine before it
+/// is cut and takes the new header. A copy there that an earlier load began
+/// or finished is written again in the same folder. Where another file
+/// stands there under that name, it stays, and the copy goes into a folder
+/// with a stamp in front.
+#[test]
+fn a_stale_segment_with_the_next_name_and_bytes_is_moved() {
+    let earlier = SegmentBase {
+        generation: 2,
+        ..base(STALE, 3)
+    };
+    let mut built = build(4, &[(earlier, vec![Call::Committed(1)])]);
+    built.segments[0].truncate(SEGMENT_HEADER_BYTES + 9);
+    let whole = &built.segments[0];
+    let other = b"another file".to_vec();
+    for held in [
+        None,
+        Some(whole[..SEGMENT_HEADER_BYTES + 4].to_vec()),
+        Some(whole.clone()),
+        Some(other.clone()),
+    ] {
+        let (_tmp, storage) = journal_storage();
+        place(&storage, &built);
+        let journal = storage.journal_dir();
+        if let Some(held) = &held {
+            journal.create_quarantine(&stale_folder()).unwrap();
+            let name = format!("{}/{:020}.zdbseg", stale_folder(), 4);
+            journal.quarantine().write(&name, held).unwrap();
+        }
+        let mut writer = resumed(storage.journal_dir(), &storage, LIVE, 3).unwrap();
+        let folder = writer.set_stale_aside().unwrap().unwrap();
+        assert_eq!(aside(&storage, &folder, 4).as_ref(), Some(whole));
+        if held.as_ref() == Some(&other) {
+            assert!(
+                folder.ends_with(&format!("Z-{}", stale_folder())),
+                "{folder}"
+            );
+            assert_eq!(aside(&storage, &stale_folder(), 4), held);
+        } else {
+            assert_eq!(folder, stale_folder());
+        }
+        let loaded = load(&storage);
+        assert_eq!(loaded.numbers, vec![4]);
+        assert_eq!(
+            read_segment_header(&loaded.bytes[0], "s").unwrap().base,
+            base(LIVE, 3)
+        );
+        the_next_roll_lands(writer, &storage, base(LIVE + 1, 3), Vec::new());
+    }
+}
+
+/// Where a step after the copy of such a segment fails, the writer takes
+/// nothing, and the roll of the next checkpoint writes the segment and
+/// leaves the copy whole.
+#[test]
+fn a_copy_in_the_quarantine_stays_whole_where_a_later_step_fails() {
+    let earlier = SegmentBase {
+        generation: 2,
+        ..base(STALE, 3)
+    };
+    let mut built = build(4, &[(earlier, vec![Call::Committed(1)])]);
+    built.segments[0].truncate(SEGMENT_HEADER_BYTES + 9);
+    for step in 0..5 {
+        let (_tmp, storage) = journal_storage();
+        place(&storage, &built);
+        let (dir, faults) = faulty(&storage);
+        match step {
+            0 => faults.opens.arm(0, 1),
+            1 => faults.cuts.arm(0, 1),
+            2 => faults.full_syncs.arm(0, 1),
+            3 => faults.writes.arm(0, 1),
+            _ => faults.full_syncs.arm(1, 1),
+        }
+        let mut writer = resumed(dir, &storage, LIVE, 3)
+            .unwrap_or_else(|failure| panic!("step {step}: {}", message(failure.error)));
+        assert_eq!(
+            refused_append(&mut writer, "the append after the resume"),
+            append_refusal(&storage, &could_not_give_way(4)),
+            "step {step}"
+        );
+        assert_eq!(writer.set_stale_aside().unwrap(), None, "step {step}");
+        let mut problems = Vec::new();
+        counts_every_segment(&writer, &storage, &mut problems);
+        the_next_roll_lands(writer, &storage, base(LIVE + 1, 3), problems);
+        assert_eq!(
+            aside(&storage, &stale_folder(), 4).as_ref(),
+            Some(&built.segments[0]),
+            "step {step}"
+        );
+    }
+}
+
+/// A stale segment that will not move stays in the journal and is counted,
+/// and the others move. The next open moves it into the same folder.
+#[test]
+fn a_segment_that_will_not_move_stays_for_the_next_open() {
+    let (_tmp, storage) = journal_storage();
+    let built = two_stale();
+    place(&storage, &built);
     let (dir, faults) = faulty(&storage);
-    let mut writer = JournalWriter::resume(dir, COLLECTION, follows, &contents).unwrap();
-    faults.dir_syncs.arm(0, 1);
-    match writer.remove_stale() {
-        Err(error) => assert_eq!(
-            message(error),
+    let mut writer = resumed(dir, &storage, LIVE, 6).unwrap();
+    faults.asides.arm(0, 1);
+    assert_eq!(writer.set_stale_aside().unwrap(), Some(stale_folder()));
+    assert_eq!(load(&storage).numbers, vec![1, 7]);
+    let mut problems = Vec::new();
+    counts_every_segment(&writer, &storage, &mut problems);
+    assert!(problems.is_empty(), "{problems:#?}");
+    drop(writer);
+
+    let mut writer = resumed(storage.journal_dir(), &storage, LIVE, 6).unwrap();
+    assert_eq!(writer.set_stale_aside().unwrap(), Some(stale_folder()));
+    assert_eq!(load(&storage).numbers, vec![7]);
+    for (number, bytes) in built.numbers.iter().zip(&built.segments) {
+        assert_eq!(
+            aside(&storage, &stale_folder(), *number).as_ref(),
+            Some(bytes)
+        );
+    }
+}
+
+/// Where the folder that takes the stale segments does not sync, none moves,
+/// and the open goes on. Where the sync after the moves fails, it is
+/// returned, and every segment is whole in the folder.
+#[test]
+fn a_failed_sync_of_the_quarantine_moves_none_or_is_returned() {
+    let built = two_stale();
+    for passed in [0, 1] {
+        let (_tmp, storage) = journal_storage();
+        place(&storage, &built);
+        let (dir, faults) = faulty(&storage);
+        let mut writer = resumed(dir, &storage, LIVE, 6).unwrap();
+        faults.quarantine_syncs.arm(passed, 1);
+        let moved = writer.set_stale_aside();
+        if passed == 0 {
+            assert_eq!(moved.unwrap(), None);
+            assert_eq!(load(&storage).numbers, vec![1, 4, 7]);
+            continue;
+        }
+        assert_eq!(
+            message(moved.unwrap_err()),
             format!(
                 "Failed to sync the entries of the journal {}: injected: the device refused it",
                 storage.journal_path().display()
             )
-        ),
-        Ok(()) => panic!("a removal of stale segments whose directory sync fails is refused"),
+        );
+        assert_eq!(load(&storage).numbers, vec![7]);
+        for (number, bytes) in built.numbers.iter().zip(&built.segments) {
+            assert_eq!(
+                aside(&storage, &stale_folder(), *number).as_ref(),
+                Some(bytes)
+            );
+        }
+    }
+}
+
+/// The deletion of a stale segment that ends at its header syncs the
+/// journal's directory and returns a sync that fails.
+#[test]
+fn a_failed_directory_sync_after_a_stale_segment_is_deleted_is_returned() {
+    let (_tmp, storage) = journal_storage();
+    place(&storage, &build(1, &[(base(STALE, 0), vec![])]));
+    let (dir, faults) = faulty(&storage);
+    let mut writer = resumed(dir, &storage, LIVE, 5).unwrap();
+    faults.dir_syncs.arm(0, 1);
+    assert_eq!(
+        message(writer.set_stale_aside().unwrap_err()),
+        format!(
+            "Failed to sync the entries of the journal {}: injected: the device refused it",
+            storage.journal_path().display()
+        )
+    );
+    assert_eq!(load(&storage).numbers, vec![6]);
+}
+
+/// A segment that the reading passed over stays while the stale ones before
+/// it go, and [`JournalWriter::delete_passed_over`] deletes it. The journal
+/// then holds the segment that names the directory, and the writer takes
+/// records. That is so where the writer creates that segment, where the
+/// journal holds it, and where a crash interrupted its creation.
+#[test]
+fn a_segment_passed_over_goes_where_the_caller_says_so() {
+    for held in [None, Some(0), Some(40), Some(SEGMENT_HEADER_BYTES)] {
+        let (_tmp, storage) = journal_storage();
+        let mut built = build(1, &[(base(STALE, 0), vec![Call::Committed(3)])]);
+        if let Some(bytes) = held {
+            built = followed_by(&built, base(LIVE, 4), 5);
+            built.segments[1].truncate(bytes);
+        }
+        let built = followed_by(&built, base(STALE + 1, 19), 20);
+        place(&storage, &built);
+        let mut writer = resumed(storage.journal_dir(), &storage, LIVE, 4).unwrap();
+        assert_eq!(writer.set_stale_aside().unwrap(), Some(stale_folder()));
+        assert_eq!(load(&storage).numbers, vec![5, 20], "{held:?}");
+        let mut problems = Vec::new();
+        counts_every_segment(&writer, &storage, &mut problems);
+        writer.delete_passed_over().unwrap();
+        assert_eq!(load(&storage).numbers, vec![5], "{held:?}");
+        counts_every_segment(&writer, &storage, &mut problems);
+        assert!(problems.is_empty(), "{held:?}: {problems:#?}");
+        writer.delete_passed_over().unwrap();
+        writer.append(OperationKind::Insert, b"one").unwrap();
+        writer.commit(CommitMode::Sync).unwrap();
+        let loaded = load(&storage);
+        let contents = loaded.read(&expected_at(4)).unwrap();
+        assert_eq!(states(&contents), committed_seqs(5..6));
+    }
+
+    // One with no record that an earlier checkpoint began goes with the stale
+    // ones.
+    let (_tmp, storage) = journal_storage();
+    let earlier = build(8, &[(base(STALE, 7), vec![])]);
+    let own = followed_by(&earlier, base(LIVE, 10), 11);
+    place(&storage, &followed_by(&own, base(STALE + 1, 19), 20));
+    let mut writer = resumed(storage.journal_dir(), &storage, LIVE, 10).unwrap();
+    assert_eq!(writer.set_stale_aside().unwrap(), None);
+    assert_eq!(load(&storage).numbers, vec![11, 20]);
+}
+
+/// A segment passed over that will not go stays and is counted, the writer
+/// takes records beside it, and the next open passes it over again. A sync
+/// that fails after it went is returned. A child forked from the process that
+/// opened the writer deletes nothing.
+#[test]
+fn a_segment_passed_over_that_will_not_go_stays_for_the_next_open() {
+    let (_tmp, storage) = journal_storage();
+    place(
+        &storage,
+        &followed_by(&build(5, &[(base(LIVE, 4), vec![])]), base(STALE, 19), 20),
+    );
+    let (dir, faults) = faulty(&storage);
+    let mut writer = resumed(dir, &storage, LIVE, 4).unwrap();
+    writer.pretend_forked();
+    assert!(matches!(
+        writer.delete_passed_over(),
+        Err(Error::JournalForked { .. })
+    ));
+    writer.pretend_own_process();
+    assert_eq!(load(&storage).numbers, vec![5, 20]);
+    faults.removes.arm(0, 1);
+    writer.delete_passed_over().unwrap();
+    assert_eq!(load(&storage).numbers, vec![5, 20]);
+    let mut problems = Vec::new();
+    counts_every_segment(&writer, &storage, &mut problems);
+    assert!(problems.is_empty(), "{problems:#?}");
+    writer.append(OperationKind::Insert, b"one").unwrap();
+    writer.commit(CommitMode::Sync).unwrap();
+    drop(writer);
+
+    let (dir, faults) = faulty(&storage);
+    let mut writer = resumed(dir, &storage, LIVE, 4).unwrap();
+    assert_eq!(writer.sequence_reached(), 6);
+    assert_eq!(writer.set_stale_aside().unwrap(), None);
+    faults.dir_syncs.arm(0, 1);
+    assert_eq!(
+        message(writer.delete_passed_over().unwrap_err()),
+        format!(
+            "Failed to sync the entries of the journal {}: injected: the device refused it",
+            storage.journal_path().display()
+        )
+    );
+    assert_eq!(load(&storage).numbers, vec![5]);
+}
+
+/// Of two segments that later checkpoints began, the resume deletes the first
+/// before it begins the checkpoint's own, so that the reading passes over the
+/// last one at every step. Where that one will not go, no segment is begun,
+/// and the writer takes nothing until the roll of a checkpoint deletes it.
+#[test]
+fn the_last_of_two_segments_of_later_checkpoints_alone_is_passed_over() {
+    let two_later = |storage: &FsStorage| {
+        let built = followed_by(
+            &build(20, &[(base(STALE, 19), vec![])]),
+            base(STALE + 1, 29),
+            30,
+        );
+        place(storage, &built);
+    };
+    for held in [false, true] {
+        let (_tmp, storage) = journal_storage();
+        two_later(&storage);
+        let (dir, faults) = faulty(&storage);
+        faults.removes.arm(0, usize::from(held));
+        let mut writer = resumed(dir, &storage, LIVE, 4).unwrap();
+        let mut problems = Vec::new();
+        counts_every_segment(&writer, &storage, &mut problems);
+        let mut follows = base(LIVE, 4);
+        if held {
+            writer.set_stale_aside().unwrap();
+            writer.delete_passed_over().unwrap();
+            assert_eq!(load(&storage).numbers, vec![20, 30]);
+            assert_eq!(
+                refused_append(&mut writer, "the append after the resume"),
+                append_refusal(&storage, &could_not_give_way(20))
+            );
+            follows = base(LIVE + 1, 4);
+            faults.removes.arm(0, 1);
+            assert_eq!(
+                message(writer.roll_to(follows).unwrap_err()),
+                format!(
+                    "Failed to roll the journal {}: {}",
+                    storage.journal_path().display(),
+                    could_not_give_way(20)
+                )
+            );
+            assert_eq!(load(&storage).numbers, vec![20, 30]);
+            writer.roll_to(follows).unwrap();
+            counts_every_segment(&writer, &storage, &mut problems);
+        }
+        assert_eq!(writer.set_stale_aside().unwrap(), None);
+        let loaded = load(&storage);
+        assert_eq!(loaded.numbers, vec![5, 30]);
+        let expected = Expected {
+            collection_id: COLLECTION,
+            base: follows,
+        };
+        assert_eq!(loaded.read(&expected).unwrap().active, Some(5));
+        writer.delete_passed_over().unwrap();
+        assert_eq!(load(&storage).numbers, vec![5]);
+        counts_every_segment(&writer, &storage, &mut problems);
+        assert!(problems.is_empty(), "{held}: {problems:#?}");
+    }
+
+    let (_tmp, storage) = journal_storage();
+    two_later(&storage);
+    let (dir, faults) = faulty(&storage);
+    faults.dir_syncs.arm(0, 1);
+    let refused = resumed(dir, &storage, LIVE, 4).err().unwrap();
+    assert_eq!(
+        message(refused.error),
+        format!(
+            "Failed to sync the entries of the journal {}: injected: the device refused it",
+            storage.journal_path().display()
+        )
+    );
+    assert_eq!(
+        load(&storage).numbers,
+        vec![30],
+        "no segment is begun before the sync"
+    );
+}
+
+/// No segment begins while one that the load passed over stands, so the
+/// writer stays on its full segment, past the number of that one as well, and
+/// each open gives its records back. The roll lands once that segment goes.
+#[test]
+fn a_full_segment_takes_records_until_the_one_passed_over_goes() {
+    let (_tmp, storage) = journal_storage();
+    let built = build(5, &[(base(LIVE, 4), vec![])]);
+    place(&storage, &followed_by(&built, base(STALE, 7), 8));
+    let (dir, faults) = faulty(&storage);
+    set_segment_roll_bytes(1);
+    let writer = resumed(dir, &storage, LIVE, 4);
+    set_segment_roll_bytes(0);
+    let mut writer = writer.unwrap();
+    let mut problems = Vec::new();
+    let mut call = |writer: &mut JournalWriter, reached: u64| {
+        writer.append(OperationKind::Insert, b"one").unwrap();
+        writer.commit(CommitMode::Sync).unwrap();
+        counts_every_segment(writer, &storage, &mut problems);
+        let loaded = load(&storage);
+        let contents = loaded.read(&expected_at(4)).unwrap();
+        assert_eq!(contents.kept_through, reached);
+        loaded.numbers
+    };
+    faults.removes.arm(0, 3);
+    for reached in [6, 8, 10] {
+        assert_eq!(call(&mut writer, reached), vec![5, 8], "through {reached}");
+    }
+    faults.dir_syncs.arm(0, 1);
+    assert_eq!(call(&mut writer, 12), vec![5], "the sync after it fails");
+    assert_eq!(call(&mut writer, 14), vec![5, 15]);
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+/// The roll of a checkpoint deletes the segments whose records the writer
+/// wrote or was handed. A stale one that did not move stays, whole and
+/// counted, for the next open.
+#[test]
+fn a_roll_leaves_a_stale_segment_it_did_not_write_or_replay() {
+    let (_tmp, storage) = journal_storage();
+    let built = two_stale();
+    place(&storage, &built);
+    let (dir, faults) = faulty(&storage);
+    let mut writer = resumed(dir, &storage, LIVE, 6).unwrap();
+    faults.asides.arm(0, 2);
+    assert_eq!(writer.set_stale_aside().unwrap(), None);
+    writer.append(OperationKind::Insert, b"one").unwrap();
+    writer.commit(CommitMode::Sync).unwrap();
+    writer.roll_to(base(LIVE + 1, 8)).unwrap();
+    let loaded = load(&storage);
+    assert_eq!(loaded.numbers, vec![1, 4, 9]);
+    assert_eq!(loaded.bytes[..2], built.segments[..]);
+    let mut problems = Vec::new();
+    counts_every_segment(&writer, &storage, &mut problems);
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+/// The roll of a checkpoint deletes a segment of the writer's own that the
+/// roll before it could not.
+#[test]
+fn a_roll_deletes_its_own_segment_that_the_one_before_could_not() {
+    let (_tmp, storage) = journal_storage();
+    let (dir, faults) = faulty(&storage);
+    let mut writer = started(dir);
+    let mut reached = 0;
+    for snapshot in [LIVE + 1, LIVE + 2] {
+        writer.append(OperationKind::Insert, b"one").unwrap();
+        writer.commit(CommitMode::Sync).unwrap();
+        reached = writer.sequence_reached();
+        faults.removes.arm(0, usize::from(snapshot == LIVE + 1));
+        writer.roll_to(base(snapshot, reached)).unwrap();
+        let held = load(&storage).numbers.len();
+        assert_eq!(held, if snapshot == LIVE + 1 { 2 } else { 1 });
+        assert_eq!(writer.segments(), held);
     }
     assert_eq!(load(&storage).numbers, vec![reached + 1]);
 }
@@ -2801,8 +3625,8 @@ fn a_resumed_writer_cuts_the_torn_tail_and_carries_on() {
 
 /// A resumed writer creates the segment naming the checkpoint where no
 /// segment names it, which is a crash between a checkpoint's commit and its
-/// roll, and where a crash interrupted its creation, and a stale empty
-/// segment of the same name gives way. The stale segments go once asked.
+/// roll, and writes its header where a crash interrupted its creation or a
+/// stale empty segment has its name. The stale segments go once asked.
 #[test]
 fn a_resumed_writer_creates_the_segment_a_crash_left_missing() {
     for left in ["stale", "torn", "empty namesake"] {
@@ -2829,7 +3653,7 @@ fn a_resumed_writer_creates_the_segment_a_crash_left_missing() {
         let mut writer =
             JournalWriter::resume(storage.journal_dir(), COLLECTION, checkpoint, &contents)
                 .unwrap();
-        writer.remove_stale().unwrap();
+        writer.set_stale_aside().unwrap();
         assert_eq!(writer.segments(), 1, "{left}");
         writer.append(OperationKind::Insert, b"r1").unwrap();
         writer.commit(CommitMode::Sync).unwrap();
@@ -2848,8 +3672,8 @@ fn a_resumed_writer_creates_the_segment_a_crash_left_missing() {
 /// A writer refuses every operation in a process other than the one that
 /// opened it, which is what a child forked from it is. A withdrawal there
 /// leaves the segment as the opening process wrote it, a call that process
-/// had begun included, and the removal of stale segments is refused and
-/// deletes none.
+/// had begun included, and the move of stale segments is refused and moves
+/// none.
 #[test]
 fn a_forked_writer_refuses_every_operation() {
     let (_tmp, storage) = journal_storage();
@@ -2907,7 +3731,7 @@ fn a_forked_writer_refuses_every_operation() {
         JournalWriter::resume(storage.journal_dir(), COLLECTION, follows, &contents).unwrap();
     assert_eq!(load(&storage).numbers, vec![1, reached + 1]);
     writer.pretend_forked();
-    forked(writer.remove_stale());
+    forked(writer.set_stale_aside().map(|_| ()));
     assert_eq!(
         load(&storage).numbers,
         vec![1, reached + 1],

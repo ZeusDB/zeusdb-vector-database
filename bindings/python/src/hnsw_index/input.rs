@@ -44,19 +44,37 @@
 //! mapping as level one, or a value of any other kind, is that record's
 //! error, named `Metadata error` with the conversion's own words, and is
 //! found before the record takes a generated id.
+//!
+//! # The keys of a dict
+//!
+//! A record dict is read by the keys that `RecordItems` finds, and a batch
+//! dict by those of its vector field and its parallel arrays. `UnreadKeys`
+//! collects every other key of the dicts of one call, and `add` names them
+//! in one warning before it tokenizes a text or stores a record.
+//!
+//! # Input that changes while it is read
+//!
+//! Reading a value can run its own code, as `__index__` and `__float__` do,
+//! and another thread can run then, so what the caller gave can change before
+//! all of it is read. `add` reads a dict given alone, the lists of a batch and
+//! a list of records from copies of them, which hold the items themselves. A
+//! record dict in a list is not copied: `add` takes what it holds under each
+//! key at once, before it reads any value of it. An array is read into vectors
+//! of its own before any other value. So each is read as it was when the call
+//! came to it.
 
 use super::HNSWIndex;
-use crate::conversion::{metadata_value, python_dict_to_value_map, Real, Real32};
-use crate::PyEngineError;
+use crate::conversion::{copy_of, metadata_value, python_dict_to_value_map, Items, Real, Real32};
+use crate::{first_use, names, PyEngineError};
 use numpy::{
-    PyArray, PyArray1, PyArray2, PyArrayDescrMethods, PyArrayMethods, PyReadonlyArray2,
-    PyUntypedArray, PyUntypedArrayMethods,
+    PyArray, PyArray1, PyArray2, PyArrayDescrMethods, PyArrayMethods, PyReadonlyArray,
+    PyReadonlyArray2, PyUntypedArray, PyUntypedArrayMethods,
 };
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PySequence, PyString, PyTuple};
 use serde_json::Value;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use tracing::{error, trace};
 use zeusdb_vector_core::{not_finite_words, past_bound_words, Error, Screen, SparseVector};
 
@@ -161,8 +179,8 @@ pub(super) fn extract_sparse_vector(value: &Bound<PyAny>) -> Result<SparseVector
         .ok()
         .flatten()
         .ok_or_else(|| "'sparse' is missing 'values', one weight per dim".to_string())?;
-    let dims: Vec<i64> = dims
-        .extract()
+    let Items(dims) = dims
+        .extract::<Items<i64>>()
         .map_err(|_| "'sparse' dims must be a list of non-negative integers".to_string())?;
     let dims: Vec<u32> = dims
         .into_iter()
@@ -185,8 +203,8 @@ pub(super) fn extract_sparse_vector(value: &Bound<PyAny>) -> Result<SparseVector
             dtype
         ));
     }
-    let given: Vec<Real> = values
-        .extract()
+    let given = values
+        .extract::<Items<Real>>()
         .map_err(|_| "'sparse' values must be a list of numbers".to_string())?;
     let given = Real::values(given);
     let values = narrowed_finite(&given).map_err(|(index, given, held)| {
@@ -196,6 +214,18 @@ pub(super) fn extract_sparse_vector(value: &Bound<PyAny>) -> Result<SparseVector
         )
     })?;
     Ok(SparseVector { dims, values })
+}
+
+/// The text `value` holds, or what is wrong with it, in the words a refusal
+/// gives after the name of the field: a value that is not a `str`, or a `str`
+/// holding a lone surrogate, which no text can hold.
+pub(super) fn text_of(value: &Bound<PyAny>) -> Result<String, String> {
+    if !value.is_instance_of::<PyString>() {
+        return Err(format!("must be a str, got {}", type_name(value)));
+    }
+    value.extract::<String>().map_err(|_| {
+        "is a str holding a lone surrogate, which a text cannot hold, so remove it".to_string()
+    })
 }
 
 /// The sparse half a record carries under `sparse` and `text`, given the
@@ -212,26 +242,10 @@ fn sparse_input(
             "a record fills the sparse space with 'sparse' or with 'text', not both".to_string(),
         ),
         (Some(vector), None) => extract_sparse_vector(vector).map(SparseInput::Vector),
-        (None, Some(text)) => text
-            .extract::<String>()
+        (None, Some(text)) => text_of(text)
             .map(SparseInput::Text)
-            .map_err(|_| {
-                format!(
-                    "'text' must be a str, got {}",
-                    text.get_type()
-                        .name()
-                        .map(|name| name.to_string())
-                        .unwrap_or_default()
-                )
-            }),
+            .map_err(|words| format!("'text' {}", words)),
     }
-}
-
-/// The sparse half a record mapping carries.
-fn sparse_input_of_record(dict: &Bound<PyDict>) -> Result<SparseInput, String> {
-    let sparse = dict.get_item("sparse").ok().flatten();
-    let text = dict.get_item("text").ok().flatten();
-    sparse_input(sparse.as_ref(), text.as_ref())
 }
 
 /// The sparse half at position `i` of a batch, from the `sparse` and
@@ -245,6 +259,20 @@ fn sparse_input_at(
     let sparse = sparse_list.and_then(|list| list.get_item(i).ok());
     let text = texts_list.and_then(|list| list.get_item(i).ok());
     sparse_input(sparse.as_ref(), text.as_ref())
+}
+
+/// Put a copy of each list that `batch` holds in the list's place. `batch` is
+/// itself a copy of the caller's dict.
+fn copy_lists(batch: &Bound<PyDict>) -> PyResult<()> {
+    for key in BATCH_KEYS
+        .into_iter()
+        .chain(["values", "metadata", "sparse"])
+    {
+        if let Some(Ok(list)) = batch.get_item(key)?.map(Bound::cast_into::<PyList>) {
+            batch.set_item(key, list.get_slice(0, list.len()))?;
+        }
+    }
+    Ok(())
 }
 
 /// A batch's parallel array under `key`, where it is a list.
@@ -278,10 +306,10 @@ impl<'py> Rows<'py> {
         }
         let array = in_native_order(array)?;
         if let Ok(array) = array.cast::<PyArray2<f32>>() {
-            return Ok(Some(Rows::F32(c_ordered(array)?.readonly())));
+            return Ok(Some(Rows::F32(c_ordered(array)?)));
         }
         if let Ok(array) = array.cast::<PyArray2<f64>>() {
-            return Ok(Some(Rows::F64(c_ordered(array)?.readonly())));
+            return Ok(Some(Rows::F64(c_ordered(array)?)));
         }
         Ok(None)
     }
@@ -312,6 +340,8 @@ impl<'py> Rows<'py> {
     pub(super) fn flat(&self, dim: usize) -> Result<Cow<'_, [f32]>, PyEngineError> {
         let shape = self.shape();
         if shape.len() != 2 || shape[1] != dim {
+            // The array can change while a record is written.
+            let shape = shape.to_vec();
             error!(
                 operation = "parse_numpy",
                 error = "shape_mismatch",
@@ -319,11 +349,7 @@ impl<'py> Rows<'py> {
                 actual_shape = format!("{:?}", shape),
                 "NumPy array shape validation failed"
             );
-            return Err(Error::BatchArrayShape {
-                dim,
-                shape: shape.to_vec(),
-            }
-            .into());
+            return Err(Error::BatchArrayShape { dim, shape }.into());
         }
         Ok(match self {
             Rows::F32(array) => Cow::Borrowed(array.as_slice()?),
@@ -332,28 +358,38 @@ impl<'py> Rows<'py> {
     }
 }
 
-/// `array` as a C-ordered and aligned array of the same values: `array`
-/// itself where it is one, and otherwise NumPy's copy of it through
-/// `numpy.require` with the requirements `C`, `A` and `E`, an `ndarray`
+/// A row of an array as a vector of its own, what the screen says of it, and,
+/// where that refuses a value of a `float64` array, the value the caller gave.
+type ScreenedRow = (Vec<f32>, Screen, Option<f64>);
+
+/// `array` as a C-ordered and aligned array of the same values, borrowed for
+/// reading: `array` itself where it is one, and otherwise NumPy's copy of it
+/// through `numpy.require` with the requirements `C`, `A` and `E`, an `ndarray`
 /// that is C-ordered and aligned, so its slice holds its values in row
 /// order whatever its layout in memory, a Fortran-ordered, a strided, a
 /// reversed or an unaligned array among them. `ascontiguousarray` hands back
 /// a C-ordered array that is not aligned as it is, and its buffer cannot be
 /// read as a slice. `add`, `search` and `query` read an array's buffer only
 /// where it is C-ordered and aligned, and read this copy of it where it is
-/// not.
+/// not. An array that another extension module has borrowed for writing cannot
+/// be borrowed for reading, and raises `RuntimeError`.
 pub(super) fn c_ordered<'py, T: numpy::Element, D: numpy::ndarray::Dimension>(
     array: &Bound<'py, PyArray<T, D>>,
-) -> PyResult<Bound<'py, PyArray<T, D>>> {
-    if array.is_c_contiguous() && array.is_aligned() {
-        return Ok(array.clone());
-    }
+) -> PyResult<PyReadonlyArray<'py, T, D>> {
     let py = array.py();
-    let copy = py.import(pyo3::intern!(py, "numpy"))?.call_method1(
-        pyo3::intern!(py, "require"),
-        (array, py.None(), ["C", "A", "E"]),
-    )?;
-    Ok(copy.cast_into::<PyArray<T, D>>()?)
+    let array = if array.is_c_contiguous() && array.is_aligned() {
+        array.clone()
+    } else {
+        py.import(names::numpy(py))?
+            .call_method1(names::require(py), (array, py.None(), ["C", "A", "E"]))?
+            .cast_into::<PyArray<T, D>>()?
+    };
+    array.try_readonly().map_err(|_| {
+        PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(
+            "the array is borrowed for writing by another extension module, so call again once \
+             that module has released it, or pass a copy of the array",
+        )
+    })
 }
 
 /// `array` itself, where its values are not floating point values in the
@@ -366,9 +402,9 @@ fn in_native_order<'py>(array: &Bound<'py, PyUntypedArray>) -> PyResult<Bound<'p
         return Ok(array.clone().into_any());
     }
     let py = array.py();
-    let native = dtype.call_method1(pyo3::intern!(py, "newbyteorder"), ("=",))?;
-    py.import(pyo3::intern!(py, "numpy"))?
-        .call_method1(pyo3::intern!(py, "ascontiguousarray"), (array, native))
+    let native = dtype.call_method1(names::newbyteorder(py), ("=",))?;
+    py.import(names::numpy(py))?
+        .call_method1(names::ascontiguousarray(py), (array, native))
 }
 
 /// The dtype of `value`, as NumPy writes it, where `value` is an array whose
@@ -414,9 +450,9 @@ pub(super) fn unreal_query(vector: &Bound<PyAny>) -> Option<PyErr> {
         None
     } else {
         vector
-            .extract::<Vec<Bound<PyAny>>>()
+            .extract::<Items<Bound<PyAny>>>()
             .ok()
-            .and_then(|items| unreal_row(items.into_iter()))
+            .and_then(|Items(items)| unreal_row(items.into_iter()))
     };
     row.map(|(position, dtype)| {
         PyErr::new::<pyo3::exceptions::PyTypeError, _>(format!(
@@ -455,7 +491,7 @@ fn stands_as_a_row(item: &Bound<PyAny>) -> bool {
     }
     match item.cast::<PyUntypedArray>() {
         Ok(array) => array.ndim() > 0,
-        Err(_) => item.extract::<Vec<Bound<PyAny>>>().is_ok(),
+        Err(_) => item.extract::<Items<Bound<PyAny>>>().is_ok(),
     }
 }
 
@@ -484,10 +520,89 @@ pub(super) fn narrowed_finite(values: &[f64]) -> Result<Vec<f32>, (usize, f64, f
     }
 }
 
+/// The refusal of `vector`, the query `search` takes, which reads neither as
+/// a batch nor as one vector; see [`refused_vector`].
+pub(super) fn refused_query(error: PyErr, vector: &Bound<PyAny>) -> PyErr {
+    let batch = is_list_or_tuple(vector)
+        && vector
+            .get_item(0)
+            .is_ok_and(|first| stands_as_a_row(&first));
+    refused_vector(
+        error,
+        vector,
+        "search expected 'vector' to be a list of numbers, a list of vectors or an array of one \
+         or two dimensions",
+        if batch { 2 } else { 1 },
+    )
+}
+
+/// The refusal of `vector`, a query that does not read. `expected` names the
+/// argument and what it takes, and `depth` is 1 for one vector and 2 for a
+/// batch of them. `error` is what reading it raised, and one that is not a
+/// `TypeError` is returned as it is.
+pub(super) fn refused_vector(
+    error: PyErr,
+    vector: &Bound<PyAny>,
+    expected: &str,
+    depth: usize,
+) -> PyErr {
+    if !error.is_instance_of::<pyo3::exceptions::PyTypeError>(vector.py()) {
+        return error;
+    }
+    PyErr::new::<pyo3::exceptions::PyTypeError, _>(format!(
+        "{}, got {}",
+        expected,
+        is_list_or_tuple(vector)
+            .then(|| unread_part(vector, depth))
+            .flatten()
+            .unwrap_or_else(|| array_or_type(vector))
+    ))
+}
+
+/// Whether `value` is a list or a tuple. The refusal of a query asks no other
+/// value for its items, since asking can change it, as indexing a
+/// `defaultdict` adds the key.
+fn is_list_or_tuple(value: &Bound<PyAny>) -> bool {
+    value.is_instance_of::<PyList>() || value.is_instance_of::<PyTuple>()
+}
+
+/// What in `value` does not read, in the words of a refusal, and none where
+/// all of it reads: as a number where `depth` is 0, as a vector where it is 1
+/// and as a batch of vectors where it is 2. A list or a tuple is named by the
+/// first of its items that does not read, and any other value by
+/// [`array_or_type`]. An array whose dimensions are not `depth` does not
+/// read, and none of its values is asked for.
+fn unread_part(value: &Bound<PyAny>, depth: usize) -> Option<String> {
+    let array = value.cast::<PyUntypedArray>();
+    if array.is_ok_and(|array| array.ndim() != depth) {
+        return Some(array_or_type(value));
+    }
+    if depth == 0 {
+        let read = value.extract::<Real32>();
+        return read.is_err().then(|| array_or_type(value));
+    }
+    let Ok(Items(items)) = value.extract::<Items<Bound<PyAny>>>() else {
+        return Some(array_or_type(value));
+    };
+    let (position, part) = items
+        .iter()
+        .enumerate()
+        .find_map(|(position, item)| Some((position, unread_part(item, depth - 1)?)))?;
+    Some(if value.is_instance_of::<PyList>() {
+        format!("a list whose item {} is {}", position, part)
+    } else if value.is_instance_of::<PyTuple>() {
+        format!("a tuple whose item {} is {}", position, part)
+    } else {
+        array_or_type(value)
+    })
+}
+
 /// The value the caller gave at `index` of `vector`, a list, a tuple or a
-/// one dimensional array, read as a float64, where it reads as one.
+/// one dimensional array, read as a float64, where it reads as one and is not
+/// finite as a float32.
 pub(super) fn given_at(vector: &Bound<PyAny>, index: usize) -> Option<f64> {
-    vector.get_item(index).ok()?.extract::<f64>().ok()
+    let given = vector.get_item(index).ok()?.extract::<f64>().ok()?;
+    (!narrowed(&[given])[0].is_finite()).then_some(given)
 }
 
 /// `error` with the value the caller gave where it is a refusal of a query
@@ -516,11 +631,12 @@ pub(super) fn with_given(mut error: Error, vector: &Bound<PyAny>) -> Error {
 /// The value the caller gave at `index` of the first dense arm of `arms`
 /// whose value there is not finite as a float32. The check of a query's
 /// arms takes them in order and stops at the first it refuses, so that is
-/// the arm a refusal at `index` names.
+/// the arm a refusal at `index` names. The vector is read from what an arm
+/// stores. Indexing a `defaultdict` adds the key.
 pub(super) fn refused_arm_value(arms: &Bound<PyAny>, index: usize) -> Option<f64> {
     arms.try_iter().ok()?.flatten().find_map(|arm| {
-        let given = given_at(&arm.get_item("vector").ok()?, index)?;
-        (!narrowed(&[given])[0].is_finite()).then_some(given)
+        let vector = arm.cast::<PyDict>().ok()?.get_item("vector").ok()??;
+        given_at(&vector, index)
     })
 }
 
@@ -533,6 +649,208 @@ fn shaped_as_a_vector(value: &Bound<PyAny>) -> bool {
         return false;
     }
     value.cast::<PySequence>().is_ok() || value.cast::<PyUntypedArray>().is_ok()
+}
+
+/// The refusal of `value`, a record's vector, where it is no vector whatever
+/// the values it holds: an array of other than one dimension, or a value that
+/// is not [`shaped_as_a_vector`]. `error` is what reading it raised, and there
+/// is no such refusal where that is not a `TypeError`.
+fn no_vector(value: &Bound<PyAny>, error: &PyErr) -> Option<String> {
+    if !error.is_instance_of::<pyo3::exceptions::PyTypeError>(value.py()) {
+        return None;
+    }
+    if let Ok(array) = value.cast::<PyUntypedArray>() {
+        return (array.ndim() != 1).then(|| {
+            format!(
+                "TypeError: the vector is an array of {} dimensions, and a vector has one, so \
+                 pass an array of one dimension.",
+                array.ndim()
+            )
+        });
+    }
+    (!shaped_as_a_vector(value)).then(|| {
+        format!(
+            "TypeError: the vector is of type {}, and a vector is a list of numbers or an array \
+             of one dimension.",
+            type_name(value)
+        )
+    })
+}
+
+/// The refusal of `value`, given to `add` by itself, where it is an array of
+/// two or more dimensions. Called for a value that neither [`Rows::of`] takes
+/// nor `extract_single_vector_safe` reads.
+fn refused_rows(value: &Bound<PyAny>) -> Option<String> {
+    let array = value.cast::<PyUntypedArray>().ok()?;
+    (array.ndim() > 1).then(|| {
+        format!(
+            "TypeError: the array has {} dimensions and dtype {}, and add() reads a two \
+             dimensional array of float32 or float64, so convert it to one.",
+            array.ndim(),
+            array.dtype()
+        )
+    })
+}
+
+/// What `value` is, for a refusal: an array by its dimensions and its dtype,
+/// and any other value by its type.
+fn array_or_type(value: &Bound<PyAny>) -> String {
+    match value.cast::<PyUntypedArray>() {
+        Ok(array) => format!(
+            "an array of {} dimension{} and dtype {}",
+            array.ndim(),
+            if array.ndim() == 1 { "" } else { "s" },
+            array.dtype()
+        ),
+        Err(_) => type_name(value),
+    }
+}
+
+/// What a record dict holds under each key that `add` reads.
+struct RecordItems<'py> {
+    id: Option<Bound<'py, PyAny>>,
+    /// The vector, with the key it is under.
+    vector: Option<(&'static str, Bound<'py, PyAny>)>,
+    metadata: Option<Bound<'py, PyAny>>,
+    sparse: Option<Bound<'py, PyAny>>,
+    text: Option<Bound<'py, PyAny>>,
+}
+
+impl<'py> RecordItems<'py> {
+    /// The items of `dict`, its vector under the first of `vector_keys` that
+    /// it holds.
+    fn of(dict: &Bound<'py, PyDict>, vector_keys: [&'static str; 2]) -> Self {
+        let item = |key: &str| dict.get_item(key).ok().flatten();
+        RecordItems {
+            id: item("id"),
+            vector: vector_keys
+                .into_iter()
+                .find_map(|key| Some((key, item(key)?))),
+            metadata: item("metadata"),
+            sparse: item("sparse"),
+            text: item("text"),
+        }
+    }
+
+    /// The keys the items were found under, for [`UnreadKeys::collect`].
+    fn keys(&self) -> [Option<&'static str>; 5] {
+        [
+            self.id.as_ref().map(|_| "id"),
+            self.vector.as_ref().map(|(key, _)| *key),
+            self.metadata.as_ref().map(|_| "metadata"),
+            self.sparse.as_ref().map(|_| "sparse"),
+            self.text.as_ref().map(|_| "text"),
+        ]
+    }
+
+    /// The record's metadata, read by `metadata_entry`, and none where the
+    /// key is absent.
+    fn metadata(&self) -> Result<HashMap<String, Value>, String> {
+        match &self.metadata {
+            Some(entry) => metadata_entry(entry),
+            None => Ok(HashMap::new()),
+        }
+    }
+
+    /// The record's sparse half.
+    fn sparse(&self) -> Result<SparseInput, String> {
+        sparse_input(self.sparse.as_ref(), self.text.as_ref())
+    }
+}
+
+/// How many keys the warning of [`UnreadKeys`] names.
+const UNREAD_KEYS_NAMED: usize = 5;
+
+/// The keys that `add` does not read in the dicts of one call.
+#[derive(Default)]
+pub(super) struct UnreadKeys {
+    /// Each key once, as Python writes it.
+    keys: BTreeSet<String>,
+    /// Whether the call's dict is a batch rather than a record.
+    of_batch: bool,
+}
+
+impl UnreadKeys {
+    /// Collect each key of `dict` that is not one of `read`, the keys of it
+    /// that `add` reads. A key whose own words raise is named by its type.
+    fn collect(&mut self, dict: &Bound<PyDict>, read: [Option<&str>; 5]) {
+        if dict.len() == read.iter().flatten().count() {
+            return;
+        }
+        for key in dict.keys() {
+            let is_read = key
+                .cast::<PyString>()
+                .is_ok_and(|key| key.to_str().is_ok_and(|key| read.contains(&Some(key))));
+            if !is_read {
+                self.keys.insert(match key.repr() {
+                    Ok(written) => written.to_string_lossy().into_owned(),
+                    Err(_) => format!("of type {}", type_name(&key)),
+                });
+            }
+        }
+    }
+
+    /// Give the call's one warning, at the caller's line, where a dict holds
+    /// a key that `add` does not read. It names the first
+    /// `UNREAD_KEYS_NAMED` keys in order and counts the others.
+    pub(super) fn warn(&self, py: Python<'_>) -> PyResult<()> {
+        if self.keys.is_empty() {
+            return Ok(());
+        }
+        let mut named: Vec<String> = self.keys.iter().take(UNREAD_KEYS_NAMED).cloned().collect();
+        let others = self.keys.len() - named.len();
+        if others > 0 {
+            named.push(format!("{} more", others));
+        }
+        let (keys, under) = if self.keys.len() == 1 {
+            ("key", "it")
+        } else {
+            ("keys", "them")
+        };
+        let (dict, fields, metadata) = if self.of_batch {
+            (
+                "batch",
+                "'ids', one of 'vectors', 'embeddings' and 'values', one of 'metadatas' and \
+                 'metadata', 'sparse' and 'texts'",
+                "metadatas",
+            )
+        } else {
+            (
+                "record",
+                "'id', one of 'vector' and 'values', 'metadata', 'sparse' and 'text'",
+                "metadata",
+            )
+        };
+        let message = format!(
+            "add() does not read the {} {} of a {}, so nothing under {} is stored. The keys of \
+             a {} are {}. Use one of these names, or put the data in '{}'.",
+            keys,
+            joined(&named),
+            dict,
+            under,
+            dict,
+            fields,
+            metadata
+        );
+        // A key's own words can hold a nul, which a warning cannot.
+        let message = std::ffi::CString::new(message.replace('\0', "\\x00"))
+            .expect("every nul of the message is replaced");
+        PyErr::warn(
+            py,
+            &py.get_type::<pyo3::exceptions::PyUserWarning>(),
+            &message,
+            1,
+        )
+    }
+}
+
+/// `names` as a sentence lists them, being `a`, `a and b` or `a, b and c`.
+fn joined(names: &[String]) -> String {
+    match names.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} and {}", rest.join(", "), last),
+        Some((last, _)) => last.clone(),
+        None => String::new(),
+    }
 }
 
 /// The keys a batch dict carries and a record dict does not.
@@ -572,9 +890,9 @@ fn holds_one_vector(value: &Bound<PyAny>) -> bool {
         tuple.get_item(0).ok()
     } else {
         value
-            .extract::<Vec<Bound<PyAny>>>()
+            .extract::<Items<Bound<PyAny>>>()
             .ok()
-            .and_then(|items| items.into_iter().next())
+            .and_then(|Items(items)| items.into_iter().next())
     };
     first.is_some_and(|item| !shaped_as_a_vector(&item))
 }
@@ -616,15 +934,6 @@ fn metadata_entry(entry: &Bound<PyAny>) -> Result<HashMap<String, Value>, String
     converted.map_err(metadata_error)
 }
 
-/// The metadata a record dict carries under `metadata`, read by
-/// `metadata_entry`, and none where the key is absent.
-fn record_dict_metadata(dict: &Bound<PyDict>) -> Result<HashMap<String, Value>, String> {
-    match dict.get_item("metadata") {
-        Ok(Some(entry)) => metadata_entry(&entry),
-        _ => Ok(HashMap::new()),
-    }
-}
-
 /// What a batch dict carries its vectors under, and as what.
 enum BatchVectors<'py> {
     List(Bound<'py, PyList>),
@@ -656,17 +965,23 @@ impl HNSWIndex {
     /// batch dict with no vector field or with one of the wrong type, a
     /// parallel array that is not a list or not the vectors' length, and a
     /// two dimensional array whose rows are not the index's width.
+    ///
+    /// The keys that no field reads come back beside the two, for `add` to
+    /// name in its warning; see [`UnreadKeys`].
     pub(super) fn parse_input_data(
         &self,
         data: &Bound<PyAny>,
-    ) -> PyResult<(Vec<Parsed>, Vec<String>)> {
+    ) -> PyResult<(Vec<Parsed>, Vec<String>, UnreadKeys)> {
         let mut parsed_vectors = Vec::new();
         let mut errors = Vec::new();
+        let mut unread = UnreadKeys::default();
 
+        first_use::numpy(data.py())?;
         if let Ok(dict) = data.cast::<PyDict>() {
-            self.parse_dict_input_safe(dict, &mut parsed_vectors, &mut errors)?;
+            self.parse_dict_input_safe(dict, &mut parsed_vectors, &mut errors, &mut unread)?;
         } else if let Ok(list) = data.cast::<PyList>() {
-            self.parse_list_input_safe(list, &mut parsed_vectors, &mut errors)?;
+            let list = list.get_slice(0, list.len());
+            self.parse_list_input_safe(&list, &mut parsed_vectors, &mut errors, &mut unread)?;
         } else if let Some(rows) = Rows::of(data)? {
             self.parse_numpy_input_safe(&rows, &mut parsed_vectors, &mut errors)?;
         } else if shaped_as_a_vector(data) {
@@ -677,7 +992,8 @@ impl HNSWIndex {
                         .push(Parsed::generated_dense("single_vector".to_string(), vector));
                 }
                 Err(e) => {
-                    errors.push(format!("Single vector error: {}", e));
+                    let refused = refused_rows(data).unwrap_or(e);
+                    errors.push(format!("Single vector error: {}", refused));
                 }
             }
         } else {
@@ -694,7 +1010,7 @@ impl HNSWIndex {
             )));
         }
 
-        Ok((parsed_vectors, errors))
+        Ok((parsed_vectors, errors, unread))
     }
 
     /// Safe dictionary parsing that collects errors
@@ -707,21 +1023,22 @@ impl HNSWIndex {
         dict: &Bound<PyDict>,
         parsed_vectors: &mut Vec<Parsed>,
         errors: &mut Vec<String>,
+        unread: &mut UnreadKeys,
     ) -> PyResult<()> {
+        let dict = &copy_of(dict)?;
         // A record dict alone, read as one record; see `is_one_record`.
         if is_one_record(dict) {
+            let record = RecordItems::of(dict, ["values", "vector"]);
+            unread.collect(dict, record.keys());
             // Single object format
-            let vector_result = if let Ok(Some(values_item)) = dict.get_item("values") {
-                self.extract_single_vector_safe(&values_item)
-            } else if let Ok(Some(vector_item)) = dict.get_item("vector") {
-                self.extract_single_vector_safe(&vector_item)
-            } else {
-                Err("Missing 'vector' or 'values' key".to_string())
+            let vector_result = match &record.vector {
+                Some((_, item)) => self.extract_single_vector_safe(item),
+                None => Err("Missing 'vector' or 'values' key".to_string()),
             };
 
             match vector_result {
                 Ok(vector) => {
-                    let provided = match record_id(dict.get_item("id").ok().flatten()) {
+                    let provided = match record_id(record.id.clone()) {
                         Ok(provided) => provided,
                         Err(e) => {
                             errors.push(format!("Vector single_object: {}", e));
@@ -731,7 +1048,7 @@ impl HNSWIndex {
 
                     let generated = provided.is_none();
                     let name = provided.unwrap_or_else(|| "single_object".to_string());
-                    let metadata = match record_dict_metadata(dict) {
+                    let metadata = match record.metadata() {
                         Ok(metadata) => metadata,
                         Err(e) => {
                             errors.push(format!("Vector {}: {}", name, e));
@@ -739,7 +1056,7 @@ impl HNSWIndex {
                         }
                     };
 
-                    match sparse_input_of_record(dict) {
+                    match record.sparse() {
                         Ok(sparse) => parsed_vectors.push(Parsed {
                             name,
                             vector,
@@ -751,10 +1068,8 @@ impl HNSWIndex {
                     }
                 }
                 Err(e) => {
-                    let id = dict
-                        .get_item("id")
-                        .ok()
-                        .flatten()
+                    let id = record
+                        .id
                         .and_then(|id_item| id_item.extract::<String>().ok())
                         .unwrap_or_else(|| "single_object".to_string());
 
@@ -766,8 +1081,21 @@ impl HNSWIndex {
             // to their rules before any record is parsed, and a breach raises
             // rather than being collected. Everything else the batch can get
             // wrong is a property of one record and is reported per record.
+            copy_lists(dict)?;
             let (vector_field, vectors) = Self::batch_vectors(dict)?;
             self.check_batch_lengths(dict, vector_field, vectors.count())?;
+            let held = |key: &'static str| dict.contains(key).unwrap_or(false).then_some(key);
+            unread.of_batch = true;
+            unread.collect(
+                dict,
+                [
+                    held("ids"),
+                    Some(vector_field),
+                    held("metadatas").or_else(|| held("metadata")),
+                    held("sparse"),
+                    held("texts"),
+                ],
+            );
             match vectors {
                 BatchVectors::List(list) => {
                     self.process_vector_list(&list, dict, parsed_vectors, errors)?
@@ -811,11 +1139,12 @@ impl HNSWIndex {
                 "add expected '{}' to be a list of vectors or a two dimensional array of \
                  float32 or float64, got {}",
                 field,
-                type_name(&item)
+                array_or_type(&item)
             )));
         }
         Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-            "Missing vector data. Expected one of: 'vectors', 'embeddings', or 'values' key",
+            "Missing vector data. A record holds its vector under 'vector' or 'values', and a \
+             batch holds its vectors under 'vectors', 'embeddings' or 'values'.",
         ))
     }
 
@@ -1003,6 +1332,22 @@ impl HNSWIndex {
         Ok(())
     }
 
+    /// Each row of an array. The array can change while a record is written, so
+    /// all of it is read here.
+    fn screened_rows(&self, rows: &Rows<'_>) -> Result<Vec<ScreenedRow>, PyEngineError> {
+        let dim = self.inner.dim();
+        let flat = rows.flat(dim)?;
+        let screened = flat.chunks(dim).enumerate().map(|(i, row)| {
+            let screen = self.inner.screen_vector(row);
+            let given = match screen {
+                Screen::NotFinite { index, .. } => rows.given(i, index),
+                _ => None,
+            };
+            (row.to_vec(), screen, given)
+        });
+        Ok(screened.collect())
+    }
+
     /// Every record of a batch whose vectors are a two dimensional array,
     /// with the ids, the metadata and the sparse half from the dict, each
     /// parsed on its own as a list batch's record is.
@@ -1013,9 +1358,8 @@ impl HNSWIndex {
         parsed_vectors: &mut Vec<Parsed>,
         errors: &mut Vec<String>,
     ) -> Result<(), PyEngineError> {
-        let dim = self.inner.dim();
-        let flat = rows.flat(dim)?;
-        let num_vectors = rows.shape()[0];
+        let screened = self.screened_rows(rows)?;
+        let num_vectors = screened.len();
 
         let ids_list = parallel_list(dict, "ids");
         let metadatas_list = Self::batch_metadatas(dict)?;
@@ -1033,7 +1377,7 @@ impl HNSWIndex {
 
         let mut rejected = 0usize;
 
-        for (i, raw_vector) in flat.chunks(dim).enumerate() {
+        for (i, (raw_vector, screen, given)) in screened.into_iter().enumerate() {
             // The caller's id, which names a rejected row, or the row's
             // position where the batch gives it none.
             let provided_id = match Self::provided_id(ids_list.as_ref(), i)? {
@@ -1046,7 +1390,7 @@ impl HNSWIndex {
             };
             let label = || provided_id.clone().unwrap_or_else(|| format!("row_{}", i));
 
-            match self.inner.screen_vector(raw_vector) {
+            match screen {
                 Screen::Admitted => {}
                 Screen::NotFinite {
                     index: component,
@@ -1064,7 +1408,7 @@ impl HNSWIndex {
                         "Vector {}: contains invalid value at index {}: {} (must be finite)",
                         label(),
                         component,
-                        not_finite_words(value, rows.given(i, component))
+                        not_finite_words(value, given)
                     ));
                     rejected += 1;
                     continue;
@@ -1093,7 +1437,7 @@ impl HNSWIndex {
                 }
             };
 
-            let processed_vector = self.inner.process_vector_for_space(raw_vector.to_vec());
+            let processed_vector = self.inner.process_vector_for_space(raw_vector);
 
             let generated = provided_id.is_none();
             let name = label();
@@ -1134,37 +1478,44 @@ impl HNSWIndex {
     ///
     /// Each item is a record dict or a vector. An item of any other shape
     /// raises `TypeError` naming its position, before any item is parsed or
-    /// takes a generated id.
+    /// takes a generated id. A list whose first item is a number is one vector,
+    /// so the refusal says how to give one.
     fn parse_list_input_safe(
         &self,
         list: &Bound<PyList>,
         parsed_vectors: &mut Vec<Parsed>,
         errors: &mut Vec<String>,
+        unread: &mut UnreadKeys,
     ) -> PyResult<()> {
         for (item_index, item) in list.iter().enumerate() {
             if item.cast::<PyDict>().is_err() && !shaped_as_a_vector(&item) {
+                let one_vector = if item_index == 0 && item.extract::<Real32>().is_ok() {
+                    ". To add one vector, put it in a list of its own."
+                } else {
+                    ""
+                };
                 return Err(PyErr::new::<pyo3::exceptions::PyTypeError, _>(format!(
                     "add() takes a list whose items are record dicts or vectors, and item {} \
-                     is {}",
+                     is {}{}",
                     item_index,
-                    type_name(&item)
+                    type_name(&item),
+                    one_vector
                 )));
             }
         }
         for (item_index, item) in list.iter().enumerate() {
             if let Ok(item_dict) = item.cast::<PyDict>() {
+                let record = RecordItems::of(item_dict, ["vector", "values"]);
+                unread.collect(item_dict, record.keys());
                 // Extract vector safely
-                let vector_result = if let Ok(Some(vector_item)) = item_dict.get_item("vector") {
-                    self.extract_single_vector_safe(&vector_item)
-                } else if let Ok(Some(values_item)) = item_dict.get_item("values") {
-                    self.extract_single_vector_safe(&values_item)
-                } else {
-                    Err("Missing 'vector' or 'values' key in item".to_string())
+                let vector_result = match &record.vector {
+                    Some((_, item)) => self.extract_single_vector_safe(item),
+                    None => Err("Missing 'vector' or 'values' key in item".to_string()),
                 };
 
                 match vector_result {
                     Ok(vector) => {
-                        let provided = match record_id(item_dict.get_item("id").ok().flatten()) {
+                        let provided = match record_id(record.id.clone()) {
                             Ok(provided) => provided,
                             Err(e) => {
                                 errors.push(format!("Vector item_{}: {}", item_index, e));
@@ -1174,7 +1525,7 @@ impl HNSWIndex {
 
                         let generated = provided.is_none();
                         let name = provided.unwrap_or_else(|| format!("item_{}", item_index));
-                        let metadata = match record_dict_metadata(item_dict) {
+                        let metadata = match record.metadata() {
                             Ok(metadata) => metadata,
                             Err(e) => {
                                 errors.push(format!("Vector {}: {}", name, e));
@@ -1182,7 +1533,7 @@ impl HNSWIndex {
                             }
                         };
 
-                        match sparse_input_of_record(item_dict) {
+                        match record.sparse() {
                             Ok(sparse) => parsed_vectors.push(Parsed {
                                 name,
                                 vector,
@@ -1195,10 +1546,8 @@ impl HNSWIndex {
                     }
                     Err(e) => {
                         // The id where it extracts as a `String`, else `item_N`
-                        let id = item_dict
-                            .get_item("id")
-                            .ok()
-                            .flatten()
+                        let id = record
+                            .id
                             .and_then(|id_item| id_item.extract::<String>().ok())
                             .unwrap_or_else(|| format!("item_{}", item_index));
 
@@ -1233,13 +1582,10 @@ impl HNSWIndex {
         parsed_vectors: &mut Vec<Parsed>,
         errors: &mut Vec<String>,
     ) -> Result<(), PyEngineError> {
-        let dim = self.inner.dim();
-        let flat = rows.flat(dim)?;
-
-        for (i, raw_vector) in flat.chunks(dim).enumerate() {
+        for (i, (raw_vector, screen, given)) in self.screened_rows(rows)?.into_iter().enumerate() {
             // A bare array carries no ids, so a rejected row is named by its
             // position and no id is generated for it.
-            match self.inner.screen_vector(raw_vector) {
+            match screen {
                 Screen::Admitted => {}
                 Screen::NotFinite {
                     index: component,
@@ -1257,7 +1603,7 @@ impl HNSWIndex {
                         "Vector row_{}: contains invalid value at index {}: {} (must be finite)",
                         i,
                         component,
-                        not_finite_words(value, rows.given(i, component))
+                        not_finite_words(value, given)
                     ));
                     continue;
                 }
@@ -1274,7 +1620,7 @@ impl HNSWIndex {
                 }
             }
 
-            let processed_vector = self.inner.process_vector_for_space(raw_vector.to_vec());
+            let processed_vector = self.inner.process_vector_for_space(raw_vector);
             parsed_vectors.push(Parsed::generated_dense(
                 format!("row_{}", i),
                 processed_vector,
@@ -1296,7 +1642,6 @@ impl HNSWIndex {
         let vector = if let Ok(array1d) = data.cast::<PyArray1<f32>>() {
             c_ordered(array1d)
                 .map_err(|e| format!("NumPy access error: {}", e))?
-                .readonly()
                 .as_slice()
                 .map_err(|e| format!("NumPy access error: {}", e))?
                 .to_vec()
@@ -1318,10 +1663,10 @@ impl HNSWIndex {
                     dtype
                 ));
             }
-            Real32::values(
-                data.extract::<Vec<Real32>>()
-                    .map_err(|e| format!("Vector extraction error: {}", e))?,
-            )
+            let read = data.extract::<Items<Real32>>();
+            Real32::values(read.map_err(|e| {
+                no_vector(data, &e).unwrap_or_else(|| format!("Vector extraction error: {}", e))
+            })?)
         };
 
         if vector.is_empty() {

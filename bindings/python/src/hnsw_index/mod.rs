@@ -54,16 +54,18 @@ mod query;
 
 use crate::conversion::{
     batch_hits_to_python, count, count_if_given, hits_to_python, python_dict_to_value_map,
-    value_map_to_python, Real32,
+    value_map_to_python, Items, Real32,
 };
 use crate::durability::parse_durability;
-use crate::PyEngineError;
+use crate::interpreter::{release, wait};
+use crate::{first_use, PyEngineError};
 use input::{Parsed, SparseInput};
-use numpy::{PyArray1, PyArrayMethods, PyUntypedArray, PyUntypedArrayMethods};
+use numpy::{PyArray1, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 use query::{page_to_python, plan_to_python};
 use std::collections::{BTreeMap, HashMap};
+use std::mem::ManuallyDrop;
 use std::time::Instant;
 use tracing::{debug, error, instrument, trace};
 use zeusdb_vector_core::{compile_filter, Error};
@@ -72,45 +74,33 @@ use zeusdb_vector_hnsw::{
     QueryHits, Recovery, SparseHalf,
 };
 
-/// The result of one call of `add`.
+/// The result of one ``add()``, which tells what the index stored.
 ///
-/// It lives in the binding rather than beside the operation that produces it,
-/// because it is a Python class: its five attributes and three methods are
-/// the Python surface, and the index crate names nothing of Python. What the
-/// index returns is [`Added`], the same five values as owned Rust, and the
-/// conversion below is the whole of the difference.
+/// Check ``is_success()`` after every call, and read ``errors`` for the
+/// records to correct and add again. The attributes are read-only.
+// The Python form of `Added`, whose `inserted` gives both
+// `total_inserted` and `ids`.
 #[derive(Debug, Clone)]
-#[pyclass]
+#[pyclass(module = "zeusdb_vector_database")]
 pub struct AddResult {
+    /// int: The number of records that the call stored.
     #[pyo3(get)]
     pub total_inserted: usize,
+    /// int: The number of records that the call did not store.
     #[pyo3(get)]
     pub total_errors: usize,
+    /// list[str]: One message for each record that the call did not store. It
+    /// names the ID of the record, or, where the record has none, its
+    /// position in the list, batch, or array, counted from 0.
     #[pyo3(get)]
     pub errors: Vec<String>,
+    /// tuple[int, int]: The number of records in the call, and the ``dim`` of
+    /// the index.
     #[pyo3(get)]
     pub vector_shape: Option<(usize, usize)>,
 
-    /// The id of every record this call put in the index, in insertion order.
-    ///
-    /// **It lines up with `total_inserted` and with nothing else.**
-    /// `len(ids) == total_inserted` on every result this crate produces. A
-    /// record rejected by parsing or by insertion contributes no id, because
-    /// it is not in the index. So this is not positionally aligned with the
-    /// input, and a caller who needs that alignment reads `errors`, which
-    /// names each rejection in a batch by its id or by its position. A record
-    /// given no id takes a generated id once it has been read and its sparse
-    /// half has passed, so a record refused before then takes none.
-    /// A generated id never names a record the index holds, across a save and
-    /// a load and a replay of its journal.
-    ///
-    /// Why it exists. An `add` that is given no ids generates them, as
-    /// `vec_{counter}`, and this field is where a caller reads the ids that
-    /// call generated for the records it inserted, rather than listing the
-    /// index and guessing which entries are new.
-    ///
-    /// An overwrite reports the id it accepted, since a replacement is an
-    /// insertion as far as this counts.
+    /// list[str]: The ID of each stored record, in the order of the call,
+    /// with the IDs that the index generated.
     #[pyo3(get)]
     pub ids: Vec<String>,
 }
@@ -129,8 +119,8 @@ impl From<Added> for AddResult {
 
 #[pymethods]
 impl AddResult {
-    /// The two counts and the shape, the shape as Python writes the value
-    /// `vector_shape` holds: `(rows, dim)`, or `None`.
+    // The two counts and the shape, the shape as Python writes the value
+    // `vector_shape` holds: `(rows, dim)`, or `None`.
     fn __repr__(&self) -> String {
         let shape = match self.vector_shape {
             Some((rows, dim)) => format!("({}, {})", rows, dim),
@@ -142,22 +132,24 @@ impl AddResult {
         )
     }
 
+    // Raise `TypeError`, for `pickle` and for `copy`.
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
+        Err(not_pickled(slf))
+    }
+
+    /// Return whether the call stored every record.
+    ///
+    /// Returns:
+    ///     bool: ``True`` where ``errors`` is empty.
     pub fn is_success(&self) -> bool {
         self.total_errors == 0
     }
 
-    /// One line human-readable summary of the insertion
+    /// Return both counts in one line of text.
     ///
-    /// ASCII only, deliberately. It is the first thing the README and the
-    /// documentation site tell a new user to print, and `print()` encodes
-    /// through the console's code page, so a character outside ASCII can raise
-    /// `UnicodeEncodeError` on a Windows console using a legacy code page.
-    ///
-    /// The counts are available as `total_inserted` and `total_errors`, so
-    /// returning them as structured data would only duplicate two attributes
-    /// while breaking every caller that prints this. The text is the two
-    /// counts in the words `<inserted> inserted, <errors> errors`, so a
-    /// substring test or a `(\d+) inserted` match reads it.
+    /// Returns:
+    ///     str: The line, such as ``"2 inserted, 1 errors"``.
+    // The text is ASCII, which every code page of a Windows console prints.
     pub fn summary(&self) -> String {
         format!(
             "{} inserted, {} errors",
@@ -166,21 +158,46 @@ impl AddResult {
     }
 }
 
-/// The index as Python sees it.
+/// The error for an object that `pickle` and `copy` cannot take, in the words
+/// that Python has for one.
+fn not_pickled(object: &Bound<'_, PyAny>) -> PyErr {
+    match object.get_type().fully_qualified_name() {
+        Ok(name) => {
+            PyErr::new::<pyo3::exceptions::PyTypeError, _>(format!("cannot pickle '{name}' object"))
+        }
+        Err(error) => error,
+    }
+}
+
+/// An index of records, which ``create()`` and ``load()`` return.
 ///
-/// A `Collection` held by value. The pyclass cannot hold a reference, and it
-/// needs no `&mut`: every mutating operation replaces guarded fields under
-/// the collection's own mutation lock, so every method here takes `&self` and
-/// searches are never serialised against writes by PyO3's borrow flag. The
-/// lock acquisition order, the registry that checks it and the reasoning
-/// behind both are documented on `Collection`.
+/// Each record is a vector with an ID and metadata. ``len(index)`` is the
+/// number of records, and ``id in index`` tells whether the index holds
+/// a record with that ID. The properties are read-only.
 ///
-/// `recovery` is what the load that built the index did, and `None` on an
-/// index created in this process.
-#[pyclass]
+/// Several threads can search an index while another one changes it.
+// No method takes `&mut self`, with which PyO3 refuses a call while
+// another thread is inside one. `Collection` guards its own fields, and
+// documents the order of its locks. `recovery` is `None` on an index that
+// `create()` made.
+#[pyclass(module = "zeusdb_vector_database")]
 pub struct HNSWIndex {
-    inner: Collection,
+    inner: ManuallyDrop<Collection>,
     recovery: Option<Recovery>,
+}
+
+/// The collection drops with the interpreter released. Its drop waits for the
+/// thread that syncs the journal.
+impl Drop for HNSWIndex {
+    fn drop(&mut self) {
+        // SAFETY: nothing uses the collection after this.
+        let inner = unsafe { ManuallyDrop::take(&mut self.inner) };
+        wait(|| {
+            #[cfg(feature = "test-support")]
+            crate::test_support::pause_here("drop");
+            drop(inner);
+        });
+    }
 }
 
 /// `error` with the value the caller gave where it refuses a dense arm's
@@ -205,22 +222,18 @@ enum Pages {
     One(QueryHits),
     Batch(Vec<QueryHits>),
 }
-/// Build an `HNSWIndex`
-///
-/// The only way to construct an index from Python other than loading one from
-/// disk. `HNSWIndex` carries no `#[new]`, so the class is importable for
-/// `isinstance` checks and type annotations while direct construction raises
-/// `TypeError`. Every rule that governs a valid index is enforced here, which
-/// is what makes the Python factory and this function agree. The four counts
-/// are read as Python integers, and a negative one raises `ValueError`
-/// naming it. A panic inside the engine raises `RuntimeError`; see
-/// `run_without_index`.
+/// Make an index, for ``VectorDatabase.create()``.
+// The rules of a valid index are held here, whether or not `create()`
+// holds them as well. `create()` alone refuses an unknown key of
+// `quantization_config`.
+//
 // The argument list is the Python signature, one value per keyword.
 #[allow(clippy::too_many_arguments)]
 #[pyfunction]
 #[pyo3(name = "_create_hnsw_index")]
 #[pyo3(signature = (dim, space, m, ef_construction, expected_size, quantization_config = None, indexed_fields = None, sparse = None))]
 pub fn create_hnsw_index(
+    py: Python<'_>,
     dim: i64,
     space: String,
     m: i64,
@@ -232,6 +245,7 @@ pub fn create_hnsw_index(
 ) -> Result<HNSWIndex, PyEngineError> {
     run_without_index("create()", || {
         construct::build(
+            py,
             count(dim, "dim")?,
             space,
             count(m, "m")?,
@@ -247,7 +261,7 @@ impl HNSWIndex {
     /// Wrap a collection the index crate built.
     pub(crate) fn wrap(inner: Collection) -> Self {
         HNSWIndex {
-            inner,
+            inner: ManuallyDrop::new(inner),
             recovery: None,
         }
     }
@@ -255,7 +269,7 @@ impl HNSWIndex {
     /// Wrap a collection a load built, with what the load did.
     pub(crate) fn wrap_loaded(inner: Collection, recovery: Recovery) -> Self {
         HNSWIndex {
-            inner,
+            inner: ManuallyDrop::new(inner),
             recovery: Some(recovery),
         }
     }
@@ -323,6 +337,17 @@ impl HNSWIndex {
         } else {
             read(&self.inner)
         }
+    }
+
+    /// Remove every record `filter` selects and report how many went, for
+    /// `delete` and `remove_where`, each of which calls it under its own name.
+    fn remove_matching(
+        py: Python<'_>,
+        inner: &Collection,
+        filter: &Bound<PyDict>,
+    ) -> Result<usize, PyEngineError> {
+        let conditions = compile_filter(&python_dict_to_value_map(filter)?)?;
+        Ok(release(py, || inner.remove_where(&conditions))?)
     }
 
     /// An identity as `identity` and `backup` return it.
@@ -414,6 +439,8 @@ impl HNSWIndex {
     /// row of the wrong width says "dimension mismatch" rather than describing
     /// a shape, because that is what a caller who passed a list would read.
     fn validate_batch_array_shape(shape: &[usize], dim: usize) -> Result<(), Error> {
+        // The array can change while a record is written.
+        let shape = shape.to_vec();
         if shape.len() != 2 {
             error!(
                 operation = "search",
@@ -422,10 +449,7 @@ impl HNSWIndex {
                 actual_shape = format!("{:?}", shape),
                 "NumPy array shape mismatch"
             );
-            return Err(Error::BatchArrayShape {
-                dim,
-                shape: shape.to_vec(),
-            });
+            return Err(Error::BatchArrayShape { dim, shape });
         }
 
         if shape[0] == 0 {
@@ -456,16 +480,41 @@ impl HNSWIndex {
 }
 #[pymethods]
 impl HNSWIndex {
-    /// Get quantization configuration and status
+    /// Return the settings and the memory of the quantization.
     ///
-    /// `type` is `pq` or `int8`. Under `pq` the mapping carries `subvectors`
-    /// and `bits`, and the codebook's `total_centroids`, `sdc_memory_mb` and
-    /// `centroid_norm_memory_mb`, the last two 0.0 until training fits the
-    /// codebook. Under `int8` it carries `scale` instead and none of the
-    /// codebook's keys. `training_size`, `max_training_vectors` where set,
-    /// `is_trained`, `memory_mb`, being the codebook or the scales, and
-    /// `compression_ratio`, being the code against the vector, are present
-    /// under both. `None` on an index declared without quantization.
+    /// Returns:
+    ///     dict or None: ``None`` without a ``quantization_config``, or a
+    ///     ``dict`` with these keys:
+    ///
+    ///     - ``type`` (str): ``"pq"`` or ``"int8"``.
+    ///     - ``training_size`` (int): The number of records that train the
+    ///       index.
+    ///     - ``is_trained`` (bool): ``True`` after training.
+    ///     - ``compression_ratio`` (float): The size of a vector over the size
+    ///       of its code.
+    ///     - ``memory_mb`` (float): The memory of the codebook, or of the
+    ///       scales, in megabytes.
+    ///     - ``scale`` (str): With ``"int8"``, how the scales are fitted.
+    ///     - ``subvectors`` (int): With ``"pq"``, the number of groups that a
+    ///       vector splits into.
+    ///     - ``bits`` (int): With ``"pq"``, from 1 to 8. The codebook holds
+    ///       2^bits patterns for each group.
+    ///     - ``total_centroids`` (int): With ``"pq"``, the number of patterns
+    ///       in the codebook.
+    ///     - ``sdc_memory_mb`` and ``centroid_norm_memory_mb`` (float): With
+    ///       ``"pq"``, the memory of the two tables that training computes
+    ///       from the codebook, in megabytes.
+    ///
+    /// Example:
+    ///     >>> from zeusdb_vector_database import VectorDatabase
+    ///     >>> vdb = VectorDatabase()
+    ///     >>> config = {"type": "int8"}
+    ///     >>> index = vdb.create(
+    ///     ...     "hnsw", dim=4, space="l2", quantization_config=config
+    ///     ... )
+    ///     >>> info = index.get_quantization_info()
+    ///     >>> info["type"], info["is_trained"], info["compression_ratio"]
+    ///     ('int8', False, 4.0)
     pub fn get_quantization_info(
         &self,
         py: Python<'_>,
@@ -514,12 +563,18 @@ impl HNSWIndex {
         Ok(Some(dict.into()))
     }
 
-    /// Check if quantization is enabled
+    /// Return whether the index has a ``quantization_config``.
+    ///
+    /// Returns:
+    ///     bool: ``True`` for an index with one, before training as well.
     pub fn has_quantization(&self) -> Result<bool, PyEngineError> {
         self.held("has_quantization()", |inner| Ok(inner.has_quantization()))
     }
 
-    /// Get current vector count (for monitoring training trigger)
+    /// Return the number of records, as ``len(index)`` does.
+    ///
+    /// Returns:
+    ///     int: The number of records in the index.
     pub fn get_vector_count(&self, py: Python<'_>) -> Result<usize, PyEngineError> {
         self.cheap(
             py,
@@ -529,21 +584,30 @@ impl HNSWIndex {
         )
     }
 
-    /// Get the distance space configuration
+    /// Return the distance metric, as the ``space`` property does.
+    ///
+    /// Returns:
+    ///     str: ``"cosine"``, ``"l2"``, ``"l1"``, or ``"dot"``.
     pub fn get_space(&self) -> Result<String, PyEngineError> {
         self.held("get_space()", |inner| Ok(inner.metric().to_string()))
     }
 
-    /// Rebuild the HNSW index over its codes after training is complete
+    /// Rebuild the graph of a quantized index from its codes.
     ///
-    /// Re-encodes whatever raw vectors the index still holds through the
-    /// trained quantizer and rebuilds the graph from the stored codes, being
-    /// the product quantized codes or the scalar rows. It never retrains the
-    /// quantizer. A trained `quantized_only` index holds no raw vectors, so
-    /// there the rebuild proceeds from the codes alone, and under either mode
-    /// nothing is lost by calling it. Returns false when there is no trained
-    /// quantizer, or when a product quantized index holds nothing to rebuild
-    /// from.
+    /// ``add()`` does this by itself when it trains the index. To reclaim
+    /// memory, call ``compact()``. To change a setting, call ``rebuild()``.
+    /// Searches run while the call works, and changes wait until it returns.
+    ///
+    /// Returns:
+    ///     bool: ``True``, or ``False`` if the index has not trained, or is a
+    ///     ``"pq"`` index without records.
+    ///
+    /// Raises:
+    ///     RuntimeError: If ``load()`` opened the index read-only, or the disk
+    ///         refuses a write to the journal. The index stays as it was. If
+    ///         the directory is read-only for the process, save the index into
+    ///         another one, and load that. After a refused write, call
+    ///         ``checkpoint()``, and make the call again.
     #[instrument(level = "info", skip(self, py), fields(
         vector_count = self.peek(Collection::try_vector_count),
         has_quantization = self.peek(|inner| Some(inner.has_quantization()))
@@ -558,7 +622,10 @@ impl HNSWIndex {
         })
     }
 
-    /// Check if the index is using quantized search
+    /// Return whether the index searches by the codes of its vectors.
+    ///
+    /// Returns:
+    ///     bool: ``True`` from the end of training on.
     pub fn is_quantized(&self, py: Python<'_>) -> Result<bool, PyEngineError> {
         self.cheap(
             py,
@@ -568,7 +635,12 @@ impl HNSWIndex {
         )
     }
 
-    /// Check if quantization can be used (the codebook or the scales are fitted)
+    /// Return whether the index has trained.
+    ///
+    /// Returns:
+    ///     bool: ``True`` after training. While ``add()`` trains the index,
+    ///     another thread reads ``True`` here before ``is_quantized()``
+    ///     returns it.
     pub fn can_use_quantization(&self, py: Python<'_>) -> Result<bool, PyEngineError> {
         self.cheap(
             py,
@@ -578,69 +650,76 @@ impl HNSWIndex {
         )
     }
 
-    /// Add records, in any of the five shapes.
+    /// Add records, or replace the records that have the same IDs.
     ///
-    /// A record fills the sparse space under the key the space takes.
-    /// `sparse` is a dict `{"dims": [...], "values": [...]}` of term ids
-    /// and weights, parallel, the dims strictly increasing and the values
-    /// finite and at most 2^40 in magnitude, and whole numbers above zero on
-    /// a space weighted by term frequency; a space that takes term ids alone
-    /// takes it, and a space
-    /// with a text layer refuses it, since that space's term ids are its
-    /// dictionary's to issue. `text` is a string the space's text layer
-    /// splits with the tokenizer it was declared with and counts into term
-    /// ids and term frequencies, issuing an id to every term it has not
-    /// seen; a space without a text layer refuses it. A record carries one
-    /// or the other, or neither and fills the dense space alone. In the
-    /// single object and list shapes each record carries its own key; in
-    /// the batch shapes `sparse` and `texts` are parallel arrays beside
-    /// `ids`, one entry per vector with `None` where a record fills the
-    /// dense space alone, and held to the same length rule as `ids` and
-    /// `metadatas`. The text itself is not stored; put it in the metadata
-    /// to read it back.
+    /// ``add()`` stores each valid record, and puts a message for each of the
+    /// others in ``errors``. Check ``is_success()`` after every call, so that
+    /// you can correct those records and add them again. For what makes a
+    /// record valid, see
+    /// https://docs.zeusdb.com/en/latest/vector_database/usage/add.html.
     ///
-    /// A record refused for its sparse half is counted and named in
-    /// `errors`, and the records around it are inserted, as a record with a
-    /// malformed vector is treated. That covers a malformed `sparse`, a
-    /// sparse vector or a text on an index whose space does not take it,
-    /// the engine's rules on the vector, and an exception the tokenizer
-    /// raised, which is named with its class in the record's error.
+    /// If ``load()`` opened the index read-only, or the disk refuses a write
+    /// to the journal, ``errors`` names each valid record that the index did
+    /// not take, with a ``RuntimeError``. If the directory is read-only for
+    /// the process, save the index into another one, and load that. After a
+    /// refused write, call ``checkpoint()``, and add those records again.
     ///
-    /// Under `l2`, `dot` or `l1` a record whose vector has a Euclidean norm
-    /// past 2^62 is counted and named the same way, with its norm and the
-    /// bound, so no distance the index takes overflows. Under `cosine` no
-    /// vector is held to that bound, and one whose sum of squares overflows
-    /// or underflows a float32 is normalized in float64 and stored at unit
-    /// length.
+    /// Args:
+    ///     data (dict, list, or numpy.ndarray): The records, in one of these
+    ///         forms:
     ///
-    /// A record whose vector or sparse weights are an array of a dtype other
-    /// than an integer or floating one, such as a complex, boolean or object
-    /// array, is counted and named the same way, before any of its values is
-    /// read. A batch whose `vectors` or `embeddings` is a two dimensional array
-    /// of a dtype other than `float32` or `float64` raises `TypeError` naming
-    /// the field.
+    ///         - A record, as a ``dict``. ``values`` or ``vector`` holds the
+    ///           vector, a list or a one-dimensional array of ``dim``
+    ///           numbers. ``id``, a ``str``, and ``metadata``, a ``dict``,
+    ///           are optional. For a sparse space, add ``text``, a ``str``,
+    ///           or ``sparse``, as ``{"dims": [...], "values": [...]}``.
+    ///         - A list of records, or of vectors.
+    ///         - A two-dimensional array of ``float32`` or ``float64``, with
+    ///           one vector in each row. An array of another ``dtype`` counts
+    ///           as one record, so convert it with ``astype("float32")``.
+    ///         - A batch, as a ``dict`` of lists with one entry for each
+    ///           record. ``embeddings`` or ``vectors`` holds the vectors, as
+    ///           a list or as such an array. ``ids``, ``metadatas``, and
+    ///           ``texts`` or ``sparse`` are optional, and hold ``None``
+    ///           where a record has no entry.
     ///
-    /// Every shape reads a record's metadata entry the same way. A dict is
-    /// the record's metadata, a string is kept under `text`, any other value
-    /// is kept under `value`, and `None` is no metadata. A value is None, a
-    /// bool, an integer from -2^63 to 2^63 - 1, a finite float that a float64
-    /// holds exactly, a string holding no lone surrogate, a list of values or
-    /// a dict with string keys, nested at most 128 levels deep, counting the
-    /// record's metadata as the first, and comes back as the value it was. A
-    /// record whose metadata holds anything else, or a key that is not a
-    /// string or holds a lone surrogate, is counted and named the same way as
-    /// a malformed vector, after the words `Metadata error`, which say where
-    /// the value sits, or that it nests deeper than 128 levels.
+    ///         The index generates an ID, such as ``vec_1``, for a record
+    ///         without one.
+    ///     overwrite (bool, optional): ``True`` replaces the whole record
+    ///         that the index holds under an ID, metadata included.
+    ///         ``False`` keeps that record, and names the ID in ``errors``.
+    ///         Defaults to ``True``.
     ///
-    /// # Where the interpreter lock is held
+    /// Returns:
+    ///     AddResult: The ``ids`` of the stored records, the counts
+    ///     ``total_inserted`` and ``total_errors``, and ``errors``, with one
+    ///     message for each of the other records.
     ///
-    /// Parsing holds it. Every text is then tokenized
-    /// with it still held and no engine guard taken, since the tokenizer
-    /// may be a Python callable; see the crate's `tokenizer` module. The
-    /// lock is released after that, and the terms are counted into ids and
-    /// the records inserted under the engine's mutation guard and the
-    /// spaces' guards without it, so the interning and the postings insert
-    /// never hold the lock and a search never waits on a Python callable.
+    /// Raises:
+    ///     TypeError: If ``data`` or an item of a list is a ``str``, a
+    ///         number, a set, or an iterator. Also if an item of a list is
+    ///         ``None``, or a field of a batch has another type.
+    ///     ValueError: If ``data`` is ``None`` or a ``dict`` without a key
+    ///         for vectors, the lists of a batch differ in length, or the
+    ///         rows of an array are not ``dim`` values wide.
+    ///
+    /// Warns:
+    ///     UserWarning: If a ``dict`` holds a key that ``add()`` does not
+    ///         read. The data under it is not stored, and the message names
+    ///         the keys to use.
+    ///
+    /// Example:
+    ///     >>> from zeusdb_vector_database import VectorDatabase
+    ///     >>> vdb = VectorDatabase()
+    ///     >>> index = vdb.create("hnsw", dim=2)
+    ///     >>> result = index.add([
+    ///     ...     {"id": "a", "values": [0.1, 0.2], "metadata": {"n": 1}},
+    ///     ...     {"id": "b", "values": [0.3]},
+    ///     ... ])
+    ///     >>> result.is_success(), result.ids
+    ///     (False, ['a'])
+    ///     >>> result.errors
+    ///     ['Vector b: Vector dimension mismatch: expected 2, got 1']
     #[pyo3(signature = (data, overwrite = true))]
     #[instrument(level = "info", skip(self, data), fields(
         overwrite = overwrite,
@@ -662,7 +741,12 @@ impl HNSWIndex {
             }
 
             // Use error-collecting parsing
-            let (parsed, mut errors) = self.parse_input_data(&data)?;
+            let (parsed, mut errors, unread) = self.parse_input_data(&data)?;
+
+            // Before a text is tokenized, an id is generated or a record is
+            // stored, so a caller that turns warnings into errors has stored
+            // nothing when this one raises.
+            unread.warn(data.py())?;
 
             // Each record's sparse half, with the lock held and no guard
             // taken. A text is tokenized, and a tokenizer that fails on a
@@ -751,13 +835,19 @@ impl HNSWIndex {
             // counted into ids there, under the mutation guard, so nothing this
             // thread holds across the boundary is an id the dictionary issued.
             let py = data.py();
-            let added: Added =
-                py.detach(|| inner.add_generated_records(records, generated, errors, overwrite));
+            let added: Added = release(py, || {
+                inner.add_generated_records(records, generated, errors, overwrite)
+            });
 
             Ok(AddResult::from(added))
         })
     }
 
+    /// Return the records collected toward training, as a percentage.
+    ///
+    /// Returns:
+    ///     float: From 0.0 to 100.0. It is 100.0 after training, and 0.0
+    ///     without a ``quantization_config``.
     pub fn get_training_progress(&self, py: Python<'_>) -> Result<f32, PyEngineError> {
         self.cheap(
             py,
@@ -767,7 +857,11 @@ impl HNSWIndex {
         )
     }
 
-    /// Get number of training vectors still needed
+    /// Return the number of records to add before the index trains.
+    ///
+    /// Returns:
+    ///     int: The number of records. It is 0 after training, and without a
+    ///     ``quantization_config``.
     pub fn training_vectors_needed(&self, py: Python<'_>) -> Result<usize, PyEngineError> {
         self.cheap(
             py,
@@ -777,12 +871,31 @@ impl HNSWIndex {
         )
     }
 
-    /// Check if training is ready to be triggered
+    /// Return whether the index has collected its training records.
+    ///
+    /// Returns:
+    ///     bool: ``True`` from the record that reaches ``training_size`` on.
+    ///     ``False`` without a ``quantization_config``.
     pub fn is_training_ready(&self) -> Result<bool, PyEngineError> {
         self.held("is_training_ready()", |inner| Ok(inner.is_training_ready()))
     }
 
-    /// Get current storage mode description
+    /// Return what the index searches by, full-precision vectors or codes.
+    ///
+    /// For the ``storage_mode`` of the ``quantization_config``, call
+    /// ``get_stats()``.
+    ///
+    /// Returns:
+    ///     str: One of these values:
+    ///
+    ///     - ``"raw_only"``: Full-precision vectors, in an index without a
+    ///       ``quantization_config``.
+    ///     - ``"raw_collecting_for_training"``: Full-precision vectors, before
+    ///       training.
+    ///     - ``"raw_ready_for_training"``, and then
+    ///       ``"raw_trained_not_rebuilt"``: Full-precision vectors, which
+    ///       another thread searches while ``add()`` trains the index.
+    ///     - ``"quantized_active"``: Codes, after training.
     pub fn get_storage_mode(&self, py: Python<'_>) -> Result<String, PyEngineError> {
         self.cheap(
             py,
@@ -792,31 +905,73 @@ impl HNSWIndex {
         )
     }
 
-    /// Search method with automatic ADC usage
+    /// Find the records nearest to a query vector.
     ///
-    /// `rerank` controls how far a quantized search over-fetches before it
-    /// rescores the candidates against raw vectors. Omitted, the index
-    /// chooses the fetch. An integer of 1 or more pulls that many candidates
-    /// per requested result. Zero turns rerank off and restores the ADC
-    /// scores and ordering. It has no effect on a raw index or on a
-    /// `quantized_only` one, both of which never rerank.
+    /// Pass several queries at once to get a list of hits for each. To search
+    /// text or sparse vectors, or to combine searches, call ``query()``. For
+    /// more on searching, see
+    /// https://docs.zeusdb.com/en/latest/vector_database/usage/search.html.
     ///
-    /// `ef_search` takes effect on a reranked quantized search only where it
-    /// is larger than the fetch. The default `ef_search` is the larger of
-    /// twice `top_k` and 150 under `l1` and `l2`, or 100 under `cosine` and
-    /// `dot`.
+    /// Args:
+    ///     vector (list or numpy.ndarray): The query, as a list or a
+    ///         one-dimensional array of ``dim`` numbers. For several queries,
+    ///         pass a list of such vectors, or a two-dimensional array.
+    ///     filter (dict, optional): Searches the records whose metadata
+    ///         matches it, such as ``{"lang": "en", "year": {"gte": 2024}}``.
+    ///         For the operators, see
+    ///         https://docs.zeusdb.com/en/latest/vector_database/metadata_filtering.html.
+    ///         Defaults to ``None``, which searches every record, as an empty
+    ///         ``dict`` does.
+    ///     top_k (int, optional): The most hits to return for a query, from 0
+    ///         to 65,536. Defaults to ``10``.
+    ///     ef_search (int, optional): The number of candidates that the search
+    ///         explores in the graph, from 0 to 131,072. A higher value finds
+    ///         more of the nearest records, and takes more time. A value below
+    ///         ``top_k`` counts as ``top_k``. Defaults to twice ``top_k``, and
+    ///         to at least 100 under ``"cosine"`` and ``"dot"``, or 150 under
+    ///         ``"l2"`` and ``"l1"``.
+    ///     return_vector (bool, optional): ``True`` adds the stored vector to
+    ///         each hit, as ``vector``. Defaults to ``False``.
+    ///     rerank (int, optional): For an index with the ``storage_mode``
+    ///         ``"quantized_with_raw"``, how many candidates to rank by their
+    ///         full-precision vectors, as a multiple of ``top_k``, 0 or more.
+    ///         ``0`` ranks ``top_k`` candidates by their codes. Defaults to
+    ///         ``None``, which lets the index choose the number.
     ///
-    /// `vector` is one query, as a list, a tuple or a one dimensional array,
-    /// or a batch, as a list of lists or a two dimensional array. An empty
-    /// list, tuple or one dimensional array raises `ValueError` as an empty
-    /// search vector, and a two dimensional array with no rows as an empty
-    /// batch. An array of a dtype other than an integer or floating one,
-    /// such as a complex, boolean or object array, raises `TypeError` as the
-    /// query, as the batch or as a vector of a batch, before any of its
-    /// values is read. Under `l2`, `dot` or `l1` a query whose Euclidean norm
-    /// passes 2^62 raises `ValueError` naming its norm and the bound, alone
-    /// or in a batch. `top_k`, `ef_search` and `rerank` are Python integers,
-    /// and a negative one raises `ValueError` naming it.
+    /// Returns:
+    ///     list[dict] or list[list[dict]]: The hits, nearest first. With
+    ///     several queries, one such list for each, in their order. A hit has
+    ///     these keys:
+    ///
+    ///     - ``id`` (str): The ID of the record.
+    ///     - ``score`` (float): The distance from the query. A lower score is
+    ///       nearer.
+    ///     - ``metadata`` (dict): The metadata of the record.
+    ///     - ``vector`` (list[float]): The stored vector, with
+    ///       ``return_vector=True``, as in ``get_records()``.
+    ///
+    /// Raises:
+    ///     OverflowError: If an integer argument does not fit in 64 bits.
+    ///     TypeError: If an argument has another type, an array has a dtype
+    ///         other than integer or floating, or ``filter`` holds a value of
+    ///         a type that metadata does not take, such as a ``datetime``.
+    ///     ValueError: If ``vector`` is empty, is not ``dim`` values wide, or
+    ///         holds NaN, infinity, or a number that is too large, an integer
+    ///         is outside its range, or ``filter`` holds an unknown operator,
+    ///         or a value that its operator does not take.
+    ///
+    /// Example:
+    ///     >>> from zeusdb_vector_database import VectorDatabase
+    ///     >>> vdb = VectorDatabase()
+    ///     >>> index = vdb.create("hnsw", dim=2, space="l2")
+    ///     >>> result = index.add([
+    ///     ...     {"id": "a", "values": [1.0, 0.0], "metadata": {"n": 1}},
+    ///     ...     {"id": "b", "values": [3.0, 0.0], "metadata": {"n": 2}},
+    ///     ... ])
+    ///     >>> index.search([1.0, 0.0], top_k=1)
+    ///     [{'id': 'a', 'score': 0.0, 'metadata': {'n': 1}}]
+    ///     >>> index.search([1.0, 0.0], filter={"n": {"gte": 2}})
+    ///     [{'id': 'b', 'score': 2.0, 'metadata': {'n': 2}}]
     // The argument list is the Python signature, so it is not free to be
     // bundled the way the internal batch paths bundle theirs.
     #[allow(clippy::too_many_arguments)]
@@ -868,7 +1023,7 @@ impl HNSWIndex {
             //
             // # Why `cast` runs before `extract`
             //
-            // `extract::<Vec<Vec<Real32>>>` succeeds on a 2-D NumPy array, because an
+            // `extract::<Items<Items<Real32>>>` succeeds on a 2-D NumPy array, because an
             // array satisfies the sequence protocol and each row satisfies it in
             // turn. Tried first, it would claim exactly the input the arm below it
             // reads out of the array's buffer, and read it one Python float at a
@@ -887,6 +1042,7 @@ impl HNSWIndex {
             // It takes either byte order, reading a copy in the machine's order
             // of an array in the other, so such a batch is refused and read as
             // one in the machine's order is.
+            first_use::numpy(py)?;
             let queries = if let Some(rows) = input::Rows::of(&vector)? {
                 // Format: NumPy 2-D array (N, dims), read by rows, in place
                 // where it is C-ordered, aligned and in the machine's byte
@@ -913,7 +1069,7 @@ impl HNSWIndex {
                 // query, the batch or a vector of a batch, is refused before
                 // any value is read; see `input::unreal_query`.
                 return Err(refused.into());
-            } else if let Ok(list_vec) = vector.extract::<Vec<Vec<Real32>>>().map(Real32::rows) {
+            } else if let Ok(list_vec) = vector.extract::<Items<Items<Real32>>>().map(Real32::rows) {
                 // Format: List of vectors [[0.1, 0.2], [0.3, 0.4]]
 
                 // An empty list, tuple or one dimensional array extracts as a
@@ -968,16 +1124,16 @@ impl HNSWIndex {
                 // one Python float at a time.
                 #[expect(clippy::cast_possible_truncation, reason = "a value narrowed to the f32 the index stores, not an offset, a count, an index or an id")]
                 let query_vector = if let Ok(array1d) = vector.cast::<PyArray1<f32>>() {
-                    input::c_ordered(array1d)?.readonly().as_slice()?.to_vec()
+                    input::c_ordered(array1d)?.as_slice()?.to_vec()
                 } else if let Ok(array1d) = vector.cast::<PyArray1<f64>>() {
                     input::c_ordered(array1d)?
-                        .readonly()
                         .as_slice()?
                         .iter()
                         .map(|&value| value as f32)
                         .collect()
                 } else {
-                    Real32::values(vector.extract::<Vec<Real32>>()?)
+                    let read = vector.extract::<Items<Real32>>();
+                    Real32::values(read.map_err(|error| input::refused_query(error, &vector))?)
                 };
 
                 // The width and value checks, then the processing every stored
@@ -1034,67 +1190,90 @@ impl HNSWIndex {
         })
     }
 
-    /// Search one or more spaces with one query and return one page.
+    /// Search by vector, text, or sparse vector, alone or combined.
     ///
-    /// `arms` is a list of dicts, one per arm, each asking one space with
-    /// one query. `{"vector": [...]}` asks the dense space, with the
-    /// vector on the caller's scale as `search` takes it, and takes
-    /// `ef_search` and `rerank` as `search` does. `{"sparse": {"dims":
-    /// [...], "values": [...]}}` asks a sparse space that takes term ids
-    /// alone, with term ids and weights; a space with a text layer refuses
-    /// it, since that space's term ids are its dictionary's. `{"text":
-    /// "..."}` asks a space with a text layer, with a string the layer
-    /// splits and counts as it counted the records; a space without one
-    /// refuses it. Either takes `idf`, which a space weighted by `bm25`
-    /// reads: `"corpus"`, the default, weights a term by its rarity over the
-    /// records the filter admits, and `"global"` over every live record. A
-    /// query names one to eight arms.
+    /// Each arm is one search. ``query()`` ranks each arm by itself, and fuses
+    /// the ranks of several arms into one score. To search text or sparse
+    /// vectors, declare a sparse space with the ``sparse`` argument of
+    /// ``create()``. For more on these searches, see
+    /// https://docs.zeusdb.com/en/latest/vector_database/sparse_and_hybrid_search.html.
     ///
-    /// Every arm runs under the one admit set the `filter` decides, which
-    /// is the filter `search` takes and selects the same records. `top_k`
-    /// is the page. `fetch` is the candidates each arm contributes to the
-    /// fusion, which is the page for one arm and five times it for several
-    /// unless set; a record just outside one arm's page cannot be lifted by
-    /// its rank on another, so a deeper fetch gives the fusion more to work
-    /// with. `fusion` is how the arms' pages become one,
-    /// `"rrf"` or `{"type": "rrf", "k": 60.0}`, being reciprocal rank
-    /// fusion: a record's fused score is the sum over the pages it appears
-    /// on of `1 / (k + rank)`, rank counted from one, reading no score,
-    /// because a dense distance and a sparse similarity are not comparable.
-    /// It applies where there is more than one arm, and a malformed one is
-    /// refused on a query of one arm too.
+    /// Args:
+    ///     arms (list[dict]): From 1 to 8 arms. Each one holds a query, as
+    ///         ``vector``, ``text``, or ``sparse``, and any of the other keys:
     ///
-    /// The page is a list of dicts, best first and cut to `top_k`, and may
-    /// be shorter, since a sparse arm returns no record sharing no term
-    /// with the query and a filter may admit fewer records than asked for.
-    /// Each carries `id`, `score`, `metadata` and `contributions`. For one
-    /// arm the score is the arm's own, being the dense distance or the
-    /// sparse similarity. For several it is the fused score, higher
-    /// better and comparable only with the other fused scores of the same
-    /// query, and `contributions` is what it was made from: one entry per
-    /// arm's page the record appeared on, in arm order, each carrying the
-    /// arm's position in `arms`, the record's `rank` on that page from one,
-    /// and the `score` that arm gave it. Among equal fused scores the id
-    /// orders the page, so a query returns the same page from one run to
-    /// the next.
+    ///         - ``vector`` (list or numpy.ndarray): One query, as in
+    ///           ``search()``.
+    ///         - ``ef_search`` (int): With ``vector``, as in ``search()``.
+    ///           ``fetch`` takes the place of ``top_k``.
+    ///         - ``rerank`` (int): With ``vector``, as in ``search()``.
+    ///           ``fetch`` takes the place of ``top_k``.
+    ///         - ``text`` (str): A text, for a sparse space with a
+    ///           ``tokenizer``.
+    ///         - ``sparse`` (dict): A sparse vector, for a sparse space
+    ///           without a ``tokenizer``, as
+    ///           ``{"dims": [...], "values": [...]}``. The ``dims`` are in
+    ///           increasing order.
+    ///         - ``idf`` (str): With ``text`` or ``sparse``, where ``"bm25"``
+    ///           counts the rarity of a term. ``"corpus"`` counts over the
+    ///           records that the filter admits, and ``"global"`` over every
+    ///           record. Defaults to ``"corpus"``.
     ///
-    /// `explain` returns the plan the same query runs under without
-    /// running it.
+    ///     filter (dict, optional): Searches the records whose metadata
+    ///         matches it, as in ``search()``. Defaults to ``None``, which
+    ///         searches every record.
+    ///     top_k (int, optional): The most hits to return, from 0 to 65,536.
+    ///         Defaults to ``10``.
+    ///     fetch (int, optional): The number of candidates that each arm gives
+    ///         the fusion, from 0 to 65,536. Keep it at ``top_k`` or above.
+    ///         Defaults to ``top_k`` for one arm, and for several to five
+    ///         times ``top_k``, up to 65,536.
+    ///     fusion (str or dict, optional): ``"rrf"`` adds up
+    ///         ``1 / (k + rank)`` over the arms that found a record.
+    ///         ``{"type": "rrf", "k": 60.0}`` sets ``k``, 0 or more, and shows
+    ///         its default. Defaults to ``None``, which takes ``"rrf"``.
     ///
-    /// # Where the interpreter lock is held
+    /// Returns:
+    ///     list[dict]: The hits, best match first. A hit has these keys:
     ///
-    /// Reading the arms holds it, and a text arm's tokenizer runs then,
-    /// with no engine guard taken. The lock is released for the search,
-    /// which takes the spaces' guards without it, and taken back to build
-    /// the page.
+    ///     - ``id`` (str): The ID of the record.
+    ///     - ``score`` (float): With several arms, the fused score, highest
+    ///       first. With one arm, the score of that arm, which is a distance
+    ///       for ``vector``, lowest first, and a similarity for ``text`` and
+    ///       ``sparse``, highest first.
+    ///     - ``metadata`` (dict): The metadata of the record.
+    ///     - ``contributions`` (list[dict]): For each arm that found the
+    ///       record, its position in ``arms`` as ``arm``, from 0, and the
+    ///       ``rank``, from 1, and the ``score`` that it gave the record.
     ///
-    /// `top_k`, `fetch` and an arm's `ef_search` and `rerank` are Python
-    /// integers, and a negative one raises `ValueError` naming it. A dense
-    /// arm's vector given as an array of a dtype other than an integer or
-    /// floating one, such as a complex, boolean or object array, raises
-    /// `TypeError`, and a sparse arm's weights given as one raise
-    /// `ValueError`, as a malformed sparse vector does, each before any of
-    /// its values is read.
+    /// Raises:
+    ///     OverflowError: If an integer argument does not fit in 64 bits.
+    ///     TypeError: If an argument or a key of an arm has another type, or
+    ///         ``filter`` holds a value of a type that metadata does not take,
+    ///         such as a ``datetime``.
+    ///     ValueError: If a number is outside its range, an arm or ``fusion``
+    ///         holds an unknown key or a wrong value, an arm holds no query or
+    ///         several, the index has no space for a query, or ``filter``
+    ///         holds an unknown operator, or a value that its operator does
+    ///         not take.
+    ///
+    /// Example:
+    ///     >>> from zeusdb_vector_database import VectorDatabase
+    ///     >>> vdb = VectorDatabase()
+    ///     >>> index = vdb.create(
+    ///     ...     "hnsw", dim=2, sparse={"tokenizer": "simple"}
+    ///     ... )
+    ///     >>> result = index.add({
+    ///     ...     "ids": ["a", "b"],
+    ///     ...     "embeddings": [[0.1, 0.9], [0.2, 0.8]],
+    ///     ...     "texts": ["Reset a password", "Pay an invoice"],
+    ///     ... })
+    ///     >>> arms = [{"vector": [0.1, 0.9]}, {"text": "invoice"}]
+    ///     >>> hits = index.query(arms)
+    ///     >>> [(hit["id"], round(hit["score"], 4)) for hit in hits]
+    ///     [('b', 0.0325), ('a', 0.0164)]
+    ///     >>> [(c["arm"], c["rank"]) for c in hits[0]["contributions"]]
+    ///     [(0, 2), (1, 1)]
     #[pyo3(signature = (arms, filter=None, top_k=10, fetch=None, fusion=None))]
     #[instrument(level = "debug", skip(self, py, arms, filter, fusion), fields(
         top_k = top_k,
@@ -1114,12 +1293,11 @@ impl HNSWIndex {
             let top_k = count(top_k, "top_k")?;
             let fetch = count_if_given(fetch, "fetch")?;
             let parsed = self.parse_query(arms, filter, top_k, fetch, fusion)?;
-            let page = py
-                .detach(|| {
-                    let arms = parsed.arms();
-                    inner.query(&parsed.query(&arms))
-                })
-                .map_err(|error| arm_value_given(error, arms))?;
+            let page = release(py, || {
+                let arms = parsed.arms();
+                inner.query(&parsed.query(&arms))
+            })
+            .map_err(|error| arm_value_given(error, arms))?;
             let results_count = page.hits.len();
             let result = page_to_python(page.hits, py)?;
             debug!(
@@ -1133,38 +1311,67 @@ impl HNSWIndex {
         })
     }
 
-    /// The plan a query would run under, without running it.
+    /// Return the plan of a query, in place of its hits.
     ///
-    /// Takes what `query` takes, holds the query to every rule `query`
-    /// applies, decides the admit set every arm would run under, prices
-    /// every arm under it, and returns that as a dict, which is the plan
-    /// `query` would produce beside the same page. It costs the admit set,
-    /// which for a filter over undeclared fields is a walk of the
-    /// metadata, and not the search.
+    /// The plan tells how ``query()`` applies the filter, and what each arm
+    /// does. For more on it, see
+    /// https://docs.zeusdb.com/en/latest/vector_database/sparse_and_hybrid_search.html.
     ///
-    /// `admit` is the shape of the admit set: `{"shape": "all"}` for no
-    /// filter or a filter on declared fields admitting every live record
-    /// above the dense scan threshold, `{"shape": "bitmap", "admitted": n}`
-    /// for a filter every field of which is declared,
-    /// `{"shape": "sorted", "admitted": n}` for a metadata walk that
-    /// finished, `{"shape": "bounded", "bound": n}` for a walk that gave up
-    /// inside the bound the declared fields left, and
-    /// `{"shape": "predicate"}` for one that gave up over every record.
+    /// Args:
+    ///     arms (list[dict]): The arms, as in ``query()``.
+    ///     filter (dict, optional): Searches the records whose metadata
+    ///         matches it, as in ``search()``. Defaults to ``None``, which
+    ///         searches every record.
+    ///     top_k (int, optional): The ``top_k`` of the query that the plan is
+    ///         for, from 0 to 65,536. Defaults to ``10``.
+    ///     fetch (int, optional): The number of candidates that each arm gives
+    ///         the fusion, as in ``query()``. Defaults to ``top_k`` for one
+    ///         arm, and for several to five times ``top_k``, up to 65,536.
+    ///     fusion (str or dict, optional): The fusion of several arms, as in
+    ///         ``query()``. Defaults to ``None``, which takes ``"rrf"``.
     ///
-    /// `arms` is one dict per arm, in arm order: `space` and `kind` name
-    /// the space the arm asks, `fetch` is the candidates it asks the space for,
-    /// `exact` says whether its page is exact by construction, being a
-    /// scan rather than a graph traversal, and `cost_ns` is the arm's own
-    /// estimate of its work, in nanoseconds.
+    /// Returns:
+    ///     dict: The plan, with these keys:
     ///
-    /// **`cost_ns` is an estimate of the arm's own work and nothing more.**
-    /// It leaves out what the collection pays around the arm, being the
-    /// filter's evaluation over the columns and the page's assembly, so a
-    /// wall time measured under a filter exceeds it by that much. It is a
-    /// figure to compare arms of one query by, not a promise.
+    ///     - ``admit`` (dict): How the query applies the filter. The ``shape``
+    ///       ``"all"`` admits every record, and ``"bitmap"`` reads the columns
+    ///       of ``indexed_fields``. ``"sorted"``, ``"bounded"``, and
+    ///       ``"predicate"`` read the metadata of records, for a filter that
+    ///       names a field outside ``indexed_fields``, and for each filter of
+    ///       an index without ``indexed_fields``. ``"bitmap"`` and
+    ///       ``"sorted"`` come with ``admitted``, the number of records that
+    ///       match, and ``"bounded"`` with ``bound``, the most that can match.
+    ///     - ``arms`` (list[dict]): One ``dict`` for each arm. ``space`` is
+    ///       ``"default"`` for the dense vectors, or the name of the sparse
+    ///       space, and ``kind`` is ``"dense"`` or ``"sparse"``. ``fetch`` is
+    ///       the number of candidates. ``exact`` is ``True`` where the arm
+    ///       scores every record that the filter admits, and ``False`` where
+    ///       it searches the graph. ``cost_ns`` estimates the work of the arm,
+    ///       to compare the arms of one query.
+    ///     - ``fusion`` (dict): The fusion, or ``None`` for one arm.
     ///
-    /// `fusion` is the fusion `query` would apply, `{"type": "rrf", "k":
-    /// 60.0}`, or `None` for a one arm query, whose page is the arm's own.
+    /// Raises:
+    ///     OverflowError: If an integer argument does not fit in 64 bits.
+    ///     TypeError: If an argument or a key of an arm has another type, or
+    ///         ``filter`` holds a value of a type that metadata does not take,
+    ///         such as a ``datetime``.
+    ///     ValueError: If a number is outside its range, an arm or ``fusion``
+    ///         holds an unknown key or a wrong value, an arm holds no query or
+    ///         several, the index has no space for a query, or ``filter``
+    ///         holds an unknown operator, or a value that its operator does
+    ///         not take.
+    ///
+    /// Example:
+    ///     >>> from zeusdb_vector_database import VectorDatabase
+    ///     >>> vdb = VectorDatabase()
+    ///     >>> index = vdb.create("hnsw", dim=2, indexed_fields=["n"])
+    ///     >>> result = index.add([
+    ///     ...     {"id": "a", "values": [0.1, 0.9], "metadata": {"n": 1}},
+    ///     ...     {"id": "b", "values": [0.2, 0.8], "metadata": {"n": 2}},
+    ///     ... ])
+    ///     >>> plan = index.explain([{"vector": [0.1, 0.9]}], filter={"n": 1})
+    ///     >>> plan["admit"], plan["arms"][0]["exact"]
+    ///     ({'shape': 'bitmap', 'admitted': 1}, True)
     #[pyo3(signature = (arms, filter=None, top_k=10, fetch=None, fusion=None))]
     pub fn explain(
         &self,
@@ -1179,22 +1386,52 @@ impl HNSWIndex {
             let top_k = count(top_k, "top_k")?;
             let fetch = count_if_given(fetch, "fetch")?;
             let parsed = self.parse_query(arms, filter, top_k, fetch, fusion)?;
-            let plan = py
-                .detach(|| {
-                    let arms = parsed.arms();
-                    inner.explain(&parsed.query(&arms))
-                })
-                .map_err(|error| arm_value_given(error, arms))?;
+            let plan = release(py, || {
+                let arms = parsed.arms();
+                inner.explain(&parsed.query(&arms))
+            })
+            .map_err(|error| arm_value_given(error, arms))?;
             plan_to_python(&plan, py)
         })
     }
 
-    /// Save the index, its HNSW graph included
+    /// Save the index to a directory, which ``load()`` opens.
     ///
-    /// On a journaled index the directory is the journal's own and no other,
-    /// and the save is a checkpoint; see `journal_to` and `checkpoint`.
+    /// A save replaces everything that the directory holds. Give each index a
+    /// directory of its own, and keep your other files outside it. Searches
+    /// run while ``save()`` writes, and changes wait until it returns.
     ///
-    /// The whole save runs with the interpreter lock released.
+    /// A journaled index saves into its own directory, as ``checkpoint()``
+    /// does. To write it into another one, call ``backup()``.
+    ///
+    /// Args:
+    ///     path (str): The directory. Pass a new path, an empty folder, or
+    ///         the directory of an earlier save. ``save()`` makes any missing
+    ///         folder above it.
+    ///
+    /// Raises:
+    ///     RuntimeError: If the index has a journal, and ``path`` is not its
+    ///         own directory. Call ``backup()`` to write a copy there. Also if
+    ///         ``path`` is a file or a folder of other files, another index
+    ///         holds it, ``load()`` opened it read-only, a journal other than
+    ///         the index's own is beside it, or the disk refuses a write. If
+    ///         the message says that the index is saved, call ``save()`` again
+    ///         before the next change. Otherwise, ``path`` keeps what it
+    ///         holds, so pass another one. If ``load()`` opened the index
+    ///         read-only because of a feature of a later release, upgrade the
+    ///         package.
+    ///     TypeError: If ``path`` is not a ``str``.
+    ///     ValueError: If ``path`` does not name a directory, such as ``""``
+    ///         or ``"."``.
+    ///
+    /// Example:
+    ///     >>> from zeusdb_vector_database import VectorDatabase
+    ///     >>> vdb = VectorDatabase()
+    ///     >>> index = vdb.create("hnsw", dim=2)
+    ///     >>> result = index.add({"id": "a", "values": [0.1, 0.2]})
+    ///     >>> index.save("notes.zdb")
+    ///     >>> len(vdb.load("notes.zdb"))
+    ///     1
     #[instrument(level = "info", skip(self, py), fields(
         vector_count = self.peek(Collection::try_vector_count),
         has_quantization = self.peek(|inner| Some(inner.has_quantization())),
@@ -1204,83 +1441,66 @@ impl HNSWIndex {
         self.released(py, "save()", |inner| inner.save(path))
     }
 
-    /// Open a journal beside `path` and record every mutation to it from now on.
+    /// Save the index to a directory, and journal each later change.
     ///
-    /// The journal is a directory of segments, `<path>.zdbjournal`, beside the
-    /// directory at `path`. It holds every add, removal, metadata change,
-    /// clear, compaction, rebuild and training since the directory was last
-    /// saved, each call closed by a commit record, and `load(path)` replays
-    /// it over the directory, so a process that stops without saving, however
-    /// it stops, loses nothing that a call had returned from.
+    /// The journal records each change before its call returns, and ``load()``
+    /// replays the changes since the last save. Call ``journal_to()`` once,
+    /// when you create the index, and ``load()`` at each later start. For
+    /// checkpoints, backups, and repairs, see
+    /// https://docs.zeusdb.com/en/latest/vector_database/journaling.html.
     ///
-    /// Opening it takes the directory's lock, `<path>.zdblock`, which the
-    /// index holds until it is dropped, so a second index in this process or
-    /// another that loads, saves into or journals the directory is refused
-    /// with `RuntimeError` (`CollectionLocked`). It then saves the index into
-    /// `path`, as `save(path)` would, so the journal has a checkpoint to
-    /// replay onto.
-    /// From then on `save` on this index takes `path` and no other directory,
-    /// `checkpoint()` is `save` with the path taken from the journal, and
-    /// `journal_path` is the journal's directory. An index is journaled once.
+    /// The save replaces everything that the directory holds, as ``save()``
+    /// does. The index then holds the directory until Python frees it. The
+    /// journal stands beside the directory, as ``PATH.zdbjournal``. Copy or
+    /// move the two together, once no index holds them.
     ///
-    /// `durability` is what a call promises about its records once it has
-    /// returned. A process that stops loses nothing under any of the three;
-    /// they differ in what an operating system crash or a power loss costs.
+    /// If an error names ``checkpoint()``, call it, and make the change again.
+    /// Keep each record below 65 MiB, its metadata included.
     ///
-    /// - `"call"`, the default: every record of a call is on the device before
-    ///   the call returns, or the call reported or raised the failure. A call
-    ///   that records anything flushes, which a caller adding one record at a
-    ///   time pays on every record.
-    /// - `"interval"`: every record is in the kernel when the call returns, and
-    ///   a thread of the index's own flushes the file after `interval_ms`
-    ///   milliseconds, 10 by default, have passed since the first call that
-    ///   dirtied it. The thread stops with the index. What is traded is the
-    ///   calls not yet flushed, which a crash of the operating system loses; a
-    ///   stopped process loses none of them.
-    /// - `"none"`: every record is in the kernel when the call returns, and on
-    ///   the device by the next checkpoint. For a bulk load that calls
-    ///   `checkpoint()` at the end.
+    /// Args:
+    ///     path (str): The directory. Pass a new path, an empty folder, or the
+    ///         directory of an earlier save. ``journal_to()`` makes any
+    ///         missing folder above it.
+    ///     durability (str, optional): What the disk holds when a call
+    ///         returns, and so what a power loss leaves. If the process alone
+    ///         stops, ``load()`` opens the changes of every call that
+    ///         returned, under each policy. Defaults to ``"call"``. The
+    ///         policies are:
     ///
-    /// A call whose flush fails raises, or under `add` reports every record not
-    /// yet installed in `AddResult.errors`, and installs none of them. The journal
-    /// withdraws those records, by an abort record or by cutting them off, so
-    /// a replay does not install them, and the message says which, or says
-    /// that neither landed and the records may come back after a crash until
-    /// a checkpoint. The index then refuses every mutation until
-    /// `checkpoint()` succeeds, because a failed flush may also have lost
-    /// records of earlier calls that the device had not written. See
-    /// `checkpoint`.
+    ///         - ``"call"``: Every change of the call.
+    ///         - ``"interval"``: Every change up to the last flush, which
+    ///           comes ``interval_ms`` after the first new change.
+    ///         - ``"none"``: Every change up to the last checkpoint.
     ///
-    /// A directory saved with a journal lists `journal` among the features its
-    /// manifest records, marked `incompatible`, so a build that does not know
-    /// the feature refuses the directory. The checkpoint
-    /// this writes is a save, so it moves `identity`'s generation on by one,
-    /// and every segment names `identity`'s collection id and the checkpoint
-    /// it follows. The index holds the journal open until it is dropped, and a
-    /// segment deleted or moved under a live index is one the directory can no
-    /// longer replay, so drop the index before touching the journal. A record
-    /// whose journal entry would exceed 65 MiB is refused on a journaled index
-    /// and accepted on one without a journal. When the process that opened
-    /// the journal forks while no call on the index runs, every mutation in
-    /// the child is refused with `RuntimeError` (`JournalForked`), which
-    /// `add()` reports in `errors`.
+    ///     interval_ms (int, optional): For ``"interval"``, the milliseconds
+    ///         from a change to its flush, 1 or more. Defaults to ``10``.
     ///
-    /// Raises ValueError for a durability that is not one of the three, for
-    /// `interval_ms` under any other durability or of 0 or below, and for a
-    /// path with no name of its own. Raises RuntimeError for an index that
-    /// already has a journal or was opened read only, for a path that cannot
-    /// be locked or written as an index's directory, and for a directory with
-    /// a journal beside it that holds a segment, or with a journal of format
-    /// version 1 beside it (JournalTargetJournaled), which the call leaves as
-    /// it was, since journaling it would lose that journal's records, and,
-    /// before anything is written, for an index whose sparse space's name
-    /// leads outside the directory a save writes (SpaceNameLeadsOutside). Where
-    /// the save fails before its directory is in place, the index has no
-    /// journal and takes changes as it did before the call, the lock is let
-    /// go, and `<path>.zdbjournal` is removed where this call created it and
-    /// it holds nothing, so `journal_to(path)` can be called again. Where the
-    /// save fails after that, the journal stays and the index refuses every
-    /// change until `checkpoint()` succeeds.
+    /// Raises:
+    ///     OverflowError: If an integer argument does not fit in 64 bits.
+    ///     RuntimeError: If the index has a journal already. Call
+    ///         ``checkpoint()`` to save it, or ``backup()`` to write a copy.
+    ///         Also if ``load()`` opened the index read-only. If its directory
+    ///         is read-only for the process, save the index into another one,
+    ///         and load that. Also if ``path`` is a file or a folder of other
+    ///         files, another index holds it, a journal is beside it, or the
+    ///         disk refuses a write. If the message says that the index is
+    ///         saved, call ``checkpoint()`` before the next change. Otherwise,
+    ///         ``path`` keeps what it holds, so open it with ``load()`` if it
+    ///         has a journal, or pass another one.
+    ///     TypeError: If an argument has another type.
+    ///     ValueError: If ``durability`` is not one of the three,
+    ///         ``interval_ms`` is below 1 or comes with another policy, or
+    ///         ``path`` does not name a directory, such as ``""`` or ``"."``.
+    ///
+    /// Example:
+    ///     >>> from zeusdb_vector_database import VectorDatabase
+    ///     >>> vdb = VectorDatabase()
+    ///     >>> index = vdb.create("hnsw", dim=2)
+    ///     >>> index.journal_to("notes.zdb")
+    ///     >>> result = index.add({"id": "a", "values": [0.1, 0.2]})
+    ///     >>> del index
+    ///     >>> len(vdb.load("notes.zdb"))
+    ///     1
     #[pyo3(signature = (path, durability = "call", interval_ms = None))]
     #[instrument(level = "info", skip(self, py), fields(
         path = path,
@@ -1297,30 +1517,25 @@ impl HNSWIndex {
         self.held("journal_to()", |inner| {
             let interval_ms = count_if_given(interval_ms, "interval_ms")?.map(|ms| ms as u64);
             let durability = parse_durability(durability, interval_ms)?;
-            Ok(py.detach(|| inner.journal_to(path, durability))?)
+            Ok(release(py, || inner.journal_to(path, durability))?)
         })
     }
 
-    /// Save the index into the directory its journal sits beside and start the
-    /// journal again after it.
+    /// Save a journaled index to its directory, and start its journal again.
     ///
-    /// What `save(path)` does on a journaled index, with the path taken from
-    /// the journal. Nothing runs it on an open index. An index that is never
-    /// checkpointed opens by replaying every record in its journal, each at the
-    /// cost of the `add` that wrote it.
-    /// `get_stats()["journal_records"]` is how many a replay would apply, and a
-    /// checkpoint costs one save. A bulk load checkpoints once at the end; a
-    /// long-running process checkpoints on a schedule of its own, since a
-    /// checkpoint holds writes for the length of the save.
+    /// The next ``load()`` then has fewer changes to replay. Call
+    /// ``checkpoint()`` at the end of a bulk load, and on a schedule in a
+    /// process that runs for long. Searches run while ``checkpoint()`` writes,
+    /// and changes wait until it returns.
     ///
-    /// After a call whose flush failed, this is what lets the index take
-    /// mutations again. The flush is tried once more and a failure is logged
-    /// and passed, since the directory is written from memory and holds every
-    /// record the index holds.
+    /// If an error names ``checkpoint()``, call it, and make the change again.
     ///
-    /// Raises RuntimeError on an index with no journal or opened read only, in
-    /// a child forked from the process that opened the journal, and where the
-    /// save or the journal fails.
+    /// Raises:
+    ///     RuntimeError: If the index has no journal, ``load()`` opened it
+    ///         read-only, or the disk refuses a write. If the directory is
+    ///         read-only for the process, save the index into another one, and
+    ///         load that. After a refused write, the index keeps every change,
+    ///         so call ``checkpoint()`` again once the disk takes writes.
     #[instrument(level = "info", skip(self, py), fields(
         vector_count = self.peek(Collection::try_vector_count)
     ), err)]
@@ -1328,13 +1543,8 @@ impl HNSWIndex {
         self.released(py, "checkpoint()", |inner| inner.checkpoint())
     }
 
-    /// Python property: `index.journal_path`
-    ///
-    /// The journal this index records its mutations to, being the directory
-    /// of its segments, `<path>.zdbjournal`, or `None` where it has no
-    /// journal. `journal_to` sets it and `load` of a journaled directory finds
-    /// it. An index a load opened read only or with `checkpoint_only=True` has
-    /// none.
+    /// str or None: The path of the journal, or ``None`` for an index without
+    /// one.
     #[getter]
     pub fn journal_path(&self, py: Python<'_>) -> Result<Option<String>, PyEngineError> {
         let path = self.cheap(py, "journal_path", Collection::try_journal_path, |inner| {
@@ -1343,27 +1553,21 @@ impl HNSWIndex {
         Ok(path.map(|path| path.display().to_string()))
     }
 
-    /// Python property: `index.identity`
+    /// dict: The identity of the index and of its last save, which tells one
+    /// save from another. The keys are:
     ///
-    /// What this index is, as every directory it saves records it. A dict of
-    /// six keys.
-    ///
-    /// - `collection_id`: the index's id, 32 hexadecimal digits, drawn when
-    ///   the index is created and kept through every save and load. The
-    ///   journal of a journaled index names the same id in its header.
-    /// - `generation`: the saves the index had committed when it wrote, or
-    ///   read, its last directory. 0 on an index never saved and never read
-    ///   from a directory recording one, and every save writes one more.
-    /// - `snapshot`: the id of the directory the index last saved or read,
-    ///   drawn at that save, or `None`.
-    /// - `parent`: the snapshot that directory was saved from, or `None`.
-    /// - `saved_at`: the time that directory's manifest records as its
-    ///   save, which a save writes in RFC 3339, or `None` where `snapshot` is
-    ///   `None` or that manifest records no time a load reads.
-    /// - `sequence`: the journal sequence that directory's manifest records
-    ///   under `identity`, or 0 where it records none.
-    ///
-    /// `clear()` keeps all six.
+    /// - ``collection_id`` (str): The ID of the index, which every save,
+    ///   load, backup, and ``clear()`` keeps. If a directory in an earlier
+    ///   format holds none, each load makes a new one until you save it.
+    /// - ``generation`` (int): The number of saves so far.
+    /// - ``snapshot`` (str or None): The ID of the last save, or ``None``
+    ///   where there is none.
+    /// - ``parent`` (str or None): The ``snapshot`` of the save before it, or
+    ///   ``None`` where there is none.
+    /// - ``saved_at`` (str or None): The time of the last save, in RFC 3339
+    ///   form, or ``None`` where ``snapshot`` is ``None``.
+    /// - ``sequence`` (int): The sequence number of the last journal entry
+    ///   that the save holds, or ``0`` before the first entry.
     #[getter]
     pub fn identity(&self, py: Python<'_>) -> Result<Py<PyAny>, PyEngineError> {
         let record = self.cheap(
@@ -1375,60 +1579,9 @@ impl HNSWIndex {
         Ok(Self::identity_dict(py, &record)?)
     }
 
-    /// Python property: `index.recovery`
-    ///
-    /// What the load that built this index did, as a dict, or `None` on an
-    /// index created in this process.
-    ///
-    /// - `format_version`: the format the directory declared when it was
-    ///   read.
-    /// - `journaled`: whether a journal was read.
-    /// - `checkpoint_sequence`: the sequence the directory's checkpoint
-    ///   holds, or 0 where its manifest names no journal.
-    /// - `first_sequence`: the first sequence above the checkpoint, or 0
-    ///   where no journal was read.
-    /// - `records_in_journal`: the operation records above the checkpoint
-    ///   the load kept.
-    /// - `replayed`, `withdrawn`, `skipped`: the records applied, the records
-    ///   of calls withdrawn after a failed commit, and the records the
-    ///   checkpoint already held.
-    /// - `segments`: the segments the journal held, or 0 for a journal of
-    ///   format version 1, which is one file.
-    /// - `damage`: what stopped the reader or what a repair cut the journal
-    ///   for, as a dict of `kind`, `segment`, `at`, `sequence` and `detail`,
-    ///   or `None`. `kind` is one of `"torn_tail"`, `"corrupt"`, `"header"`,
-    ///   `"structure"`, `"decode"` and `"apply"`, `segment` the file's name,
-    ///   and `detail` `None` for a torn tail.
-    /// - `restored_from_aside`: whether the directory was put back from
-    ///   `<path>.zdbold`.
-    /// - `graph_rebuilt`: whether the graph was rebuilt rather than read from
-    ///   its dump.
-    /// - `upgraded_from`: the format an upgraded directory was read at, or
-    ///   `None`.
-    /// - `checkpoint_taken`: why the load took a checkpoint, `"upgrade"`,
-    ///   `"abort"` or `"repair"`, or `None`.
-    /// - `read_only`, `read_only_reason`: whether the index was opened read
-    ///   only, and why: the system's refusal, the features the directory
-    ///   holds that this build does not know and its manifest marks
-    ///   `read_only`, the largest generation a journaled directory below
-    ///   format 5.0.0 records, a value the directory holds past the bound on
-    ///   a vector's norm or on a sparse value with its file and the bound, or
-    ///   a sparse space name that leads outside the directory, where the load
-    ///   itself would write it, the last three in the words every save of it
-    ///   is refused in.
-    /// - `repair`: where a load with `repair=True` found the journal to cut or
-    ///   a stale segment to set aside, a dict of `kept_through`,
-    ///   `discarded_from`, `records_discarded`, `bytes_discarded` and
-    ///   `quarantine`, being the last sequence kept, the first left out past
-    ///   the checkpoint or `None` where only a stale segment was set aside, the
-    ///   whole records and the bytes left out, and the folder they were copied
-    ///   into, or `None` where nothing was copied. `None` otherwise.
-    /// - `replaced`: each value the directory records that a load of format
-    ///   5.0.0 refuses and the load took another in place of, as a dict of
-    ///   `file`, `field`, `recorded`, `taken` and `detail`, being the file,
-    ///   the field, the value the file records, the value the load took and
-    ///   why, in the order the load met them. The next save writes `taken`.
-    ///   Empty where the load replaced nothing.
+    /// dict or None: What the ``load()`` of this index did, or ``None`` for
+    /// an index from ``create()``. For its keys, see
+    /// https://docs.zeusdb.com/en/latest/vector_database/journaling.html.
     #[getter]
     pub fn recovery(&self, py: Python<'_>) -> Result<Option<Py<PyAny>>, PyEngineError> {
         self.held("recovery", |_| {
@@ -1440,37 +1593,46 @@ impl HNSWIndex {
         })
     }
 
-    /// Write a copy of the index into the directory `path` and return the
-    /// copy's identity, a dict of the six keys `identity` returns.
+    /// Write a copy of the index to another directory.
     ///
-    /// The copy is a directory of its own at format 5.0.0 that names no
-    /// journal and opens with `load()` like any saved index. It holds every
-    /// record the index holds, its generation is the next, its `snapshot` is
-    /// its own, its `parent` is this index's `snapshot`, and its `sequence`
-    /// is the sequence the journal has reached, or the index's own where it
-    /// has none. Neither this index's identity nor its journal moves, so its
-    /// next checkpoint names the same parent.
+    /// ``load()`` opens the copy as an index without a journal. The index
+    /// itself keeps its own directory and journal. A backup replaces
+    /// everything that the directory of the copy holds. Searches run while
+    /// ``backup()`` writes, and changes wait until it returns.
     ///
-    /// Writes wait for it as they wait for a checkpoint, and searches run
-    /// throughout. On a journaled index the journal is synced first, and a
-    /// sync that fails is logged and leaves the index refusing changes until
-    /// a checkpoint, while the copy is still written. It works on an index
-    /// with no journal and on one a load opened read only because the medium
-    /// refused writes.
+    /// Args:
+    ///     path (str): The directory. Pass a new path, an empty folder, or the
+    ///         directory of an earlier save. ``backup()`` makes any missing
+    ///         folder above it.
     ///
-    /// Raises ValueError for a path with no name of its own. Raises
-    /// RuntimeError before anything is written for the directory the index's
-    /// journal sits beside or a read-only index was read from
-    /// (BackupIntoOwnDirectory), for a directory with a journal beside it
-    /// (BackupTargetJournaled), for a path holding a file or a folder of
-    /// other files (TargetNotAnIndex), for a directory another holder locks
-    /// (CollectionLocked), for an index opened read only for a feature this
-    /// build does not know (FeatureReadOnly), and for an index whose sparse
-    /// space's name leads outside the directory a save writes
-    /// (SpaceNameLeadsOutside). It raises RuntimeError as
-    /// well for a lock it cannot take and for an index it cannot save. A
-    /// directory an earlier save or backup wrote at that path, of any format,
-    /// is replaced whole.
+    /// Returns:
+    ///     dict: The identity of the copy, with the keys of the ``identity``
+    ///     property. Its ``parent`` is the ``snapshot`` of the index.
+    ///
+    /// Raises:
+    ///     RuntimeError: If ``path`` is the directory that the index journals,
+    ///         a file, or a folder of other files, another index holds it,
+    ///         ``load()`` opened it read-only, a journal is beside it, or the
+    ///         disk refuses a write. If the message says that the index is
+    ///         saved, call ``backup()`` again. Otherwise, ``path`` keeps what
+    ///         it holds, so pass another one. If ``load()`` opened the index
+    ///         read-only because of a feature of a later release, upgrade the
+    ///         package.
+    ///     TypeError: If ``path`` is not a ``str``.
+    ///     ValueError: If ``path`` does not name a directory, such as ``""``
+    ///         or ``"."``.
+    ///
+    /// Example:
+    ///     >>> from zeusdb_vector_database import VectorDatabase
+    ///     >>> vdb = VectorDatabase()
+    ///     >>> index = vdb.create("hnsw", dim=2)
+    ///     >>> index.journal_to("notes.zdb")
+    ///     >>> result = index.add({"id": "a", "values": [0.1, 0.2]})
+    ///     >>> copy = index.backup("notes-backup.zdb")
+    ///     >>> copy["parent"] == index.identity["snapshot"]
+    ///     True
+    ///     >>> len(vdb.load("notes-backup.zdb"))
+    ///     1
     #[instrument(level = "info", skip(self, py), fields(
         vector_count = self.peek(Collection::try_vector_count)
     ), err)]
@@ -1479,97 +1641,56 @@ impl HNSWIndex {
         Ok(Self::identity_dict(py, &record)?)
     }
 
-    /// Python property: `index.dim`
+    /// int: The number of values in each vector.
     #[getter]
     pub fn dim(&self) -> Result<usize, PyEngineError> {
         self.held("dim", |inner| Ok(inner.dim()))
     }
 
-    /// Python property: `index.space`
-    ///
-    /// The same value `get_space()` returns, which stays. The two exist so that
-    /// anything reading the index's configuration by attribute finds `space`
-    /// beside `dim`.
-    ///
-    /// It is a property rather than a second method because a caller may probe
-    /// for an attribute and call it only if it turns out to be callable, so a
-    /// property satisfies it and reads as configuration rather than as an
-    /// action.
-    ///
-    /// `m`, `ef_construction` and `expected_size` are properties too, so a
-    /// caller wanting them reads them typed rather than parsing `get_stats()`,
-    /// which returns them as text.
-    ///
-    /// Named `space_property` in Rust because PyO3 derives the symbol it
-    /// generates from the Rust name, and a getter's symbol takes a `get_`
-    /// prefix, so a getter written as `space` collides with the existing
-    /// `get_space` method. `#[getter(space)]` names the Python property.
+    /// str: The distance metric, ``"cosine"``, ``"l2"``, ``"l1"``, or
+    /// ``"dot"``.
+    // PyO3 names the symbol of a getter `get_` and its Rust name, so a getter
+    // called `space` meets the method `get_space`.
     #[getter(space)]
     pub fn space_property(&self) -> Result<String, PyEngineError> {
         self.held("space", |inner| Ok(inner.metric().to_string()))
     }
 
-    /// Python property: `index.m`
-    ///
-    /// The graph degree, one of the three creation parameters `rebuild` can
-    /// change.
-    ///
-    /// `get_stats()["m"]` is a number formatted into a string, so a caller
-    /// reads the construction parameters as typed properties instead.
-    ///
-    /// Read-only, because `m` is what the graph was built with. Assigning it
-    /// would describe a graph that does not exist. Changing it for real is
-    /// `rebuild(m=...)`, which builds the graph again at the new degree.
+    /// int: The number that sets how many links each record keeps in the
+    /// graph. ``rebuild()`` changes it.
     #[getter]
     pub fn m(&self) -> Result<usize, PyEngineError> {
         self.held("m", |inner| Ok(inner.m()))
     }
 
-    /// Python property: `index.ef_construction`
-    ///
-    /// The candidate width each insertion searched at. It has no effect on a
-    /// search, so a caller wanting a wider search passes `ef_search`.
-    ///
-    /// Read-only, because it describes work already done. Changing it for real
-    /// is `rebuild(ef_construction=...)`, which re-inserts every record at the
-    /// new width and so makes the number true again.
+    /// int: The number of candidates that the index weighs to link a new
+    /// record. ``rebuild()`` changes it.
     #[getter]
     pub fn ef_construction(&self) -> Result<usize, PyEngineError> {
         self.held("ef_construction", |inner| Ok(inner.ef_construction()))
     }
 
-    /// Python property: `index.expected_size`
-    ///
-    /// The record count declared at creation, or by the last
-    /// `rebuild(expected_size=...)`. A capacity hint rather than a cap, so an
-    /// index that grows past it grows the graph rather than raising. Declared
-    /// at creation, it selected the default `m` and it sized the initial
-    /// reservation, which is why it is worth reading back.
-    ///
-    /// `len(index)` is the actual count and this is the declaration. The two
-    /// disagreeing is ordinary.
+    /// int: The number of records that you plan to add, as ``create()`` took
+    /// it. ``rebuild()`` changes it, and ``len(index)`` is the number that
+    /// the index holds.
     #[getter]
     pub fn expected_size(&self) -> Result<usize, PyEngineError> {
         self.held("expected_size", |inner| Ok(inner.expected_size()))
     }
 
-    /// `len(index)`, the number of live records.
-    ///
-    /// Reads the id store, which is the record set: every insertion path writes it,
-    /// removal keys on it, and `contains`, `list` and `count` all read the same
-    /// map, so none of them can disagree with this. It equals
-    /// `get_vector_count()` and `get_stats()["total_vectors"]`, which are
-    /// maintained separately as a counter.
-    ///
-    /// Zero on an empty index, which is the only edge case a length has.
+    // Python writes the docstring of a special method itself, so the class
+    // docstring says what `len(index)` gives.
     pub fn __len__(&self, py: Python<'_>) -> Result<usize, PyEngineError> {
         self.cheap(py, "len()", Collection::try_len, Collection::len)
     }
 
-    /// `id in index`, which is `contains(id)`.
-    ///
-    /// `contains()` stays, because removing it would break every caller using
-    /// it. This is the same read of the same map and cannot answer differently.
+    // Raise `TypeError`, for `pickle` and for `copy`. `save()` writes an
+    // index to a directory, and `load()` opens it.
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
+        Err(not_pickled(slf))
+    }
+
+    // As for `__len__`, the class docstring says what `id in index` gives.
     pub fn __contains__(&self, py: Python<'_>, id: String) -> Result<bool, PyEngineError> {
         self.cheap(
             py,
@@ -1579,23 +1700,32 @@ impl HNSWIndex {
         )
     }
 
-    /// Live records matching a filter, or every live record when none is given.
+    /// Count the records, or the ones that match a filter.
     ///
-    /// **Exact.** A count is a statement about the whole index, so it never
-    /// stops early, and a record it skipped would make the answer a lower
-    /// bound rather than a count. Where every field the filter names is
-    /// declared in `indexed_fields`, it counts the bits of the columns'
-    /// selection and reads no metadata. Otherwise it reads records' metadata.
+    /// Args:
+    ///     filter (dict, optional): Counts the records whose metadata matches
+    ///         it, as in ``search()``. Defaults to ``None``, which counts
+    ///         every record.
     ///
-    /// It compiles the filter language `search` takes, and judges a record
-    /// by the same compiled filter, so a filter counts the records a search
-    /// under it may return.
+    /// Returns:
+    ///     int: The number of records.
     ///
-    /// Without a filter it is `len(index)` and reads one map length.
+    /// Raises:
+    ///     TypeError: If ``filter`` is not a ``dict``, or holds a value of a
+    ///         type that metadata does not take, such as a ``datetime``.
+    ///     ValueError: If ``filter`` holds an unknown operator, or a value
+    ///         that its operator does not take.
     ///
-    /// An unknown operator raises `ValueError` before any record is examined,
-    /// which is what a search does with the same filter. An empty index counts
-    /// zero, and a filter matching nothing counts zero.
+    /// Example:
+    ///     >>> from zeusdb_vector_database import VectorDatabase
+    ///     >>> vdb = VectorDatabase()
+    ///     >>> index = vdb.create("hnsw", dim=2)
+    ///     >>> result = index.add([
+    ///     ...     {"id": "a", "values": [0.1, 0.9], "metadata": {"n": 1}},
+    ///     ...     {"id": "b", "values": [0.2, 0.8], "metadata": {"n": 2}},
+    ///     ... ])
+    ///     >>> index.count(), index.count({"n": 1})
+    ///     (2, 1)
     #[pyo3(signature = (filter=None))]
     pub fn count(
         &self,
@@ -1613,17 +1743,13 @@ impl HNSWIndex {
             // The walk runs with the interpreter lock released. It may read
             // every record, and holding the lock for that would stall every
             // Python thread in the process.
-            Ok(py.detach(|| inner.count(conditions.as_ref())))
+            Ok(release(py, || inner.count(conditions.as_ref())))
         })
     }
 
-    /// The metadata fields this index built a column for, in the order they
-    /// were declared.
-    ///
-    /// Empty on an index created without `indexed_fields` and on one loaded
-    /// from a directory whose `config.json` declares none. A filter naming a
-    /// field not in this list still works and still returns the same records;
-    /// what it costs is a walk of records' metadata.
+    /// list[str]: The metadata fields that filters read from columns, in the
+    /// order that ``create()`` took them. The list is empty for an index that
+    /// declares none.
     #[getter]
     pub fn indexed_fields(&self, py: Python<'_>) -> Result<Vec<String>, PyEngineError> {
         self.cheap(
@@ -1634,65 +1760,57 @@ impl HNSWIndex {
         )
     }
 
-    /// Return the graph's spare buffer capacity, and the per-record stores',
-    /// to the allocator.
+    /// Release the memory that the index reserves for more records.
     ///
-    /// A graph built by insertion grows its arenas geometrically, so the last
-    /// growth leaves the largest of them holding close to twice what it uses. A
-    /// graph read back from a saved dump has none of that slack, because the
-    /// node count is known before the first write. That is the whole of why the
-    /// same index reports a smaller graph after a save and load round trip than
-    /// it did when it was built.
+    /// Call it after the last ``add()``. ``get_stats()`` gives that memory as
+    /// ``reserved_memory_mb``. A later ``add()`` reserves memory again.
     ///
-    /// **No node, edge or distance is touched.** The buffers are
-    /// reallocated at their current lengths and their contents copied, so the
-    /// topology after the call is the topology before it and every search
-    /// returns the same page with the same scores.
-    ///
-    /// The id store, the per-record metadata and the declared columns shrink
-    /// the same way, at their lengths, so no record, field or value moves
-    /// either. What the call returns is exactly what
-    /// `get_stats()["reserved_memory_mb"]` priced.
-    ///
-    /// **The index stays writable.** Every buffer is a growable vector, so the
-    /// next `add()` reallocates the per node arenas once and then proceeds as
-    /// before. Shrinking an index that is still being written to therefore
-    /// trades one regrowth for the memory, which is why this is never automatic.
-    /// On an index that is finished, or one about to be searched for a long
-    /// time, there is nothing to trade.
-    ///
-    /// Returns the bytes released, which is zero only when the buffers are
-    /// already tight, in which case nothing is reallocated either.
-    ///
-    /// **On an empty index it releases the arenas `expected_size` reserved**,
-    /// so calling it before inserting is not free: every subsequent insertion
-    /// regrows them from nothing. Call it on an index that
-    /// holds its records, not on one about to receive them.
+    /// Returns:
+    ///     int: The number of bytes that it released.
     pub fn shrink_to_fit(&self, py: Python<'_>) -> Result<usize, PyEngineError> {
         self.released(py, "shrink_to_fit()", |inner| Ok(inner.shrink_to_fit()))
     }
 
-    /// Get records by ID(s) with PQ reconstruction support and storage mode awareness
+    /// Return records by ID.
     ///
-    /// **An absent id is dropped by default and raised with `strict=True`.** The
-    /// default is silence: asking for ten ids where the index holds nine
-    /// returns nine records, and changing the return shape would break every
-    /// caller written against it. What the default cannot do is say *which*
-    /// nine, since the result is not aligned with the input. `strict=True`
-    /// raises a `KeyError`, which is the form a caller who cares can act on,
-    /// and it is recommended over the alternative of returning a structure
-    /// carrying the misses: a caller who passes ids it believes are present
-    /// wants the failure, and one who does not can filter with `contains`.
+    /// The records follow the order of the IDs. The index leaves out an ID
+    /// that it does not hold, so match the records to your IDs by ``id``.
     ///
-    /// `return_vector` is served from the raw vector where one exists and from a
-    /// reconstruction of the code where one does not. Under `quantized_only`
-    /// that is every record once training completes, the training records
-    /// included, since the rebuild releases their raw vectors the moment their
-    /// codes are stored. The returned value is then an approximation rather
-    /// than the value supplied. Under `quantized_with_raw` every record keeps
-    /// its raw vector and returns the stored vector exactly, at unit length
-    /// under `cosine`. `get_stats()["raw_vectors_stored"]` is what tells the
-    /// two apart in aggregate.
+    /// Args:
+    ///     input (str or list[str]): The ID of one record, or a list of IDs.
+    ///     return_vector (bool, optional): ``True`` adds the stored vector to
+    ///         each record, as ``vector``. Defaults to ``True``.
+    ///     strict (bool, optional): ``True`` raises ``KeyError`` for an ID
+    ///         that the index does not hold. Defaults to ``False``.
+    ///
+    /// Returns:
+    ///     list[dict]: One ``dict`` for each record, with these keys:
+    ///
+    ///     - ``id`` (str): The ID of the record.
+    ///     - ``metadata`` (dict): The metadata of the record.
+    ///     - ``vector`` (list[float]): The stored vector, with
+    ///       ``return_vector=True``. Under ``"cosine"``, the index stores it
+    ///       at unit length. Once ``is_quantized()`` returns ``True``, it is
+    ///       an approximation, which can have another length, unless the
+    ///       ``storage_mode`` is ``"quantized_with_raw"``.
+    ///
+    /// Raises:
+    ///     KeyError: If ``strict`` is ``True``, and the index does not hold an
+    ///         ID. The message names up to ten of them.
+    ///     TypeError: If an argument has another type.
+    ///
+    /// Example:
+    ///     >>> from zeusdb_vector_database import VectorDatabase
+    ///     >>> vdb = VectorDatabase()
+    ///     >>> index = vdb.create("hnsw", dim=2, space="l2")
+    ///     >>> result = index.add([
+    ///     ...     {"id": "a", "values": [0.5, 1.5], "metadata": {"n": 1}},
+    ///     ...     {"id": "b", "values": [2.5, 3.5], "metadata": {"n": 2}},
+    ///     ... ])
+    ///     >>> index.get_records("a")
+    ///     [{'id': 'a', 'metadata': {'n': 1}, 'vector': [0.5, 1.5]}]
+    ///     >>> index.get_records(["b", "z"], return_vector=False)
+    ///     [{'id': 'b', 'metadata': {'n': 2}}]
     #[pyo3(signature = (input, return_vector = true, strict = false))]
     pub fn get_records(
         &self,
@@ -1704,7 +1822,7 @@ impl HNSWIndex {
         self.held("get_records()", |inner| {
             let ids: Vec<String> = if let Ok(id_str) = input.extract::<String>() {
                 vec![id_str]
-            } else if let Ok(id_list) = input.extract::<Vec<String>>() {
+            } else if let Ok(Items(id_list)) = input.extract::<Items<String>>() {
                 id_list
             } else {
                 return Err(PyErr::new::<pyo3::exceptions::PyTypeError, _>(
@@ -1713,7 +1831,7 @@ impl HNSWIndex {
                 .into());
             };
 
-            let records = py.detach(|| inner.records(ids, return_vector, strict))?;
+            let records = release(py, || inner.records(ids, return_vector, strict))?;
 
             let mut output = Vec::with_capacity(records.len());
             for record in records {
@@ -1730,66 +1848,71 @@ impl HNSWIndex {
         })
     }
 
-    /// Get index statistics, storage mode information included
+    /// Return statistics of the index, such as its memory.
     ///
-    /// The figures, and why `total_memory_mb` is not the resident set, are on
-    /// `Collection::stats`. The keys come in code point order. The walk runs
-    /// with the interpreter lock released.
+    /// For the keys, see
+    /// https://docs.zeusdb.com/en/latest/vector_database/utilities.html.
+    ///
+    /// Returns:
+    ///     dict[str, str]: The value of each key, as a ``str``. Convert a
+    ///     number with ``int()`` or ``float()``.
+    ///
+    /// Example:
+    ///     >>> from zeusdb_vector_database import VectorDatabase
+    ///     >>> vdb = VectorDatabase()
+    ///     >>> index = vdb.create("hnsw", dim=2)
+    ///     >>> result = index.add({"id": "a", "values": [0.1, 0.2]})
+    ///     >>> stats = index.get_stats()
+    ///     >>> stats["total_vectors"], stats["stranded_graph_nodes"]
+    ///     ('1', '0')
     pub fn get_stats(&self, py: Python<'_>) -> Result<BTreeMap<String, String>, PyEngineError> {
         self.released(py, "get_stats()", |inner| Ok(inner.stats()))
     }
 
-    /// One page of records, as (id, metadata), in the order they were added.
+    /// List the records of the index, one page at a time.
     ///
-    /// Enumerates the id store, which holds every live record.
+    /// A page follows the order in which you added the records. A record that
+    /// ``add()`` replaces moves to the end, so read every page before you
+    /// replace records.
     ///
-    /// # The order, which is what makes `offset` mean anything
+    /// Args:
+    ///     number (int, optional): The most records to return, 0 or more.
+    ///         Defaults to ``10``.
+    ///     offset (int, optional): The number of records to skip, 0 or more.
+    ///         Each removal moves the later records forward, so use ``after``
+    ///         where you remove records between two pages. Defaults to ``0``.
+    ///     after (str, optional): The ID that the page starts after, which
+    ///         the index must still hold. Pass the last ID of a page to read
+    ///         the next one. Defaults to ``None``, which starts at
+    ///         ``offset``.
     ///
-    /// **Ascending internal id, which is arrival order.** A `HashMap` iterates
-    /// in an order its hasher reseeds in every process, and an offset over an
-    /// order like that is not a page: it can return a record twice and miss
-    /// another entirely, which is worse than having no paging at all. The scan
-    /// path meets the same problem, where two equally distant records come
-    /// back in hasher order, and pins a tie break for it.
+    /// Returns:
+    ///     list[tuple[str, dict]]: The ID and the metadata of each record.
+    ///     The list is empty after the last record.
     ///
-    /// Arrival order rather than the external id's own order, for two reasons.
-    /// A record added while a caller is paging appends at the end, so it cannot
-    /// push a record the caller has not reached yet across a page boundary,
-    /// which sorting by external id would do for any id that sorts low. And it
-    /// is the order `compact` already rebuilds in, for the same reason: a
-    /// property of the data rather than of where a hasher put a key. Internal
-    /// ids are unique among the records an index holds, so the order is
-    /// total, and they survive a save and load, so it is the same order in
-    /// the next process. `clear()` starts them again from 1.
+    /// Raises:
+    ///     KeyError: If the index does not hold ``after``.
+    ///     OverflowError: If an integer argument does not fit in 64 bits.
+    ///     TypeError: If an argument has another type.
+    ///     ValueError: If ``number`` or ``offset`` is negative, or you pass
+    ///         ``after`` with an ``offset`` other than 0.
     ///
-    /// # Paging by cursor rather than by count
-    ///
-    /// **`offset` shifts under deletion and `after` does not.** Removing a
-    /// record ahead of an offset moves everything behind it up by one, so the
-    /// next page skips a record, and no ordering fixes that: it is what paging
-    /// by a count means. `after` names the last record the caller saw, and the
-    /// next page is every record whose internal id is above that one's, so a
-    /// deletion anywhere ahead of the cursor changes nothing about where the
-    /// page starts.
-    ///
-    /// It is cheap because internal ids are what the order already rests on.
-    /// They are unique, never reissued before a `clear()`, and survive
-    /// `compact`, `rebuild` and a save and load, so a cursor taken in one
-    /// process is a cursor in the next.
-    ///
-    /// The one case it cannot absorb is the cursor record itself being removed,
-    /// since its internal id goes with it. That raises, naming the id, rather
-    /// than silently returning a page from somewhere else.
-    ///
-    /// `offset` stays as a convenience and the two are not combined: passing
-    /// `after` with an `offset` other than 0 raises, because a caller mixing
-    /// them has two ideas about where the page starts.
-    ///
-    /// An offset at or past the record count returns an empty list rather than
-    /// raising, and `number` of zero returns an empty list. Neither is an error.
-    /// `number` and `offset` are Python integers, and a negative one raises
-    /// `ValueError` naming it. Each record's metadata keys come in code point
-    /// order.
+    /// Example:
+    ///     >>> from zeusdb_vector_database import VectorDatabase
+    ///     >>> vdb = VectorDatabase()
+    ///     >>> index = vdb.create("hnsw", dim=2)
+    ///     >>> result = index.add([
+    ///     ...     {"id": "a", "values": [0.1, 0.9], "metadata": {"n": 1}},
+    ///     ...     {"id": "b", "values": [0.2, 0.8], "metadata": {"n": 2}},
+    ///     ...     {"id": "c", "values": [0.3, 0.7], "metadata": {"n": 3}},
+    ///     ... ])
+    ///     >>> index.list(number=2)
+    ///     [('a', {'n': 1}), ('b', {'n': 2})]
+    ///     >>> index.list(number=2, after="b")
+    ///     [('c', {'n': 3})]
+    // The order is that of the internal IDs, which the index issues in
+    // ascending order, and which `compact()`, `rebuild()`, a save, and a load
+    // keep. A removal leaves the place that `after` names where it is.
     #[pyo3(signature = (number=10, offset=0, after=None))]
     pub fn list(
         &self,
@@ -1801,7 +1924,7 @@ impl HNSWIndex {
         self.held("list()", |inner| {
             let number = count(number, "number")?;
             let offset = count(offset, "offset")?;
-            let page = py.detach(|| inner.list(number, offset, after.as_deref()))?;
+            let page = release(py, || inner.list(number, offset, after.as_deref()))?;
 
             let mut results = Vec::with_capacity(page.len());
             for (id, metadata) in page {
@@ -1811,11 +1934,26 @@ impl HNSWIndex {
         })
     }
 
-    /// Check whether a record with this id is in the index
+    /// Return whether the index holds a record.
     ///
-    /// Reads the id store, which is the record set. Every insertion path writes it,
-    /// `remove_point_internal` keys its removal on it, `add(overwrite=True)`
-    /// keys its collision test on it, and `compact` rebuilds the graph from it.
+    /// ``id in index`` gives the same answer.
+    ///
+    /// Args:
+    ///     id (str): The ID of the record.
+    ///
+    /// Returns:
+    ///     bool: ``True``, or ``False`` if the index does not hold the ID.
+    ///
+    /// Raises:
+    ///     TypeError: If ``id`` is not a ``str``.
+    ///
+    /// Example:
+    ///     >>> from zeusdb_vector_database import VectorDatabase
+    ///     >>> vdb = VectorDatabase()
+    ///     >>> index = vdb.create("hnsw", dim=2)
+    ///     >>> result = index.add({"id": "a", "values": [0.1, 0.2]})
+    ///     >>> index.contains("a"), index.contains("b")
+    ///     (True, False)
     pub fn contains(&self, py: Python<'_>, id: String) -> Result<bool, PyEngineError> {
         self.cheap(
             py,
@@ -1825,12 +1963,33 @@ impl HNSWIndex {
         )
     }
 
-    /// Add index-level metadata, merging the pairs into what is held.
+    /// Add metadata to the index itself, such as its embedding model.
     ///
-    /// The engine takes its mutation guard for this, as it does for every
-    /// other change a save records, so the interpreter lock is released
-    /// around the call: a caller waiting for another writer waits without
-    /// it, as `add` and `clear` arrange.
+    /// A value replaces the one that the index holds under the same key, and
+    /// the other keys stay. ``save()`` writes the metadata with the index. For
+    /// the metadata of a record, call ``update_metadata()``.
+    ///
+    /// Args:
+    ///     metadata (dict[str, str]): The keys to add, with their values.
+    ///
+    /// Raises:
+    ///     RuntimeError: If ``load()`` opened the index read-only, or the disk
+    ///         refuses a write to the journal. The index stays as it was. If
+    ///         the directory is read-only for the process, save the index into
+    ///         another one, and load that. After a refused write, call
+    ///         ``checkpoint()``, and make the call again.
+    ///     TypeError: If ``metadata`` is not a ``dict`` with ``str`` keys and
+    ///         values.
+    ///     ValueError: If ``metadata`` takes more than 65 MiB in the journal,
+    ///         so reduce it.
+    ///
+    /// Example:
+    ///     >>> from zeusdb_vector_database import VectorDatabase
+    ///     >>> vdb = VectorDatabase()
+    ///     >>> index = vdb.create("hnsw", dim=2)
+    ///     >>> index.add_metadata({"owner": "search team"})
+    ///     >>> index.get_metadata("owner")
+    ///     'search team'
     pub fn add_metadata(
         &self,
         py: Python<'_>,
@@ -1839,7 +1998,25 @@ impl HNSWIndex {
         self.released(py, "add_metadata()", |inner| inner.add_metadata(metadata))
     }
 
-    /// Get index-level metadata value
+    /// Return one value from the metadata of the index.
+    ///
+    /// Args:
+    ///     key (str): A key that ``add_metadata()`` took.
+    ///
+    /// Returns:
+    ///     str or None: The value, or ``None`` if the index does not hold the
+    ///     key.
+    ///
+    /// Raises:
+    ///     TypeError: If ``key`` is not a ``str``.
+    ///
+    /// Example:
+    ///     >>> from zeusdb_vector_database import VectorDatabase
+    ///     >>> vdb = VectorDatabase()
+    ///     >>> index = vdb.create("hnsw", dim=2)
+    ///     >>> index.add_metadata({"owner": "search team"})
+    ///     >>> index.get_metadata("owner"), index.get_metadata("model")
+    ///     ('search team', None)
     pub fn get_metadata(
         &self,
         py: Python<'_>,
@@ -1853,7 +2030,18 @@ impl HNSWIndex {
         )
     }
 
-    /// Get all index-level metadata, the keys in code point order
+    /// Return the metadata of the index, which ``add_metadata()`` stores.
+    ///
+    /// Returns:
+    ///     dict[str, str]: Each key with its value, sorted by key.
+    ///
+    /// Example:
+    ///     >>> from zeusdb_vector_database import VectorDatabase
+    ///     >>> vdb = VectorDatabase()
+    ///     >>> index = vdb.create("hnsw", dim=2)
+    ///     >>> index.add_metadata({"owner": "search team", "model": "small"})
+    ///     >>> index.get_all_metadata()
+    ///     {'model': 'small', 'owner': 'search team'}
     pub fn get_all_metadata(
         &self,
         py: Python<'_>,
@@ -1866,16 +2054,40 @@ impl HNSWIndex {
         )
     }
 
-    /// Get a human-readable info string
+    /// Return a line that describes the index.
     ///
-    /// `vectors=` is the live record count in every storage mode. See
-    /// `Collection::info`.
+    /// Returns:
+    ///     str: The settings of the index, the number of its records, its
+    ///     quantization, and the policy of its journal if it has one. To use
+    ///     one of them in your code, read a property of the index, or
+    ///     ``get_stats()``.
     pub fn info(&self, py: Python<'_>) -> Result<String, PyEngineError> {
         self.cheap(py, "info()", Collection::try_info, Collection::info)
     }
 
-    /// Remove vector by ID
-    /// This code delegates to remove_point_internal() which handles all the complex logic
+    /// Remove one record.
+    ///
+    /// Args:
+    ///     id (str): The ID of the record.
+    ///
+    /// Returns:
+    ///     bool: ``True``, or ``False`` if the index does not hold the ID.
+    ///
+    /// Raises:
+    ///     RuntimeError: If ``load()`` opened the index read-only, or the disk
+    ///         refuses a write to the journal. The index stays as it was. If
+    ///         the directory is read-only for the process, save the index into
+    ///         another one, and load that. After a refused write, call
+    ///         ``checkpoint()``, and make the call again.
+    ///     TypeError: If ``id`` is not a ``str``.
+    ///
+    /// Example:
+    ///     >>> from zeusdb_vector_database import VectorDatabase
+    ///     >>> vdb = VectorDatabase()
+    ///     >>> index = vdb.create("hnsw", dim=2)
+    ///     >>> result = index.add({"id": "a", "values": [0.1, 0.2]})
+    ///     >>> index.remove_point("a"), index.remove_point("a")
+    ///     (True, False)
     pub fn remove_point(&self, py: Python<'_>, id: String) -> Result<bool, PyEngineError> {
         // `id` arrives already converted, and the removal is entirely Rust. The
         // removal itself is short, but the wait for the mutation guard is not,
@@ -1884,64 +2096,91 @@ impl HNSWIndex {
         self.released(py, "remove_point()", |inner| inner.remove_point(id))
     }
 
-    /// Remove a batch of records, taking the mutation lock once.
+    /// Remove several records in one step.
     ///
-    /// **Returns the ids that were not in the index**, in the order they were
-    /// given, so an empty list means every id was removed. That is what the
-    /// caller needs and a count is not: it names the ids that failed.
+    /// A search that runs at the same time sees all of them or none of them.
+    /// After many removals, call ``compact()`` to reclaim their memory.
     ///
-    /// A repeated id is removed on its first occurrence and skipped afterwards,
-    /// so it is never reported missing. The caller asked for the record to be
-    /// gone and it is.
+    /// Args:
+    ///     ids (list[str]): The IDs of the records.
     ///
-    /// An empty list of ids removes nothing and returns an empty list. Every id
-    /// being absent returns all of them, which is not an error: removing a
-    /// record that is not there is the state the caller asked for.
+    /// Returns:
+    ///     list[str]: The IDs that the index does not hold, each one once, in
+    ///     the order of ``ids``.
     ///
-    /// What it saves against a loop of `remove_point` calls is the locking. One
-    /// acquisition of the mutation guard and one of each of the five storage
-    /// guards for the whole batch, rather than one of each per id. It also
-    /// makes the batch atomic against every search, where such a loop lets a
-    /// search land between any two removals.
+    /// Raises:
+    ///     RuntimeError: If ``load()`` opened the index read-only, or the disk
+    ///         refuses a write to the journal. The index stays as it was. If
+    ///         the directory is read-only for the process, save the index into
+    ///         another one, and load that. After a refused write, call
+    ///         ``checkpoint()``, and make the call again.
+    ///     TypeError: If ``ids`` is not a list of ``str``. For one ID, call
+    ///         ``remove_point()``.
+    ///     ValueError: If the IDs of the records take more than 65 MiB in the
+    ///         journal, so remove them in several calls.
     ///
-    /// Stranded graph nodes are left exactly as `remove_point` leaves them, one
-    /// per record removed. Search already excludes them. `compact()` reclaims
-    /// them and this does not call it, because compaction costs a full rebuild
-    /// and the caller is the one who knows whether the debris is worth it.
+    /// Example:
+    ///     >>> from zeusdb_vector_database import VectorDatabase
+    ///     >>> vdb = VectorDatabase()
+    ///     >>> index = vdb.create("hnsw", dim=2)
+    ///     >>> result = index.add([
+    ///     ...     {"id": "a", "values": [0.1, 0.9]},
+    ///     ...     {"id": "b", "values": [0.2, 0.8]},
+    ///     ... ])
+    ///     >>> index.remove_points(["a", "z"]), len(index)
+    ///     (['z'], 1)
     pub fn remove_points(
         &self,
         py: Python<'_>,
-        ids: Vec<String>,
+        ids: Items<String>,
     ) -> Result<Vec<String>, PyEngineError> {
-        self.released(py, "remove_points()", |inner| inner.remove_points(&ids))
+        self.released(py, "remove_points()", |inner| inner.remove_points(&ids.0))
     }
 
-    /// Remove records by id or by filter, and report how many went.
+    /// Remove records by ID or by filter.
     ///
-    /// An alias. `delete(ids=...)` is `remove_points`, `delete(where=...)` is
-    /// `remove_where`, and both of those stay. It exists because `delete` is
-    /// the ordinary name for the operation, and `remove_point` and
-    /// `remove_points` differ by one character.
+    /// Pass either ``ids`` or ``where``. To remove every record, call
+    /// ``clear()``. After many removals, call ``compact()`` to reclaim their
+    /// memory.
     ///
-    /// **Both arguments is an error.** Two selections do not compose into one
-    /// without a rule, and either rule is a guess. The union deletes records
-    /// the filter did not choose and the intersection deletes fewer records
-    /// than the ids name, so neither is what a caller writing both meant.
+    /// Args:
+    ///     ids (str or list[str], optional): The ID of one record, or a list
+    ///         of IDs. Defaults to ``None``, for a call with ``where``.
+    ///     where (dict, optional): Removes the records whose metadata matches
+    ///         it, as the ``filter`` of ``search()``. Defaults to ``None``,
+    ///         for a call with ``ids``.
     ///
-    /// **Neither argument is an error.** A `delete()` that deleted everything
-    /// is the hazard `remove_where({})` already refuses, arrived at by leaving
-    /// two optional arguments unset rather than by passing an empty mapping,
-    /// which is easier to do by accident and not harder.
+    /// Returns:
+    ///     int: The number of records removed.
     ///
-    /// **Returns the number of records removed**, in both cases, so the return
-    /// type does not depend on which argument was given. `remove_points`
-    /// returns the ids it could not find, which is more than a count and is
-    /// what a caller needing that detail should call. A repeated id
-    /// counts once, because one record was removed.
+    /// Raises:
+    ///     RuntimeError: If ``load()`` opened the index read-only, or the disk
+    ///         refuses a write to the journal. The index stays as it was. If
+    ///         the directory is read-only for the process, save the index into
+    ///         another one, and load that. After a refused write, call
+    ///         ``checkpoint()``, and make the call again.
+    ///     TypeError: If an argument has another type, or ``where`` holds a
+    ///         value of a type that metadata does not take, such as a
+    ///         ``datetime``.
+    ///     ValueError: If you pass both arguments or neither, or ``where`` is
+    ///         empty, holds an unknown operator, or holds a value that its
+    ///         operator does not take. Also if the IDs of the records take
+    ///         more than 65 MiB in the journal, so remove them in several
+    ///         calls.
     ///
-    /// `ids` takes a single string or a list of strings, matching
-    /// `get_records`. An empty list removes nothing and returns zero, which is
-    /// not an error: it is a delete of nothing, not a delete of everything.
+    /// Example:
+    ///     >>> from zeusdb_vector_database import VectorDatabase
+    ///     >>> vdb = VectorDatabase()
+    ///     >>> index = vdb.create("hnsw", dim=2)
+    ///     >>> result = index.add([
+    ///     ...     {"id": "a", "values": [0.1, 0.9], "metadata": {"n": 1}},
+    ///     ...     {"id": "b", "values": [0.2, 0.8], "metadata": {"n": 2}},
+    ///     ...     {"id": "c", "values": [0.3, 0.7], "metadata": {"n": 3}},
+    ///     ... ])
+    ///     >>> index.delete(ids=["a", "z"])
+    ///     1
+    ///     >>> index.delete(where={"n": {"gte": 2}})
+    ///     2
     #[pyo3(signature = (ids=None, r#where=None))]
     pub fn delete(
         &self,
@@ -1955,7 +2194,7 @@ impl HNSWIndex {
             (Some(ids), None) => {
                 let requested: Vec<String> = if let Ok(single) = ids.extract::<String>() {
                     vec![single]
-                } else if let Ok(many) = ids.extract::<Vec<String>>() {
+                } else if let Ok(Items(many)) = ids.extract::<Items<String>>() {
                     many
                 } else {
                     return Err(PyErr::new::<pyo3::exceptions::PyTypeError, _>(
@@ -1964,100 +2203,113 @@ impl HNSWIndex {
                     .into());
                 };
 
-                Ok(py.detach(|| inner.delete_ids(&requested))?)
+                Ok(release(py, || inner.delete_ids(&requested))?)
             }
-            (None, Some(filter)) => self.remove_where(py, filter),
+            (None, Some(filter)) => Self::remove_matching(py, inner, filter),
         })
     }
 
-    /// Remove every record whose metadata matches the filter, and report how
-    /// many were removed.
+    /// Remove the records that match a filter.
     ///
-    /// The filter is the language `search` takes, evaluated by the same
-    /// function against the same metadata, so a filter that selects a set here
-    /// selects the same set there. An unknown operator raises `ValueError`
-    /// before any record is examined.
+    /// To remove every record, call ``clear()``. After many removals, call
+    /// ``compact()`` to reclaim their memory.
     ///
-    /// A filter matching nothing removes nothing and returns zero, which is not
-    /// an error. An empty index returns zero.
+    /// Args:
+    ///     filter (dict): Removes the records whose metadata matches it, as in
+    ///         ``search()``.
     ///
-    /// **An empty filter is refused.** Everywhere else in this language an empty
-    /// filter matches every record, and `search(filter={})` searches the whole
-    /// index for exactly that reason. This is the one method where following
-    /// that rule destroys every record, and an empty mapping reaches it far more
-    /// often from a caller that built its filter and got nothing than from a
-    /// caller that meant it. Consistency is worth less here than the failure it
-    /// would permit, because a search is repeatable and this is not. A caller
-    /// who does mean it names the records, through `remove_points`.
+    /// Returns:
+    ///     int: The number of records removed.
     ///
-    /// Stranded graph nodes are left behind, one per record removed, exactly as
-    /// `remove_point` leaves them. This does not call `compact()` either; see
-    /// `remove_points`.
+    /// Raises:
+    ///     RuntimeError: If ``load()`` opened the index read-only, or the disk
+    ///         refuses a write to the journal. The index stays as it was. If
+    ///         the directory is read-only for the process, save the index into
+    ///         another one, and load that. After a refused write, call
+    ///         ``checkpoint()``, and make the call again.
+    ///     TypeError: If ``filter`` is not a ``dict``, or holds a value of a
+    ///         type that metadata does not take, such as a ``datetime``.
+    ///     ValueError: If ``filter`` is empty, holds an unknown operator, or
+    ///         holds a value that its operator does not take. Also if the IDs
+    ///         of the records take more than 65 MiB in the journal, so remove
+    ///         them in several calls.
+    ///
+    /// Example:
+    ///     >>> from zeusdb_vector_database import VectorDatabase
+    ///     >>> vdb = VectorDatabase()
+    ///     >>> index = vdb.create("hnsw", dim=2)
+    ///     >>> result = index.add([
+    ///     ...     {"id": "a", "values": [0.1, 0.9], "metadata": {"n": 1}},
+    ///     ...     {"id": "b", "values": [0.2, 0.8], "metadata": {"n": 2}},
+    ///     ... ])
+    ///     >>> index.remove_where({"n": 1}), len(index)
+    ///     (1, 1)
     pub fn remove_where(
         &self,
         py: Python<'_>,
         filter: &Bound<PyDict>,
     ) -> Result<usize, PyEngineError> {
         self.held("remove_where()", |inner| {
-            let conditions = compile_filter(&python_dict_to_value_map(filter)?)?;
-            Ok(py.detach(|| inner.remove_where(&conditions))?)
+            Self::remove_matching(py, inner, filter)
         })
     }
 
-    /// Empty the index, keeping its configuration, and report how many
-    /// records went.
+    /// Remove every record, and keep the index.
     ///
-    /// **A fresh graph and empty maps, not `remove_points` over every id.**
-    /// Removing every record one at a time is linear in
-    /// the record count and leaves one stranded graph node per record, so an
-    /// index of a million records would spend a long time producing a graph
-    /// holding a million dead nodes and no live ones, which `compact()` would
-    /// then have to walk again. Replacing the graph reclaims all of it at once
-    /// and leaves `get_stats()["stranded_graph_nodes"]` at zero, which is what
-    /// an empty index should report.
+    /// The index keeps its settings, the metadata from ``add_metadata()``, and
+    /// its quantization training. The IDs that it generates go on from the
+    /// last one.
     ///
-    /// What it keeps is the index: `dim`, `space`, `m`, `ef_construction`,
-    /// `expected_size`, `indexed_fields`, the sparse space's declaration, the
-    /// index-level metadata `add_metadata` wrote, and the
-    /// quantization configuration including a fitted codebook. **Training is
-    /// not undone.** A codebook is fitted from data that is now gone and cannot
-    /// be refitted from an empty index, so a trained quantized index stays
-    /// trained and its replacement graph is a quantized graph. An untrained one
-    /// returns to collecting, since the records it had collected are gone.
+    /// Returns:
+    ///     int: The number of records removed.
     ///
-    /// The internal id counter restarts, because nothing is left for a reissued
-    /// id to collide with and restarting keeps the internal ids in step with
-    /// the fresh graph's node indices, which is the invariant `list()`'s
-    /// ordering and `compact()` both rest on.
-    ///
-    /// Clearing an index that is already empty is not an error and returns
-    /// zero. It still replaces the graph, so it also returns the arena.
+    /// Raises:
+    ///     RuntimeError: If ``load()`` opened the index read-only, or the disk
+    ///         refuses a write to the journal. The index stays as it was. If
+    ///         the directory is read-only for the process, save the index into
+    ///         another one, and load that. After a refused write, call
+    ///         ``checkpoint()``, and make the call again.
     pub fn clear(&self, py: Python<'_>) -> Result<usize, PyEngineError> {
         self.released(py, "clear()", |inner| inner.clear())
     }
 
-    /// Replace one record's metadata without resupplying its vector.
+    /// Replace the metadata of a record, and keep its vector.
     ///
-    /// **Wholesale, not a merge.** The supplied dict becomes the record's
-    /// metadata and any key not in it is gone. That is what `add(overwrite=True)`
-    /// already does, since it removes the record outright before inserting the
-    /// replacement, so the two ways of re-tagging a record agree.
+    /// To change one key, pass the other keys again beside it.
     ///
-    /// Returns `false` for an id the index does not hold, and writes nothing in
-    /// that case. `true` when the metadata was replaced. Passing an empty
-    /// dict clears the record's metadata, which is a write and returns
-    /// `true`.
+    /// Args:
+    ///     id (str): The ID of the record.
+    ///     metadata (dict): The new metadata, with ``str`` keys. For the
+    ///         values that it takes, see
+    ///         https://docs.zeusdb.com/en/latest/vector_database/metadata_filtering.html.
     ///
-    /// No graph work, no vector work, no id allocation, no training. The
-    /// record keeps its internal id, its graph node, its stored vector and its
-    /// quantized codes.
+    /// Returns:
+    ///     bool: ``True``, or ``False`` if the index does not hold the ID.
     ///
-    /// That is the reason it exists. Re-tagging a document by reading it back
-    /// with `get_records` and adding it again with `overwrite=True` strands a
-    /// graph node and re-runs the insertion, and under `quantized_only`
-    /// `get_records` returns a reconstruction rather than the vector supplied,
-    /// so the round trip replaces the record's vector with an approximation
-    /// of itself. None of that happens here.
+    /// Raises:
+    ///     RuntimeError: If ``load()`` opened the index read-only, or the disk
+    ///         refuses a write to the journal. The index stays as it was. If
+    ///         the directory is read-only for the process, save the index into
+    ///         another one, and load that. After a refused write, call
+    ///         ``checkpoint()``, and make the call again.
+    ///     TypeError: If an argument has another type, or ``metadata`` holds a
+    ///         value of a type that metadata does not take, such as a
+    ///         ``datetime``.
+    ///     ValueError: If ``metadata`` holds a number out of range, such as
+    ///         NaN or an ``int`` above 2^63 - 1. Also if it takes more than
+    ///         65 MiB in the journal, so reduce it.
+    ///
+    /// Example:
+    ///     >>> from zeusdb_vector_database import VectorDatabase
+    ///     >>> vdb = VectorDatabase()
+    ///     >>> index = vdb.create("hnsw", dim=2)
+    ///     >>> result = index.add(
+    ///     ...     {"id": "a", "values": [0.1, 0.2], "metadata": {"n": 1}}
+    ///     ... )
+    ///     >>> index.update_metadata("a", {"n": 1, "status": "reviewed"})
+    ///     True
+    ///     >>> index.get_records("a", return_vector=False)
+    ///     [{'id': 'a', 'metadata': {'n': 1, 'status': 'reviewed'}}]
     pub fn update_metadata(
         &self,
         py: Python<'_>,
@@ -2066,51 +2318,59 @@ impl HNSWIndex {
     ) -> Result<bool, PyEngineError> {
         self.held("update_metadata()", |inner| {
             let fields = python_dict_to_value_map(metadata)?;
-            Ok(py.detach(|| inner.update_metadata(&id, fields))?)
+            Ok(release(py, || inner.update_metadata(&id, fields))?)
         })
     }
 
-    /// Rebuild the graph in place at a new `m`, `ef_construction` or `expected_size`.
+    /// Rebuild the graph with other settings.
     ///
-    /// **`m` is the one creation parameter nothing else can correct.** It is
-    /// chosen from `expected_size` at `create()` and fixed there, so an index
-    /// declared for 10,000 records and given a million runs at a degree meant
-    /// for the smaller one, and no search width recovers the recall that costs.
-    /// `dim` and `space` cannot be wrong that way, since an index at the wrong
-    /// width or the wrong metric rejects or misranks its records outright, and
-    /// `ef_construction` describes work already done.
+    /// Pass one setting or more. The index keeps every record. A new
+    /// ``expected_size`` leaves ``m`` as it is, so pass both for an index that
+    /// outgrew its ``expected_size``.
     ///
-    /// At least one of the three has to be given.
+    /// Call it with memory free for a second copy of the graph and its
+    /// vectors. Searches run while ``rebuild()`` works, and changes wait until
+    /// it returns.
     ///
-    /// `expected_size` moves with `m` because the two are related. It selects
-    /// the default `m`, it sizes the replacement graph's reservation, and it is
-    /// what the overgrowth warning compares against, so a caller correcting one
-    /// usually wants the other. Passing it also re-arms that warning.
+    /// Args:
+    ///     m (int, optional): Sets how many links each record keeps in the
+    ///         graph, from 2 to 256. Defaults to ``None``, which keeps the
+    ///         present value.
+    ///     expected_size (int, optional): The number of records that you plan
+    ///         to add, with those that the index holds, from 1 to 100,000,000.
+    ///         The index accepts more. Defaults to ``None``, which keeps the
+    ///         present value.
+    ///     ef_construction (int, optional): The number of candidates that the
+    ///         index weighs to link a new record, from 1 to 4,096. Keep it
+    ///         above twice ``m``. Defaults to ``None``, which keeps the
+    ///         present value.
     ///
-    /// `ef_construction` moves with them because **the warning below names it as
-    /// one of two remedies and a caller has to be able to take either.** Raising
-    /// `m` to half of `ef_construction` or past it draws the warning, and the
-    /// message says to raise `ef_construction` or lower `m`.
+    /// Returns:
+    ///     int: The number of records.
     ///
-    /// **Every record survives unchanged.** Each record is re-inserted under
-    /// the internal id it already holds, so the record any given id resolves to
-    /// is the same before and after. A quantized index is rebuilt from its
-    /// stored codes rather than re-encoded, so the codebook is not retrained and
-    /// no record's code changes; a `quantized_with_raw` index carries its raw
-    /// store over node by node.
+    /// Raises:
+    ///     OverflowError: If an integer argument does not fit in 64 bits.
+    ///     RuntimeError: If ``load()`` opened the index read-only, or the disk
+    ///         refuses a write to the journal. The index stays as it was. If
+    ///         the directory is read-only for the process, save the index into
+    ///         another one, and load that. After a refused write, call
+    ///         ``checkpoint()``, and make the call again.
+    ///     TypeError: If an argument has another type.
+    ///     ValueError: If you pass no setting, or one outside its range.
     ///
-    /// The three are held to the rules `create()` applies, on the same five
-    /// values, and an invalid one raises the message `create()` raises for it.
-    /// The `ef_construction` against `2 * m` pair is checked too, and warns where
-    /// the pair puts the neighbour selection heuristic out of reach.
+    /// Warns:
+    ///     UserWarning: If ``ef_construction`` is at or below twice ``m``.
+    ///         Raise ``ef_construction``, or lower ``m``.
     ///
-    /// Returns the node count of the graph it built, which equals the live
-    /// record count.
-    ///
-    /// **The cost is a full rebuild by insertion**, the same cost as
-    /// `compact()`, proportional to the live record count. The replacement is
-    /// built in full before the old graph is dropped, so peak memory holds both
-    /// and a failure part way through leaves the index exactly as it was.
+    /// Example:
+    ///     >>> from zeusdb_vector_database import VectorDatabase
+    ///     >>> vdb = VectorDatabase()
+    ///     >>> index = vdb.create("hnsw", dim=2)
+    ///     >>> result = index.add({"id": "a", "values": [0.1, 0.2]})
+    ///     >>> index.rebuild(m=32, expected_size=50000)
+    ///     1
+    ///     >>> index.m, index.expected_size, index.ef_construction
+    ///     (32, 50000, 200)
     #[pyo3(signature = (m=None, expected_size=None, ef_construction=None))]
     pub fn rebuild(
         &self,
@@ -2130,54 +2390,95 @@ impl HNSWIndex {
             // `ef_construction` as well as `m`, so a caller told to raise one or
             // lower the other can do either.
             construct::warn_if_selection_disabled(py, plan.m, plan.ef_construction)?;
-            Ok(py.detach(|| inner.rebuild(plan))?)
+            Ok(release(py, || inner.rebuild(plan))?)
         })
     }
 
-    /// Rebuild the graph in memory and reclaim the nodes removal and overwrite strand.
+    /// Reclaim the memory of removed and replaced records.
     ///
-    /// `remove_point` clears a record from every storage map but cannot delete its
-    /// graph node, and `add(overwrite=True)` is a removal followed by an insertion,
-    /// so both leave behind a node that still holds a copy of the vector and both
-    /// directions of adjacency while resolving to no record. Search already excludes
-    /// those nodes, so this is a resource operation and not a correctness one. What it
-    /// reclaims is their memory, their edge slots in live neighbour lists, and the
-    /// traversal steps they cost.
+    /// A removed or replaced record leaves a node in the graph, which
+    /// ``get_stats()`` counts in ``stranded_graph_nodes``. ``compact()``
+    /// builds the graph again without those nodes, and drops the postings of
+    /// those records from a sparse space.
     ///
-    /// Returns the number of nodes reclaimed. Zero means the graph held no stranded
-    /// nodes, in which case the graph is not rebuilt. A sparse space, where the
-    /// index declares one, is compacted first whatever the graph holds, which
-    /// takes back the postings and the stored nonzeros of removed records.
+    /// Call it after many removals or replacements, with memory free for a
+    /// second copy of the graph and its vectors. Searches run while
+    /// ``compact()`` works, and changes wait until it returns.
     ///
-    /// The cost is a full sequential rebuild, proportional to the live record count
-    /// rather than to the amount of debris. Beside the graph, the rebuild gives back
-    /// the text of removed records' ids that the id store still held. Internal ids,
-    /// external ids, metadata, stored vectors, quantized codes, PQ training state
-    /// and the id counter all survive unchanged, so the record any given id
-    /// resolves to is the same before and after.
+    /// Returns:
+    ///     int: The number of nodes that it removed.
     ///
-    /// The replacement graph is built in full before the old one is dropped, so peak
-    /// memory holds both for the duration and a failure part way through leaves
-    /// every record, page and saved file as it was.
-    ///
-    /// This is never automatic. Calling it is a decision a deployment can schedule.
-    ///
-    /// The rebuild runs with the interpreter lock released.
+    /// Raises:
+    ///     RuntimeError: If ``load()`` opened the index read-only, or the disk
+    ///         refuses a write to the journal. The index stays as it was. If
+    ///         the directory is read-only for the process, save the index into
+    ///         another one, and load that. After a refused write, call
+    ///         ``checkpoint()``, and make the call again.
     pub fn compact(&self, py: Python<'_>) -> Result<usize, PyEngineError> {
         self.released(py, "compact()", |inner| inner.compact())
     }
 
-    /// Get performance characteristics and limitations, the keys in code
-    /// point order
+    /// Return notes on the performance of the index.
+    ///
+    /// The two notes on quantization come with a ``quantization_config``. To
+    /// time searches, call ``benchmark_concurrent_reads()``. For the memory,
+    /// call ``get_stats()``.
+    ///
+    /// Returns:
+    ///     dict: The notes, with these keys:
+    ///
+    ///     - ``search_speedup_expected`` (str): How the rate of searches grows
+    ///       with the number of threads.
+    ///     - ``search_bottleneck`` (str): What limits that rate.
+    ///     - ``insertion_path`` (str): How ``add()`` links the records of a
+    ///       call.
+    ///     - ``benefits`` (str): What helps many searches at once.
+    ///     - ``quantization_compression`` (str): The size of a vector over the
+    ///       size of its code, such as ``"32.0x"``.
+    ///     - ``quantization_accuracy_impact`` (str): What the codes do to
+    ///       recall.
     pub fn get_performance_info(&self) -> Result<BTreeMap<String, String>, PyEngineError> {
         self.held("get_performance_info()", |inner| {
             Ok(inner.performance_info())
         })
     }
 
-    /// Concurrent benchmark for search performance, the keys in code point
-    /// order. `query_count` and `max_threads` are Python integers, and a
-    /// negative one raises `ValueError` naming it.
+    /// Compare searches in one thread with searches in several.
+    ///
+    /// The call times random queries on your own index, first in one thread,
+    /// and then in several.
+    ///
+    /// Args:
+    ///     query_count (int): The number of queries, 1 or more.
+    ///     max_threads (int, optional): The most threads to search with, 1 or
+    ///         more. Defaults to ``None``, which takes every thread that the
+    ///         engine has.
+    ///
+    /// Returns:
+    ///     dict: The times and the rates, with these keys:
+    ///
+    ///     - ``sequential_time`` (float): The seconds in one thread.
+    ///     - ``sequential_qps`` (float): The queries per second in one thread.
+    ///     - ``parallel_time`` (float): The seconds in several threads.
+    ///     - ``parallel_qps`` (float): The queries per second in several
+    ///       threads.
+    ///     - ``speedup`` (float): ``sequential_time`` over ``parallel_time``.
+    ///     - ``threads_used`` (float): The number of threads behind
+    ///       ``parallel_time``.
+    ///
+    /// Raises:
+    ///     OverflowError: If an integer argument does not fit in 64 bits.
+    ///     TypeError: If an argument has another type.
+    ///     ValueError: If an argument is negative.
+    ///
+    /// Example:
+    ///     >>> from zeusdb_vector_database import VectorDatabase
+    ///     >>> vdb = VectorDatabase()
+    ///     >>> index = vdb.create("hnsw", dim=2)
+    ///     >>> result = index.add({"id": "a", "values": [0.1, 0.2]})
+    ///     >>> rates = index.benchmark_concurrent_reads(100, max_threads=4)
+    ///     >>> rates["sequential_qps"] > 0, rates["parallel_qps"] > 0
+    ///     (True, True)
     #[pyo3(signature = (query_count, max_threads=None))]
     pub fn benchmark_concurrent_reads(
         &self,
@@ -2188,7 +2489,9 @@ impl HNSWIndex {
         self.held("benchmark_concurrent_reads()", |inner| {
             let query_count = count(query_count, "query_count")?;
             let max_threads = count_if_given(max_threads, "max_threads")?;
-            Ok(py.detach(|| inner.benchmark_reads(query_count, max_threads))?)
+            Ok(release(py, || {
+                inner.benchmark_reads(query_count, max_threads)
+            })?)
         })
     }
 }

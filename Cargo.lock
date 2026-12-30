@@ -770,7 +770,7 @@ dependencies = [
 
 [[package]]
 name = "zeusdb-vector-core"
-version = "0.15.1"
+version = "0.15.2"
 dependencies = [
  "rand",
  "rand_chacha",
@@ -784,7 +784,7 @@ dependencies = [
 
 [[package]]
 name = "zeusdb-vector-hnsw"
-version = "0.15.1"
+version = "0.15.2"
 dependencies = [
  "rand",
  "rayon",
@@ -798,8 +798,9 @@ dependencies = [
 
 [[package]]
 name = "zeusdb-vector-python"
-version = "0.15.1"
+version = "0.15.2"
 dependencies = [
+ "matchers",
  "numpy",
  "pyo3",
  "serde_json",
@@ -812,7 +813,7 @@ dependencies = [
 
 [[package]]
 name = "zeusdb-vector-sparse"
-version = "0.15.1"
+version = "0.15.2"
 dependencies = [
  "serde",
  "tempfile",
@@ -822,7 +823,7 @@ dependencies = [
 
 [[package]]
 name = "zeusdb-vector-text"
-version = "0.15.1"
+version = "0.15.2"
 dependencies = [
  "serde",
  "zeusdb-vector-core",

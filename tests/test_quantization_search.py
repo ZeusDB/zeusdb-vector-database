@@ -888,38 +888,109 @@ def test_every_creation_warning_names_the_callers_own_line():
     assert fired, "no warning fired, so nothing was checked"
 
 
-def test_the_break_even_counts_both_codes_and_both_tables():
-    """The memory model, checked against its own arithmetic.
+def _memory_warning(**arguments):
+    """The words of the warning that create() gives where a quantized_only
+    index holds more than an unquantized one, or None where it gives none."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        VectorDatabase().create("hnsw", **arguments)
+    words = [str(w.message) for w in caught
+             if "more memory than an unquantized index" in str(w.message)]
+    assert len(words) < 2
+    return words[0] if words else None
 
-    It needs no fitted constant. The fixed bytes are the codebook and the
-    centroid distance table, both exact from dim, subvectors and bits, and the
-    per record saving is the vector less the two codes that replace it.
 
-    It counts the codes and the tables and nothing else, so it names a record
-    count at or below the true one.
-    """
-    vdb = VectorDatabase()
+def _total_memory_mb(dim, records, quantization_config=None, id_bytes=36):
+    """total_memory_mb of an index declared at `records` records that holds
+    them, each under an ID of `id_bytes` bytes."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        index = VectorDatabase().create("hnsw", dim=dim, expected_size=records, m=16,
+                                        ef_construction=33,
+                                        quantization_config=quantization_config)
+    vectors = np.random.default_rng(records).standard_normal((records, dim), dtype=np.float32)
+    assert index.add({"ids": [f"{i:0{id_bytes}d}" for i in range(records)],
+                      "embeddings": vectors}).is_success()
+    assert index.is_quantized() == (quantization_config is not None)
+    return float(index.get_stats()["total_memory_mb"])
 
-    for dim in (64, 128, 256, 768, 1536):
-        subvectors = vdb._default_subvectors(dim)
-        fixed = vdb._fixed_quantization_bytes(dim, subvectors, 8)
-        assert fixed == 256 * dim * 4 + subvectors * (256 * 255 // 2) * 4
 
-        expected = -(-fixed // (dim * 4 - 2 * subvectors))
-        with pytest.warns(UserWarning,
-                          match=rf"starts saving above {expected} records"):
-            vdb.create("hnsw", dim=dim, expected_size=expected - 1,
-                       quantization_config={"type": "pq", "training_size": 1000,
-                                            "storage_mode": "quantized_only"})
+@pytest.mark.parametrize("dim, subvectors, bits, count", [
+    (64, 8, 8, 9711),
+    (128, 8, 8, 3140),
+    (384, 12, 8, 1462),
+    (768, 24, 8, 1407),
+    (1536, 48, 8, 1380),
+    (96, 24, 6, 1242),
+    (256, 64, 7, 3086),
+])
+def test_the_memory_warning_names_the_count_from_which_the_index_holds_less(dim, subvectors, bits,
+                                                                            count):
+    """From the record count that the warning names, an index under
+    quantized_only reports a lower total_memory_mb than the same index without
+    quantization: at that count, and where the table of codes has doubled for
+    the first time past it. Just below that count it does not."""
+    config = {"type": "pq", "subvectors": subvectors, "bits": bits, "training_size": 1000}
+    words = _memory_warning(dim=dim, expected_size=1000, quantization_config=config)
+    assert f"saves memory from {count} records, with IDs of up to 36 bytes. Raise " in words
+    assert _memory_warning(dim=dim, expected_size=count, quantization_config=config) is None
 
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            vdb.create("hnsw", dim=dim, expected_size=expected,
-                       quantization_config={"type": "pq", "training_size": 1000,
-                                            "storage_mode": "quantized_only"})
-        assert not [w for w in caught
-                    if "unquantized index at expected_size" in str(w.message)], (
-            f"dim {dim}: the warning fired at its own break even of {expected}")
+    doubled = 896
+    while doubled < count:
+        doubled *= 2
+    for records in (count, doubled + 1):
+        assert _total_memory_mb(dim, records, config) < _total_memory_mb(dim, records), records
+    # Each record saves its vector less two codes and an ID, so this many
+    # records are worth 0.02MB, twice what the two decimals of the figure show.
+    below = count - 1 - 20_972 // (dim * 4 - 2 * subvectors - 36)
+    assert _total_memory_mb(dim, below, config) >= _total_memory_mb(dim, below)
+
+
+@pytest.mark.parametrize("dim, fixed_mb", [(8, "1.00"), (16, "1.01"), (32, "1.03"), (40, "1.04")])
+def test_the_memory_warning_names_no_count_where_there_is_none(dim, fixed_mb):
+    """At a dim so small that the table of codes costs more than the vectors
+    it replaces, the index holds more each time that table has doubled, so
+    the warning names no record count and says what to use. A scalar quantized
+    index, which it names, holds less than an unquantized one."""
+    config = {"type": "pq", "training_size": 1000}
+    for expected_size in (1000, 10_000):
+        words = _memory_warning(dim=dim, expected_size=expected_size, quantization_config=config)
+        assert words == (
+            f"This quantization configuration will use more memory than an unquantized index at "
+            f"expected_size={expected_size}. It holds {fixed_mb}MB of codebook and "
+            f"centroid distance table whatever the record count, and with subvectors=8 at "
+            f"dim={dim} there is no record count from which it stays smaller. Use a "
+            f"quantization_config of type 'int8', or drop quantization_config.")
+    for records in (1000, 7169):
+        raw = _total_memory_mb(dim, records)
+        assert _total_memory_mb(dim, records, config) > raw, records
+        assert _total_memory_mb(dim, records, {"type": "int8", "training_size": 1000}) < raw
+
+
+def test_the_memory_warning_fires_where_the_declared_size_holds_more():
+    """The table of codes holds 1,792 records and doubles at the next one. The
+    warning reads the declared size against that, so it says that an index
+    will use more memory where the index does, and gives nothing where the
+    index uses less."""
+    config = {"type": "pq", "subvectors": 16, "bits": 4, "training_size": 1000}
+    for records, holds_more in ((1792, False), (1793, True)):
+        quantized, raw = (_total_memory_mb(32, records, held, id_bytes=4)
+                          for held in (config, None))
+        assert (quantized > raw) is holds_more, records
+        words = _memory_warning(dim=32, expected_size=records, quantization_config=config)
+        assert (words is not None) is holds_more, records
+
+
+def test_the_memory_warning_reads_the_room_of_the_graph_at_its_m():
+    """create() asks for the graph's room for every declared record, up to 128
+    MiB, and a graph that outgrows it doubles. At an m of 16 an unquantized
+    graph has room for the 57,344 records declared, and the quantized index
+    holds more. At an m of 256 it outgrows its room and holds more itself, so
+    the warning is not given."""
+    config = {"type": "pq", "subvectors": 64, "training_size": 1000}
+    for m, holds_more in ((16, True), (256, False)):
+        words = _memory_warning(dim=64, expected_size=57_344, m=m, quantization_config=config)
+        assert (words is not None) is holds_more, m
 
 
 # ------------------------------------------------------------

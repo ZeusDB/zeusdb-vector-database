@@ -87,9 +87,9 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 use tracing::{debug, error, instrument, trace, warn};
 use zeusdb_vector_core::{
-    matches_filter, Admit, And, Bitmap, Budget, Candidates, ColumnStore, Error, FieldLookup,
-    Filter, Fusion, Hits, IdStore, IdfScope, MetadataStore, Position, Screen, Selection, SparseRef,
-    VectorIndex,
+    matches_filter, on_threads, Admit, And, Bitmap, Budget, CallSpan, Candidates, ColumnStore,
+    Error, FieldLookup, Filter, Fusion, Hits, IdStore, IdfScope, MetadataStore, Position, Screen,
+    Selection, SparseRef, VectorIndex,
 };
 
 /// The target every record this file emits carries, except the search
@@ -544,9 +544,8 @@ impl Collection {
     /// handed, not of `self.columns`.** Every search path takes the columns read
     /// guard before it reaches here and holds it across the whole search, so
     /// reading the lock again on the same thread is the second acquisition the
-    /// declared lock order forbids: the standard library queues readers behind a
-    /// waiting writer, so it blocks forever the moment a concurrent insert lands
-    /// between the two.
+    /// declared lock order forbids: a reader queues behind a waiting writer, so
+    /// it blocks forever the moment a concurrent insert lands between the two.
     fn warn_undeclared_filter_field(
         &self,
         columns: &ColumnStore,
@@ -969,44 +968,47 @@ impl Collection {
         filter_conditions: Option<&Filter>,
         params: SearchParams,
     ) -> Result<Vec<QueryHits>, Error> {
-        let span = tracing::Span::current();
-        vectors
-            .par_iter()
-            .map(|vector| -> Result<QueryHits, Error> {
-                let _entered = span.clone().entered();
-                let processed_query = self.dense().process_vector_for_space(vector.clone());
+        let span = CallSpan::here();
+        on_threads(|| {
+            vectors
+                .par_iter()
+                .map(|vector| -> Result<QueryHits, Error> {
+                    let _entered = span.enter();
+                    let processed_query = self.dense().process_vector_for_space(vector.clone());
 
-                // Five read guards per worker, in the one documented order
-                // and held across the traversal. Every guard is a read, so
-                // the rule that no path forks to rayon holding a write
-                // guard is untouched. See `search_one`.
-                let ids = self.ids.read().unwrap();
-                let index = self.dense().index.read().unwrap();
-                let code_store = self.dense().pq_codes.read().unwrap();
-                let metadata_store = self.vector_metadata.read().unwrap();
-                let column_store = self.columns.read().unwrap();
-                let vector_store = index.raw_vectors();
+                    // Five read guards per worker, in the one documented order
+                    // and held across the traversal. Every guard is a read, so
+                    // the rule that no path forks to rayon holding a write
+                    // guard is untouched. See `search_one`.
+                    let ids = self.ids.read().unwrap();
+                    let index = self.dense().index.read().unwrap();
+                    let code_store = self.dense().pq_codes.read().unwrap();
+                    let metadata_store = self.vector_metadata.read().unwrap();
+                    let column_store = self.columns.read().unwrap();
+                    let vector_store = index.raw_vectors();
 
-                let plan = self.admit_plan(filter_conditions, &column_store, &ids, &metadata_store);
+                    let plan =
+                        self.admit_plan(filter_conditions, &column_store, &ids, &metadata_store);
 
-                // The same over-fetch the other two search paths apply.
-                let fetch_k = params.fetch_k(ids.len());
-                let budget = Self::dense_budget(&params);
+                    // The same over-fetch the other two search paths apply.
+                    let fetch_k = params.fetch_k(ids.len());
+                    let budget = Self::dense_budget(&params);
 
-                let hits =
-                    plan.run(|admit| index.search(&processed_query, fetch_k, admit, &budget))?;
-                let candidates = Scored::resolve(hits, &ids).cut(fetch_k);
+                    let hits =
+                        plan.run(|admit| index.search(&processed_query, fetch_k, admit, &budget))?;
+                    let candidates = Scored::resolve(hits, &ids).cut(fetch_k);
 
-                self.collect_hits(
-                    candidates,
-                    &processed_query,
-                    vector_store,
-                    &code_store,
-                    &metadata_store,
-                    params,
-                )
-            })
-            .collect()
+                    self.collect_hits(
+                        candidates,
+                        &processed_query,
+                        vector_store,
+                        &code_store,
+                        &metadata_store,
+                        params,
+                    )
+                })
+                .collect()
+        })
     }
 
     /// Raw search with no page building (for benchmarking)

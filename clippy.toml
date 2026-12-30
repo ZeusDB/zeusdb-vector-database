@@ -15,15 +15,34 @@
 #
 # so it is a build failure rather than a convention.
 #
-# Four modules outside the tests carry a module level allow saying why they are
-# exempt. `zeusdb_vector_hnsw::locks` is where the wrapping happens. `pq` and `graph` hold
-# locks that are not fields of the index: the ones inside `PQ` are leaves the
+# Five modules outside the tests carry a module level allow saying why they are
+# exempt. `zeusdb_vector_hnsw::locks` is where the wrapping happens. `rwlock` holds the
+# read-write lock that `locks` wraps and `pq` uses, and its own mutex is a leaf
+# under which no thread waits for another lock. `pq` and `graph` hold locks that
+# are not fields of the index: the ones inside `PQ` are leaves the
 # declared order already places below every index guard, and the graph's level
 # generator is reached under the graph's own guard or with the graph held
 # outright, and is held across no other lock. `flusher` holds a leaf mutex that
 # a condition variable waits on, and a condition variable takes the standard
 # guard alone.
+#
+# `disallowed-methods` holds the Python binding to `interpreter::release` and
+# `interpreter::attach`, which mark a thread that releases the interpreter and
+# one that takes it back. The writer of a log record reads the mark. They also
+# hold every crate to `CallSpan`, which finds the span of a call for its threads.
+# The binding names no current span to `tracing`.
+#
+# `disallowed-macros` holds the Python binding to `names`, whose every name the
+# import makes.
 disallowed-types = [
     { path = "std::sync::RwLock", reason = "use zeusdb_vector_hnsw::locks::RwLockAt, which carries the lock's place in the declared acquisition order and asserts it on a debug build" },
     { path = "std::sync::Mutex", reason = "use zeusdb_vector_hnsw::locks::MutexAt, which carries the lock's place in the declared acquisition order and asserts it on a debug build" },
+]
+disallowed-methods = [
+    { path = "pyo3::Python::detach", reason = "use interpreter::release in the Python binding, which marks the thread that releases the interpreter" },
+    { path = "pyo3::Python::attach", reason = "use interpreter::attach in the Python binding, which marks the thread that takes the interpreter back" },
+    { path = "tracing::Span::current", reason = "use zeusdb_vector_core::CallSpan, since the binding names no current span to tracing" },
+]
+disallowed-macros = [
+    { path = "pyo3::intern", reason = "use a function of names in the Python binding, whose every name the import makes" },
 ]

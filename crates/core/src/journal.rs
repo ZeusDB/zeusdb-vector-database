@@ -127,15 +127,20 @@
 //! 1. Every segment's header reads, names the sequence its file is named
 //!    for, and names the directory's collection. The last segment alone may
 //!    lack a whole header where nothing follows its header's length, which
-//!    is a creation a crash interrupted, and it is created again.
+//!    is a creation a crash interrupted, and its header is written again.
 //! 2. A segment naming another checkpoint is stale when it holds no record
 //!    above the directory's sequence, and its records are skipped, since the
 //!    checkpoint holds them. One holding such a record belongs to another
-//!    history and is refused, naming both checkpoints.
+//!    history and is refused, naming both checkpoints. A record that does not
+//!    read counts as such a record unless its segment names an earlier
+//!    checkpoint.
 //! 3. The segments naming the directory's checkpoint follow every stale one,
 //!    the first begins at the sequence after the checkpoint's, and each
 //!    begins after the last record of the one before, with no gap and no
-//!    overlap. An empty one is the last.
+//!    overlap. An empty one is the last. A last segment that follows another
+//!    checkpoint's snapshot and ends at its header is passed over: it is
+//!    stale wherever it stands, and the others are held to these rules as
+//!    they are without it.
 //! 4. Every record parses whole at the next sequence. Damage in any segment
 //!    but the last is a corrupt middle, since the writer syncs a segment
 //!    before it starts the next.
@@ -176,20 +181,27 @@
 //! withdraws a call whose commit failed. Rolls onto a new segment when the
 //! active one passes [`SEGMENT_ROLL_BYTES`] at a commit, and onto a segment
 //! naming a new checkpoint when a checkpoint asks, deleting every segment
-//! that checkpoint holds where the system allows. A segment's own sync does
+//! whose records it wrote or was handed, which that checkpoint holds, where
+//! the system allows. A segment that stands under the name of the new one
+//! has the new header written over its own, so the journal's directory holds
+//! a segment at every step. A stale segment goes only where it ends at its
+//! header, and one passed over goes once the caller says so. Any other goes
+//! whole into a folder of the journal's quarantine. A segment's own sync does
 //! not make its name durable, so the journal's directory is synced before a
-//! segment takes a record and after segments are deleted, and a sync that
-//! fails stops the writer until a checkpoint's roll lands. It refuses every
-//! operation in a process other than the one that opened it, which is a
-//! child forked from it, since the child shares the parent's open file. It
-//! takes no index type, holds no index lock and knows nothing of a
-//! collection, and it reaches its directory through the [`JournalDir`] it
-//! is handed.
+//! segment takes a record and after segments go, and a sync that fails stops
+//! the writer until a checkpoint's roll lands, or, after the one passed over
+//! went, leaves it on its full segment until a later commit. It refuses every
+//! operation in a process other than the one that opened it, which is a child
+//! forked from it, since the child shares the parent's open file. It takes no
+//! index type, holds no index lock and knows nothing of a collection, and it
+//! reaches its directory through the [`JournalDir`] it is handed.
 
 use crate::checksum::checksum_of;
+use crate::clock::Timestamp;
 use crate::error::Error;
 use crate::operation::{AbortReason, Operation};
-use crate::storage::{JournalDir, JournalFile};
+use crate::process::Process;
+use crate::storage::{segment_file_name, JournalDir, JournalFile};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tracing::warn;
@@ -248,6 +260,29 @@ pub(crate) const MOST_CENTROIDS: usize = 256;
 /// with margin. It bounds a hostile length that the remaining-bytes check
 /// alone would admit on a large file.
 pub const JOURNAL_MAX_PAYLOAD: usize = WIDEST_VECTOR * MOST_CENTROIDS * 4 + (1 << 20);
+
+// The widest payload this thread's writers take, which a test lowers to
+// reach the ceiling without megabytes of text. Nothing outside the tests
+// sees it.
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    pub static PAYLOAD_CEILING: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(JOURNAL_MAX_PAYLOAD) };
+}
+
+/// The widest payload a writer takes, being [`JOURNAL_MAX_PAYLOAD`]. A caller
+/// that sizes a record holds it to this before it hands the record over.
+#[cfg(any(test, feature = "test-support"))]
+pub fn payload_ceiling() -> usize {
+    PAYLOAD_CEILING.with(std::cell::Cell::get)
+}
+
+/// The widest payload a writer takes, being [`JOURNAL_MAX_PAYLOAD`]. A caller
+/// that sizes a record holds it to this before it hands the record over.
+#[cfg(not(any(test, feature = "test-support")))]
+pub fn payload_ceiling() -> usize {
+    JOURNAL_MAX_PAYLOAD
+}
 
 /// The length past which the active segment is sealed at a commit and the
 /// next one started. A call's records all land in one segment, so a segment
@@ -608,13 +643,29 @@ fn a_later_record_parses(bytes: &[u8], from: usize, expected: u64, framing: bool
 /// of format version 1, where they do not.
 pub fn whole_records_from(bytes: &[u8], from: usize, first: u64, framing: bool) -> usize {
     let mut count = 0usize;
+    each_run_from(bytes, from, first, framing, |run| {
+        count += run.iter().filter(|r| !r.kind.is_framing()).count();
+    });
+    count
+}
+
+/// Hand `each` every run of whole records in `bytes` from `from` on, being
+/// the one from `from` and, past each record that fails, the one from the
+/// next whole record at a later sequence.
+fn each_run_from(
+    bytes: &[u8],
+    from: usize,
+    first: u64,
+    framing: bool,
+    mut each: impl FnMut(&[JournalRecord<'_>]),
+) {
     let mut at = from;
     let mut expected = first;
     loop {
         let (records, failure) = scan(bytes, at, expected, framing);
-        count += records.iter().filter(|r| !r.kind.is_framing()).count();
+        each(&records);
         let Some(failure) = failure else {
-            return count;
+            return;
         };
         let mut probe = failure.at + 1;
         let mut next = None;
@@ -636,7 +687,7 @@ pub fn whole_records_from(bytes: &[u8], from: usize, first: u64, framing: bool) 
                 at = resume;
                 expected = sequence;
             }
-            None => return count,
+            None => return,
         }
     }
 }
@@ -1020,16 +1071,33 @@ pub struct LiveRecord<'a> {
     pub state: RecordState,
 }
 
-/// What the reader found in one segment.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// What the reader found in one segment, and what the writer counts of each
+/// one but its active one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SegmentReport {
     /// The number the segment's file is named for.
     pub number: u64,
     /// The segment's length.
     pub bytes: u64,
-    /// The segment names another checkpoint and holds nothing above the
-    /// directory's sequence, so the directory holds it and it can go.
+    /// The segment names another checkpoint, and no record in it before the
+    /// first that does not read is above the directory's sequence.
     pub stale: bool,
+    /// The snapshot of the checkpoint the segment names.
+    pub snapshot: u128,
+}
+
+impl SegmentReport {
+    /// Whether a load sets the segment aside, being a stale one with a byte
+    /// past its header.
+    pub fn goes_aside(&self) -> bool {
+        self.stale && self.bytes > SEGMENT_HEADER_BYTES as u64
+    }
+
+    /// The folder of the quarantine for the segments that follow the
+    /// checkpoint this one names.
+    fn aside_folder(&self) -> String {
+        format!("{:032x}-aside", self.snapshot)
+    }
 }
 
 /// A journal of segments read back, borrowing every payload from the bytes
@@ -1038,8 +1106,9 @@ pub struct SegmentReport {
 pub struct JournalContents<'a> {
     /// Every segment with a whole header, in order.
     pub segments: Vec<SegmentReport>,
-    /// The last segment, where a crash interrupted its creation, being the
-    /// number it is named for. It holds no record and is created again.
+    /// The last segment that is not passed over, where a crash interrupted
+    /// its creation, being the number it is named for. It holds no record,
+    /// and its header is written again.
     pub torn_creation: Option<u64>,
     /// Every operation record above the checkpoint that the reader reached,
     /// in sequence order, with whether it replays. Framing records are not
@@ -1050,6 +1119,12 @@ pub struct JournalContents<'a> {
     pub calls: Vec<usize>,
     /// Operation records in stale segments, which the checkpoint holds.
     pub skipped: usize,
+    /// The sequence the stale segments end at, being that of the last whole
+    /// record in the last of them, past any that does not read. `None` where
+    /// there is none.
+    pub stale_end: Option<u64>,
+    /// The last segment, where the reading passed it over.
+    pub passed_over: Option<u64>,
     /// Abort records read in the segments naming the checkpoint.
     pub aborts: usize,
     /// What stopped the read, or nothing.
@@ -1064,6 +1139,11 @@ pub struct JournalContents<'a> {
     pub good_bytes: u64,
     /// The sequence the next record appended carries.
     pub next_sequence: u64,
+    /// The last sequence the reading keeps, being the checkpoint's where it
+    /// keeps none. It is the one before `next_sequence`, but at a reading for
+    /// a repair whose cut is at a segment that no segment before it reaches,
+    /// where no file holds the sequences between the two.
+    pub kept_through: u64,
     /// The last segment naming the checkpoint, the one appended to next,
     /// where one exists and a crash did not interrupt the creation of the
     /// one after it.
@@ -1146,6 +1226,12 @@ impl JournalContents<'_> {
     /// The segments naming the checkpoint.
     pub fn live(&self) -> impl Iterator<Item = &SegmentReport> {
         self.segments.iter().filter(|s| !s.stale)
+    }
+
+    /// Whether the active segment reached the length at which a writer made
+    /// on this thread starts the next one.
+    pub fn active_is_full(&self) -> bool {
+        self.active.is_some() && self.good_bytes >= roll_bytes()
     }
 
     /// The refusal a corrupt middle earns, naming the segment, the sequence
@@ -1395,13 +1481,13 @@ impl<'a> Settle<'a> {
 /// are in name order. `journal` names the journal's directory in a message.
 ///
 /// A header that does not read or names another sequence than its file, a
-/// segment from another collection or another history, a stale segment
-/// following a live one, a gap, an overlap, an empty live segment that is
-/// not the last, a framing record that does not read or names the wrong
-/// sequence, records after the last commit in a sealed segment and a torn
-/// creation of the wrong number are refused outright. Damage inside a
-/// segment is reported in the contents and the caller decides. A corrupt
-/// middle carries the cut a repair makes.
+/// segment from another collection or another history, a stale segment that
+/// follows a live one and is not passed over, a gap, an overlap, an empty
+/// live segment that is not the last, a framing record that does not read or
+/// names the wrong sequence, records after the last commit in a sealed
+/// segment and a torn creation of the wrong number are refused outright.
+/// Damage inside a segment is reported in the contents and the caller
+/// decides. A corrupt middle carries the cut a repair makes.
 pub fn read_segments<'a>(
     segments: &[SegmentBytes<'a>],
     expected: &Expected,
@@ -1413,11 +1499,11 @@ pub fn read_segments<'a>(
 /// [`read_segments`] for a repair.
 ///
 /// A segment from another collection, a stale segment holding a record
-/// above the directory's sequence or following a live one, and a first live
-/// segment past the one after the checkpoint are refused as
-/// [`read_segments`] refuses them, since such a journal is not the
-/// directory's. Every other way the journal breaks its own history stops the
-/// reading there and puts a [`Cut`] in the contents: a header that does not
+/// above the directory's sequence, one that follows a live one and is not
+/// passed over, and a first live segment past the one after the checkpoint
+/// are refused as [`read_segments`] refuses them, since such a journal is not
+/// the directory's. Every other way the journal breaks its own history stops
+/// the reading there and puts a [`Cut`] in the contents: a header that does not
 /// read or names another sequence than its file, an empty live segment that
 /// is not the last, a gap or an overlap, a framing record that does not read
 /// or names the wrong sequence, records after the last commit in a sealed
@@ -1486,6 +1572,18 @@ fn cut_for(
     }
 }
 
+/// Whether the reading that `expected` asks for passes over `last`, the last
+/// segment, being one of the collection's that follows another checkpoint's
+/// snapshot and ends at its header, so it holds no record.
+fn passes_over(last: &SegmentBytes<'_>, expected: &Expected) -> bool {
+    last.bytes.len() == SEGMENT_HEADER_BYTES
+        && read_segment_header(last.bytes, last.file).is_ok_and(|header| {
+            header.collection_id == expected.collection_id
+                && header.first_sequence == last.number
+                && header.base.snapshot != expected.base.snapshot
+        })
+}
+
 /// The reader both [`read_segments`] and [`read_segments_for_repair`] run.
 /// Where `repairing` is false, every break of the journal's history is the
 /// refusal [`read_segments`] documents.
@@ -1500,6 +1598,13 @@ fn read_journal<'a>(
         detail,
     };
     let checkpoint = expected.base.sequence;
+    // The last segment, where rule 3 passes it over, and how many the others
+    // are.
+    let passed_over = segments
+        .last()
+        .filter(|last| passes_over(last, expected))
+        .map(|last| last.number);
+    let held = segments.len() - usize::from(passed_over.is_some());
     // The first break a reading for a repair met. A reading that is not for
     // a repair refuses at each one instead.
     let mut broken: Option<Break> = None;
@@ -1526,7 +1631,7 @@ fn read_journal<'a>(
                 stale_set_aside.push(stale_header(segment, checkpoint, detail, repairing)?);
                 continue;
             }
-            Err(_) if i + 1 == segments.len() && segment.bytes.len() <= SEGMENT_HEADER_BYTES => {
+            Err(_) if i + 1 == held && segment.bytes.len() <= SEGMENT_HEADER_BYTES => {
                 torn_creation = Some(segment.number);
                 continue;
             }
@@ -1567,6 +1672,7 @@ fn read_journal<'a>(
     let mut scans = Vec::with_capacity(read.len());
     let mut live: Vec<usize> = Vec::new();
     let mut skipped = 0usize;
+    let mut stale_end = None;
     for (i, (segment, header)) in read.iter().enumerate() {
         let (records, failure) = scan(
             segment.bytes,
@@ -1576,29 +1682,51 @@ fn read_journal<'a>(
         );
         let stale = header.base != expected.base;
         if stale {
-            if !live.is_empty() {
+            if !live.is_empty() && passed_over != Some(segment.number) {
                 return Err(invalid(format!(
                     "the segment {} names another checkpoint and follows one naming the \
                      directory's",
                     segment.file
                 )));
             }
-            if let Some(above) = records.iter().find(|r| r.sequence > checkpoint) {
+            // A segment's records come after the checkpoint it names. Unless
+            // that one is earlier than the directory's, each is above the
+            // directory's sequence, so one that does not read is refused as
+            // one that does.
+            let earlier = (header.base.sequence, header.base.generation)
+                < (checkpoint, expected.base.generation);
+            let above = match (records.iter().find(|r| r.sequence > checkpoint), &failure) {
+                (Some(above), _) => Some(format!("record {}", above.sequence)),
+                (None, Some(failure)) if !earlier => Some(format!(
+                    "record {} at byte {}, which does not read",
+                    failure.expected, failure.at
+                )),
+                _ => None,
+            };
+            if let Some(above) = above {
                 return Err(Error::JournalNotThisCheckpoint {
                     file: segment.file.to_string(),
                     detail: format!(
                         "follows the checkpoint at sequence {} with snapshot {:032x} and holds \
-                         record {}, and the directory beside it is the checkpoint at sequence \
-                         {} with snapshot {:032x}",
+                         {above}, and the directory beside it is the checkpoint at sequence {} \
+                         with snapshot {:032x}",
                         header.base.sequence,
                         header.base.snapshot,
-                        above.sequence,
                         checkpoint,
                         expected.base.snapshot
                     ),
                 });
             }
             skipped += records.iter().filter(|r| !r.kind.is_framing()).count();
+            let mut end = header.first_sequence - 1;
+            each_run_from(
+                segment.bytes,
+                SEGMENT_HEADER_BYTES,
+                header.first_sequence,
+                true,
+                |run| end = run.last().map_or(end, |r| r.sequence),
+            );
+            stale_end = Some(end);
         } else {
             live.push(i);
         }
@@ -1606,6 +1734,7 @@ fn read_journal<'a>(
             number: segment.number,
             bytes: segment.bytes.len() as u64,
             stale,
+            snapshot: header.base.snapshot,
         });
         scans.push((records, failure));
     }
@@ -1787,8 +1916,9 @@ fn read_journal<'a>(
                 return Err(error);
             }
             let segment = segments
-                .last()
-                .expect("a torn creation is the last segment listed");
+                .iter()
+                .find(|segment| segment.number == number)
+                .expect("a torn creation is one of the segments listed");
             broken = Some(Break::whole(segment, "structure", error.to_string()));
         } else if corrupt && number != next_sequence && !repairing {
             return Err(invalid(format!(
@@ -1862,9 +1992,12 @@ fn read_journal<'a>(
     Ok(JournalContents {
         segments: reports,
         torn_creation,
+        kept_through: settle.last.min(next_sequence.saturating_sub(1)),
         records: settle.records,
         calls: settle.calls,
         skipped,
+        stale_end,
+        passed_over,
         aborts: settle.aborts,
         damage,
         damage_file,
@@ -2032,15 +2165,6 @@ struct Active {
     length: u64,
 }
 
-/// A segment other than the active one, which the writer counts and a
-/// checkpoint deletes.
-#[derive(Clone, Copy, Debug)]
-struct Other {
-    number: u64,
-    bytes: u64,
-    stale: bool,
-}
-
 /// The appender.
 ///
 /// One active segment, appended at its end. Every append is one write call,
@@ -2055,7 +2179,13 @@ pub struct JournalWriter {
     base: SegmentBase,
     active: Option<Active>,
     slot: Arc<ActiveSlot>,
-    others: Vec<Other>,
+    /// Every segment but the active one. A checkpoint deletes those that are
+    /// not stale.
+    others: Vec<SegmentReport>,
+    /// The folder of the quarantine that takes stale segments, once made.
+    aside: Option<String>,
+    /// Whether that folder holds one that this writer put there.
+    moved: bool,
     next_sequence: u64,
     /// The sequence of the last commit or abort record, or the base's
     /// sequence before the first.
@@ -2071,7 +2201,7 @@ pub struct JournalWriter {
     /// failed.
     poisoned: Option<String>,
     roll_bytes: u64,
-    process: u32,
+    process: Process,
     buffer: Vec<u8>,
 }
 
@@ -2093,6 +2223,8 @@ impl JournalWriter {
             active: None,
             slot: Arc::new(ActiveSlot::new(None)),
             others: Vec::new(),
+            aside: None,
+            moved: false,
             next_sequence: 1,
             boundary: 0,
             boundary_offset: 0,
@@ -2100,7 +2232,7 @@ impl JournalWriter {
             committed: 0,
             poisoned: None,
             roll_bytes: roll_bytes(),
-            process: std::process::id(),
+            process: Process::current(),
             buffer: Vec::new(),
         }
     }
@@ -2130,26 +2262,28 @@ impl JournalWriter {
     /// A writer that carries on a journal the reader has read, appending to
     /// its active segment after its good bytes.
     ///
-    /// The first write is the one that can find the medium refuses writes,
-    /// so it comes before anything is changed: removing a segment whose
-    /// creation a crash interrupted, or opening the active segment, or
-    /// removing a stale segment that carries the name the active segment is
-    /// to be created under, or creating it where no segment names the
-    /// checkpoint. The failure
-    /// returned then carries the system's error whole, for the caller to
-    /// classify. The torn tail is cut next and synced. An active segment
-    /// that was opened has the journal's directory synced before the writer
-    /// is returned, since the process that created it may have stopped
-    /// before its directory sync, or met one that failed, and no record goes
-    /// into a segment whose name may not be durable. A stale segment holding
-    /// no record under the name the new one takes gives way to it, and one
-    /// whose removal fails for a reason other than a refusal of writes stays
-    /// counted, with the writer taking nothing until the roll of a
-    /// checkpoint removes it. An active segment that will not open for
+    /// The first write is the one that can find the medium refuses writes, so
+    /// it comes before anything is changed: opening the active segment, or
+    /// the segment that stands under the name it takes, or creating it where
+    /// none does. The failure returned then carries the system's error whole,
+    /// for the caller to classify. The torn tail is cut next and synced. An
+    /// active segment that was opened has the journal's directory synced
+    /// before the writer is returned, since the process that created it may
+    /// have stopped before its directory sync, or met one that failed, and no
+    /// record goes into a segment whose name may not be durable. A segment
+    /// under the name the new one takes, being a stale one or one whose
+    /// creation a crash interrupted, has the new header written over its own,
+    /// and one that cannot be written for a reason other than a refusal of
+    /// writes stays counted, with the writer taking nothing until the roll of
+    /// a checkpoint writes it. An active segment that will not open for
     /// writing, for a reason other than a refusal of writes, stays as it is
     /// and counted, with the writer taking nothing until the roll of a
-    /// checkpoint moves past it. Stale segments stay until
-    /// [`JournalWriter::remove_stale`].
+    /// checkpoint moves past it. Before a segment is begun, each stale one
+    /// that ends at its header and would stand between it and the last segment
+    /// is deleted, which is then the first write. Where one will not go, no
+    /// segment is begun, with the writer taking nothing until the roll of a
+    /// checkpoint deletes it. Every other stale segment stays until
+    /// [`JournalWriter::set_stale_aside`].
     pub fn resume(
         dir: Box<dyn JournalDir>,
         collection_id: u128,
@@ -2161,6 +2295,7 @@ impl JournalWriter {
         writer.next_sequence = contents.next_sequence;
         writer.boundary = contents.next_sequence - 1;
         writer.committed = contents.committed() as u64;
+        writer.others.clone_from(&contents.segments);
         let failure = |path: &Path, what: &'static str| {
             let path = path.to_path_buf();
             move |error: std::io::Error| ResumeFailure {
@@ -2172,7 +2307,7 @@ impl JournalWriter {
                 },
             }
         };
-        let active = match contents.active {
+        match contents.active {
             Some(number) => {
                 let path = writer.dir.segment_path(number);
                 let file = match writer.dir.open_segment(number) {
@@ -2192,15 +2327,6 @@ impl JournalWriter {
                              succeeds"
                         );
                         writer.poisoned = Some(active_not_opened(number, &error));
-                        writer.others = contents
-                            .segments
-                            .iter()
-                            .map(|segment| Other {
-                                number: segment.number,
-                                bytes: segment.bytes,
-                                stale: segment.stale,
-                            })
-                            .collect();
                         return Ok(writer);
                     }
                     Err(error) => return Err(failure(&path, "open")(error)),
@@ -2214,90 +2340,109 @@ impl JournalWriter {
                     .dir
                     .sync()
                     .map_err(failure(&journal, "sync the entries of"))?;
-                Active {
-                    number,
-                    file: Arc::from(file),
-                    length: contents.good_bytes,
-                }
+                writer.switch_to(number, Arc::from(file), contents.good_bytes);
             }
             None => {
                 let number = contents.next_sequence;
                 if let Some(torn) = contents.torn_creation {
-                    let path = writer.dir.segment_path(torn);
-                    writer
-                        .dir
-                        .remove_segment(torn)
-                        .map_err(failure(&path, "remove"))?;
+                    let torn = writer.own(torn, 0);
+                    writer.others.push(torn);
                 }
-                // A stale segment holding no record can carry the name the new
-                // one takes, being the empty active segment of the checkpoint
-                // before; it gives way. One that will not be removed, for a
-                // reason other than a refusal of writes, stays counted among
-                // the segments and the writer takes nothing until the roll of
-                // a checkpoint removes it, as the roll keeps one it cannot
-                // remove.
-                if contents
-                    .segments
-                    .iter()
-                    .any(|s| s.stale && s.number == number)
-                {
-                    let path = writer.dir.segment_path(number);
-                    if let Err(error) = writer.dir.remove_segment(number) {
-                        if crate::storage::refuses_writes(&error) {
-                            return Err(failure(&path, "remove")(error));
+                match writer.begin_segment(number, base).map_err(|boxed| *boxed) {
+                    Ok(file) => writer.switch_to(number, file, SEGMENT_HEADER_BYTES as u64),
+                    Err(NotCreated {
+                        refuses_writes: false,
+                        left:
+                            Left::Kept {
+                                number: stands,
+                                cause,
+                            },
+                        ..
+                    }) => {
+                        if stands == number {
+                            warn!(target: LOG_TARGET, operation = "journal_namesake_kept",
+                                journal = %writer.path.display(),
+                                segment = number,
+                                error = %cause,
+                                "The segment the checkpoint's would replace could not be \
+                                 rewritten; it is kept and counted, and the journal takes nothing \
+                                 more until checkpoint() succeeds"
+                            );
                         }
-                        warn!(target: LOG_TARGET, operation = "journal_namesake_kept",
-                            journal = %writer.path.display(),
-                            segment = number,
-                            error = %error,
-                            "The empty segment the checkpoint's would replace could not be \
-                             removed; it is kept and counted, and the journal takes nothing more \
-                             until checkpoint() succeeds"
-                        );
-                        writer.poisoned = Some(namesake_kept(number, &error));
-                        writer.others = contents
-                            .segments
-                            .iter()
-                            .map(|segment| Other {
-                                number: segment.number,
-                                bytes: segment.bytes,
-                                stale: segment.stale,
-                            })
-                            .collect();
-                        return Ok(writer);
+                        writer.poisoned = Some(namesake_kept(stands, &cause));
                     }
-                }
-                let file = writer.create_segment(number, base).map_err(|not_created| {
-                    let NotCreated {
+                    Err(NotCreated {
                         error,
                         refuses_writes,
                         ..
-                    } = *not_created;
-                    ResumeFailure {
-                        refuses_writes,
-                        error,
+                    }) => {
+                        return Err(ResumeFailure {
+                            refuses_writes,
+                            error,
+                        })
                     }
-                })?;
-                Active {
-                    number,
-                    file,
-                    length: SEGMENT_HEADER_BYTES as u64,
                 }
             }
-        };
-        for segment in &contents.segments {
-            if segment.number != active.number {
-                writer.others.push(Other {
-                    number: segment.number,
-                    bytes: segment.bytes,
-                    stale: segment.stale,
-                });
-            }
         }
-        writer.boundary_offset = active.length;
-        *writer.lock_slot() = Some(active.file.clone());
-        writer.active = Some(active);
         Ok(writer)
+    }
+
+    /// Delete each stale segment that ends at its header and stands between
+    /// `number`, which a segment is about to begin at, and the last segment,
+    /// and sync. A reading passes over the last segment alone, so no other
+    /// may follow one that names the directory's checkpoint. The failure says
+    /// which one will not go.
+    fn clear_before_the_last(&mut self, number: u64) -> Result<(), Box<NotCreated>> {
+        let last = self.others.iter().map(|o| o.number).max();
+        let between = |o: &SegmentReport| {
+            o.stale && !o.goes_aside() && number < o.number && Some(o.number) < last
+        };
+        let mut removed = false;
+        while let Some(at) = self.others.iter().position(between) {
+            let stands = self.others[at].number;
+            if let Err(error) = self.dir.remove_segment(stands) {
+                let segment = self.others.remove(at);
+                self.keep_stale(segment, &error.to_string());
+                return Err(Box::new(NotCreated {
+                    refuses_writes: crate::storage::refuses_writes(&error),
+                    error: Error::JournalIoFailed {
+                        path: self.dir.segment_path(stands),
+                        what: "set aside",
+                        error: error.to_string(),
+                    },
+                    left: Left::Kept {
+                        number: stands,
+                        cause: error.to_string(),
+                    },
+                }));
+            }
+            self.others.remove(at);
+            removed = true;
+        }
+        if removed {
+            self.dir.sync().map_err(|error| {
+                Box::new(NotCreated {
+                    refuses_writes: crate::storage::refuses_writes(&error),
+                    error: Error::JournalIoFailed {
+                        path: self.path.clone(),
+                        what: "sync the entries of",
+                        error: error.to_string(),
+                    },
+                    left: Left::Nothing,
+                })
+            })?;
+        }
+        Ok(())
+    }
+
+    /// The place among the others of the segment that the next open passes
+    /// over, being the last of the journal where it is stale, ends at its
+    /// header and stands after the active one.
+    fn passed_over(&self) -> Option<usize> {
+        let active = self.active.as_ref()?.number;
+        let others = self.others.iter().enumerate();
+        let (at, last) = others.max_by_key(|(_, o)| o.number)?;
+        (last.stale && !last.goes_aside() && last.number > active).then_some(at)
     }
 
     fn lock_slot(&self) -> std::sync::MutexGuard<'_, Option<Arc<dyn JournalFile>>> {
@@ -2333,12 +2478,10 @@ impl JournalWriter {
             .dir
             .create_segment(number)
             .map_err(|error| fail("create", error, Left::Nothing))?;
-        let header = encode_segment_header(&SegmentHeader {
-            collection_id: self.collection_id,
-            base,
-            first_sequence: number,
-        });
-        if let Err(error) = file.write_all(&header).and_then(|()| file.sync_all()) {
+        crate::kill_at(crate::KillPoint::SegmentAfterCreate);
+        let written = file.write_all(&self.header_of(number, base));
+        crate::kill_at(crate::KillPoint::SegmentAfterHeader);
+        if let Err(error) = written.and_then(|()| file.sync_all()) {
             let length = file.length().unwrap_or(0);
             drop(file);
             let left = match self.dir.remove_segment(number) {
@@ -2356,7 +2499,21 @@ impl JournalWriter {
             };
             return Err(fail("write the header of", error, left));
         }
-        let file: Arc<dyn JournalFile> = Arc::from(file);
+        self.named(Arc::from(file))
+    }
+
+    /// The header of the segment `number` naming `base`.
+    fn header_of(&self, number: u64, base: SegmentBase) -> [u8; SEGMENT_HEADER_BYTES] {
+        encode_segment_header(&SegmentHeader {
+            collection_id: self.collection_id,
+            base,
+            first_sequence: number,
+        })
+    }
+
+    /// `file`, once the sync of the journal's directory has made its name
+    /// durable.
+    fn named(&self, file: Arc<dyn JournalFile>) -> Result<Arc<dyn JournalFile>, Box<NotCreated>> {
         if let Err(error) = self.dir.sync() {
             return Err(Box::new(NotCreated {
                 refuses_writes: crate::storage::refuses_writes(&error),
@@ -2374,23 +2531,203 @@ impl JournalWriter {
         Ok(file)
     }
 
-    /// Make the segment `number` the active one, keeping the one it replaces
-    /// among the others.
-    fn switch_to(&mut self, number: u64, file: Arc<dyn JournalFile>) {
+    /// The segment `number` naming `base`, ready to take records, for a
+    /// checkpoint's roll or a resume. Where the writer counts a segment under
+    /// that name, which holds no record of its own, the header is written
+    /// over that one's, and the segment is created only where the file is
+    /// gone.
+    fn begin_segment(
+        &mut self,
+        number: u64,
+        base: SegmentBase,
+    ) -> Result<Arc<dyn JournalFile>, Box<NotCreated>> {
+        self.clear_before_the_last(number)?;
+        let stands = self.active.as_ref().is_some_and(|a| a.number == number)
+            || self.others.iter().any(|o| o.number == number);
+        if !stands {
+            return self.create_segment(number, base);
+        }
+        match self.rewrite_segment(number, base) {
+            Ok(file) => {
+                // A load reads the time as a sign alone, so a system that does
+                // not set it stops nothing.
+                let _ = self.dir.mark_changed(number);
+                self.named(Arc::from(file))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.create_segment(number, base)
+            }
+            Err(error) => Err(Box::new(NotCreated {
+                refuses_writes: crate::storage::refuses_writes(&error),
+                error: Error::JournalIoFailed {
+                    path: self.dir.segment_path(number),
+                    what: "write the header of",
+                    error: error.to_string(),
+                },
+                left: Left::Kept {
+                    number,
+                    cause: error.to_string(),
+                },
+            })),
+        }
+    }
+
+    /// Write the header of the segment `number` naming `base` over the file
+    /// that stands under its name, synced. The file is opened first. A stale
+    /// one with a byte past its header is copied whole into the quarantine
+    /// next. Every byte past the header goes, and that is synced, before the
+    /// header names `base`, so no reading takes them for records after it.
+    ///
+    /// Where the copy fails, a file that was given its owner's write
+    /// permission has it taken back, and the error is the refusal that the
+    /// file gave without it.
+    fn rewrite_segment(
+        &mut self,
+        number: u64,
+        base: SegmentBase,
+    ) -> std::io::Result<Box<dyn JournalFile>> {
+        let (file, refused) = self.open_to_rewrite(number)?;
+        let length = self.copy_aside(number).and_then(|()| file.length());
+        if let (Err(_), Some(refused)) = (&length, refused) {
+            drop(file);
+            let _ = self.dir.permit_writes(number, false);
+            return Err(refused);
+        }
+        if length? > SEGMENT_HEADER_BYTES as u64 {
+            file.set_len(SEGMENT_HEADER_BYTES as u64)?;
+            // Counted as cut, so where a later step fails, the next roll does
+            // not copy what is left of it over the whole copy.
+            for cut in self.others.iter_mut().filter(|o| o.number == number) {
+                cut.bytes = SEGMENT_HEADER_BYTES as u64;
+            }
+            file.sync_all()?;
+            crate::kill_at(crate::KillPoint::AsideAfterCut);
+        }
+        file.write_all(&self.header_of(number, base))?;
+        crate::kill_at(crate::KillPoint::CheckpointAfterHeader);
+        file.sync_all()?;
+        Ok(file)
+    }
+
+    /// The segment `number`, open to write. One that a missing permission
+    /// refuses is given its owner's write permission and opened again, and
+    /// that refusal comes with it. Where it still does not open, its
+    /// permission is as it was and the error is the first refusal.
+    fn open_to_rewrite(
+        &self,
+        number: u64,
+    ) -> std::io::Result<(Box<dyn JournalFile>, Option<std::io::Error>)> {
+        let refused = match self.dir.open_segment(number) {
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => error,
+            opened => return opened.map(|file| (file, None)),
+        };
+        if !self.dir.permit_writes(number, true).unwrap_or(false) {
+            return Err(refused);
+        }
+        match self.dir.open_segment(number) {
+            Ok(file) => Ok((file, Some(refused))),
+            Err(_) => {
+                let _ = self.dir.permit_writes(number, false);
+                Err(refused)
+            }
+        }
+    }
+
+    /// Copy the segment `number` whole into the quarantine, synced, where it
+    /// is a stale one with a byte past its header.
+    fn copy_aside(&mut self, number: u64) -> std::io::Result<()> {
+        let copies = |o: &SegmentReport| o.number == number && o.goes_aside();
+        if !self.others.iter().any(copies) {
+            return Ok(());
+        }
+        let bytes = self.dir.read_segment(number)?;
+        let folder = self.open_aside()?;
+        crate::kill_at(crate::KillPoint::AsideBeforeCopy);
+        self.dir
+            .quarantine()
+            .write(&aside_name(&folder, number), &bytes)
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        self.dir.sync_quarantine(&folder)?;
+        self.moved = true;
+        crate::kill_at(crate::KillPoint::AsideAfterCopy);
+        Ok(())
+    }
+
+    /// The folder of the journal's quarantine that takes every stale segment
+    /// with a byte past its header, made and synced, and logged with those
+    /// segments before the first of them goes.
+    ///
+    /// It is named for the checkpoint that the last of them names, so a load
+    /// that goes on from one that stopped takes the same folder. A stamp
+    /// comes first where the folder holds, under the name of one of them, a
+    /// file that is no part of it.
+    fn open_aside(&mut self) -> std::io::Result<String> {
+        if let Some(folder) = &self.aside {
+            return Ok(folder.clone());
+        }
+        let going: Vec<_> = self.others.iter().filter(|o| o.goes_aside()).collect();
+        let segments: Vec<u64> = going.iter().map(|o| o.number).collect();
+        let mut folder = going.last().map_or(String::new(), |o| o.aside_folder());
+        let quarantine = self.dir.quarantine();
+        let taken = segments.iter().any(|&number| {
+            let name = aside_name(&folder, number);
+            let part = |held: Vec<u8>| {
+                self.dir
+                    .read_segment(number)
+                    .is_ok_and(|bytes| bytes.starts_with(&held))
+            };
+            quarantine.exists(&name) && !quarantine.read(&name).is_ok_and(part)
+        });
+        if taken {
+            folder = format!("{}-{folder}", Timestamp::now().to_compact());
+        }
+        self.dir.create_quarantine(&folder)?;
+        self.dir.sync_quarantine(&folder)?;
+        warn!(target: LOG_TARGET, operation = "journal_set_aside",
+            journal = %self.path.display(),
+            segments = ?segments,
+            quarantine = %quarantine.locate(&folder),
+            "The journal holds segments that follow another save, and nothing on the disk shows \
+             that the directory holds every change in them; they go whole into the quarantine \
+             folder. Where a save stopped or failed before it deleted them, nothing is missing \
+             and the folder can be deleted"
+        );
+        self.aside = Some(folder.clone());
+        Ok(folder)
+    }
+
+    /// Make the segment `number` the active one at the length `length`,
+    /// keeping the one it replaces among the others.
+    fn switch_to(&mut self, number: u64, file: Arc<dyn JournalFile>, length: u64) {
+        *self.lock_slot() = Some(file.clone());
         let old = self.active.replace(Active {
             number,
-            file: file.clone(),
-            length: SEGMENT_HEADER_BYTES as u64,
+            file,
+            length,
         });
-        *self.lock_slot() = Some(file);
         if let Some(old) = old {
-            self.others.push(Other {
-                number: old.number,
-                bytes: old.length,
-                stale: false,
-            });
+            let old = self.own(old.number, old.length);
+            self.count(old);
         }
-        self.boundary_offset = SEGMENT_HEADER_BYTES as u64;
+        self.others.retain(|o| o.number != number);
+        self.boundary_offset = length;
+    }
+
+    /// The segment `number` of `bytes` bytes as the writer counts one that
+    /// it began.
+    fn own(&self, number: u64, bytes: u64) -> SegmentReport {
+        SegmentReport {
+            number,
+            bytes,
+            stale: false,
+            snapshot: self.base.snapshot,
+        }
+    }
+
+    /// Count `segment` among the others, in place of any under its name.
+    fn count(&mut self, segment: SegmentReport) {
+        self.others.retain(|o| o.number != segment.number);
+        self.others.push(segment);
     }
 
     /// Where the journal is, being its directory.
@@ -2448,28 +2785,28 @@ impl JournalWriter {
 
     /// Refuse in a process that is not the one that opened the writer.
     pub fn check_process(&self) -> Result<(), Error> {
-        let current = std::process::id();
+        let current = Process::current();
         if current != self.process {
             return Err(Error::JournalForked {
-                recorded: self.process,
-                current,
+                recorded: self.process.id(),
+                current: current.id(),
             });
         }
         Ok(())
     }
 
     /// The writer as a test that has to reach the fork check without forking
-    /// sees it, being one opened by another process.
+    /// sees it, being one opened by another process that had the ID of this one.
     #[cfg(any(test, feature = "test-support"))]
     pub fn pretend_forked(&mut self) {
-        self.process = self.process.wrapping_add(1);
+        self.process = self.process.another_with_the_same_id();
     }
 
     /// The writer as its own process sees it again, undoing
     /// [`JournalWriter::pretend_forked`].
     #[cfg(any(test, feature = "test-support"))]
     pub fn pretend_own_process(&mut self) {
-        self.process = std::process::id();
+        self.process = Process::current();
     }
 
     /// The active segment, or the refusal of a writer that cannot append.
@@ -2500,15 +2837,22 @@ impl JournalWriter {
     /// checkpoint rolls it onto a new segment.
     fn write_record(&mut self, kind: OperationKind, payload: &[u8]) -> Result<u64, Error> {
         let file = self.usable()?;
-        if payload.len() > JOURNAL_MAX_PAYLOAD {
-            return Err(Error::JournalIoFailed {
-                path: self.path.clone(),
-                what: "append to",
-                error: format!(
-                    "a payload of {} bytes is above the ceiling of {}",
-                    payload.len(),
-                    JOURNAL_MAX_PAYLOAD
-                ),
+        let (bytes, ceiling) = (payload.len(), payload_ceiling());
+        if bytes > ceiling {
+            return Err(match kind {
+                // A removal or a metadata change this large is the one record
+                // of its call, and a term is one of the caller's text, so the
+                // words are for the caller.
+                OperationKind::Remove => Error::JournalRemovalTooLarge { bytes, ceiling },
+                OperationKind::UpdateMetadata | OperationKind::AddMetadata => {
+                    Error::JournalMetadataTooLarge { bytes, ceiling }
+                }
+                OperationKind::Intern => Error::JournalTermTooLarge { bytes, ceiling },
+                _ => Error::JournalIoFailed {
+                    path: self.path.clone(),
+                    what: "append to",
+                    error: format!("a payload of {bytes} bytes is above the ceiling of {ceiling}"),
+                },
             });
         }
         let sequence = self.next_sequence;
@@ -2705,14 +3049,26 @@ impl JournalWriter {
     /// The other is a segment whose header failed and whose removal could
     /// not be made durable, which may come back after a power loss naming
     /// sequences the full segment would go on to hold. One that stands is
-    /// counted until the checkpoint's roll removes it.
+    /// counted until the checkpoint's roll.
+    ///
+    /// A reading passes over the last segment alone, so none begins while
+    /// one that the load passed over stands. It goes first, and where it will
+    /// not, the writer stays on the full segment as above.
     fn roll_if_full(&mut self) {
+        let length = self.active.as_ref().map(|active| active.length);
+        if length.is_none_or(|length| length < self.roll_bytes) {
+            return;
+        }
+        if let Err(error) = self.delete_passed_over() {
+            roll_failed(&self.path, &error);
+            return;
+        }
+        if self.passed_over().is_some() {
+            return;
+        }
         let Some(active) = &self.active else {
             return;
         };
-        if active.length < self.roll_bytes {
-            return;
-        }
         if let Err(error) = active.file.sync_data() {
             warn!(target: LOG_TARGET, operation = "journal_seal_failed",
                 journal = %self.path.display(),
@@ -2733,16 +3089,9 @@ impl JournalWriter {
         };
         let NotCreated { error, left, .. } = *not_created;
         match left {
-            Left::Nothing => {
-                warn!(target: LOG_TARGET, operation = "journal_roll_failed",
-                    journal = %self.path.display(),
-                    error = %error,
-                    "The journal's next segment could not be started; records go on into the \
-                     full segment and the roll is tried at the next commit"
-                );
-            }
+            Left::Nothing | Left::Kept { .. } => roll_failed(&self.path, &error),
             Left::Unnamed { file, cause } => {
-                self.switch_to(number, file);
+                self.switch_to(number, file, SEGMENT_HEADER_BYTES as u64);
                 warn!(target: LOG_TARGET, operation = "journal_directory_sync_failed",
                     journal = %self.path.display(),
                     error = %error,
@@ -2757,11 +3106,8 @@ impl JournalWriter {
             }
             Left::Abandoned { cause, kept } => {
                 if let Some(bytes) = kept {
-                    self.others.push(Other {
-                        number,
-                        bytes,
-                        stale: false,
-                    });
+                    let kept = self.own(number, bytes);
+                    self.count(kept);
                 }
                 warn!(target: LOG_TARGET, operation = "journal_segment_abandoned",
                     journal = %self.path.display(),
@@ -2784,34 +3130,35 @@ impl JournalWriter {
         let number = self.next_sequence;
         let file = self.create_segment(number, self.base)?;
         crate::kill_at(crate::KillPoint::RollAfterCreate);
-        self.switch_to(number, file);
+        self.switch_to(number, file, SEGMENT_HEADER_BYTES as u64);
         Ok(())
     }
 
     /// Roll onto a segment naming the checkpoint that has just committed,
-    /// and delete every segment that checkpoint holds.
+    /// and delete every segment the writer began or was handed records of,
+    /// which that checkpoint holds.
     ///
     /// The checkpoint names the sequence the writer has reached, so the new
-    /// segment begins at the next one. A segment the writer holds under that
-    /// name holds no record, being the empty active segment of the
-    /// checkpoint before or one an earlier roll could not remove, and it
-    /// gives way first. One that will not be removed stays among the
-    /// segments the writer counts and the roll is refused, so the writer
-    /// takes nothing more and a later checkpoint's roll removes it. The new
-    /// segment's header and the directory's entries are synced before
-    /// anything is deleted, and the directory's entries again after. A
-    /// segment the checkpoint holds that will not be deleted is left, since a
-    /// later open deletes it, and logged. Where the new segment cannot be
-    /// created the writer takes nothing more, since records appended under
-    /// the old checkpoint would be refused by the next open, and a later
-    /// checkpoint tries again.
+    /// segment begins at the next one. A segment the writer counts under that
+    /// name holds no record the checkpoint lacks, being the empty active
+    /// segment of the checkpoint before, one an earlier roll left or a stale
+    /// one, and the new header is written over its own, so the journal's
+    /// directory holds a segment at every step. Where that fails the roll is
+    /// refused, the writer takes nothing more, and a later checkpoint's roll
+    /// writes it. The new segment's header and the directory's entries are
+    /// synced before anything is deleted, and the directory's entries again
+    /// after. A segment that will not be deleted is left and logged, and the
+    /// next checkpoint deletes it. A stale one stays for the next open. Where
+    /// the new segment cannot be created the writer takes nothing more, since
+    /// records appended under the old checkpoint would be refused by the next
+    /// open, and a later checkpoint tries again.
     ///
     /// A sync of the directory that fails stops the writer until a later
     /// checkpoint's roll lands, and the roll returns the failure. One after
     /// the creation moves the writer onto the new segment, which holds no
-    /// record, and keeps the segments it replaces, so the later roll gives
-    /// way to that segment and creates it again. One after the deletions
-    /// leaves the roll made, with the new segment's name already durable.
+    /// record, and keeps the segments it replaces, so the later roll writes
+    /// that segment's header again. One after the deletions leaves the roll
+    /// made, with the new segment's name already durable.
     pub fn roll_to(&mut self, base: SegmentBase) -> Result<(), Error> {
         self.check_process()?;
         let number = self.next_sequence;
@@ -2820,42 +3167,13 @@ impl JournalWriter {
             number - 1,
             "a checkpoint names the sequence reached"
         );
-        let empty_namesake = self
-            .active
-            .as_ref()
-            .is_some_and(|a| a.number == number && a.length == SEGMENT_HEADER_BYTES as u64);
-        if empty_namesake {
-            // Closed before its removal, since a segment open for writing
-            // cannot be deleted on Windows, and counted among the others
-            // until the removal lands.
-            *self.lock_slot() = None;
-            if let Some(active) = self.active.take() {
-                self.others.push(Other {
-                    number,
-                    bytes: active.length,
-                    stale: false,
-                });
-            }
-        }
-        if let Some(at) = self.others.iter().position(|o| o.number == number) {
-            if let Err(error) = self.dir.remove_segment(number) {
-                let reason = namesake_kept(number, &error);
-                self.poisoned = Some(reason.clone());
-                return Err(Error::JournalIoFailed {
-                    path: self.path.clone(),
-                    what: "roll",
-                    error: reason,
-                });
-            }
-            self.others.remove(at);
-        }
-        let file = match self.create_segment(number, base).map_err(|boxed| *boxed) {
+        let file = match self.begin_segment(number, base).map_err(|boxed| *boxed) {
             Ok(file) => file,
             Err(NotCreated {
                 left: Left::Unnamed { file, cause },
                 ..
             }) => {
-                self.switch_to(number, file);
+                self.switch_to(number, file, SEGMENT_HEADER_BYTES as u64);
                 self.follow(number, base);
                 let reason = format!(
                     "the journal's directory could not be synced once the segment naming the \
@@ -2870,16 +3188,29 @@ impl JournalWriter {
                     error: reason,
                 });
             }
+            Err(NotCreated {
+                left:
+                    Left::Kept {
+                        number: stands,
+                        cause,
+                    },
+                ..
+            }) => {
+                let reason = namesake_kept(stands, &cause);
+                self.poisoned = Some(reason.clone());
+                return Err(Error::JournalIoFailed {
+                    path: self.path.clone(),
+                    what: "roll",
+                    error: reason,
+                });
+            }
             Err(NotCreated { error, left, .. }) => {
                 if let Left::Abandoned {
                     kept: Some(bytes), ..
                 } = left
                 {
-                    self.others.push(Other {
-                        number,
-                        bytes,
-                        stale: false,
-                    });
+                    let kept = self.own(number, bytes);
+                    self.count(kept);
                 }
                 self.poisoned = Some(format!(
                     "the segment naming the checkpoint at sequence {} could not be created \
@@ -2890,36 +3221,22 @@ impl JournalWriter {
             }
         };
         crate::kill_at(crate::KillPoint::CheckpointAfterRoll);
-        let old = self.active.replace(Active {
-            number,
-            file: file.clone(),
-            length: SEGMENT_HEADER_BYTES as u64,
-        });
-        *self.lock_slot() = Some(file);
-        // Each segment the checkpoint holds, by its number, with its length,
-        // which one that cannot be deleted keeps in `journal_bytes`.
-        let mut doomed: Vec<(u64, u64)> =
-            self.others.drain(..).map(|o| (o.number, o.bytes)).collect();
-        if let Some(old) = old {
-            doomed.push((old.number, old.length));
-        }
-        self.boundary_offset = SEGMENT_HEADER_BYTES as u64;
+        self.switch_to(number, file, SEGMENT_HEADER_BYTES as u64);
         self.follow(number, base);
         self.poisoned = None;
-        doomed.sort_unstable();
-        for (n, (segment, bytes)) in doomed.into_iter().enumerate() {
-            if let Err(error) = self.dir.remove_segment(segment) {
+        let (stale, mut held): (Vec<_>, Vec<_>) = self.others.drain(..).partition(|o| o.stale);
+        self.others = stale;
+        held.sort_unstable_by_key(|o| o.number);
+        for (n, segment) in held.into_iter().enumerate() {
+            if let Err(error) = self.dir.remove_segment(segment.number) {
                 warn!(target: LOG_TARGET, operation = "journal_segment_kept",
                     journal = %self.path.display(),
-                    segment = segment,
+                    segment = segment.number,
                     error = %error,
-                    "A segment the checkpoint holds could not be deleted; the next open deletes it"
+                    "A segment the checkpoint holds could not be deleted; the next checkpoint \
+                     deletes it, or the next open moves it into the quarantine folder"
                 );
-                self.others.push(Other {
-                    number: segment,
-                    bytes,
-                    stale: true,
-                });
+                self.others.push(segment);
             }
             if n == 0 {
                 crate::kill_at(crate::KillPoint::CheckpointMidDelete);
@@ -2952,40 +3269,111 @@ impl JournalWriter {
         self.committed = 0;
     }
 
-    /// Delete the stale segments a resumed journal holds, which the
-    /// directory's checkpoint holds every record of, and sync the journal's
-    /// directory, whose failure is returned. A segment that will not be
-    /// deleted is left and logged. Refused in a child forked from the process
-    /// that opened the writer, which deletes nothing.
-    pub fn remove_stale(&mut self) -> Result<(), Error> {
+    /// Move every stale segment with a byte past its header whole into a
+    /// folder of the journal's quarantine, delete every other stale one, and
+    /// sync, with the failure returned. Gives the folder where it holds a
+    /// segment of this journal's now, which one that the segment beginning
+    /// the checkpoint took the name of may be.
+    ///
+    /// The lowest goes first, so the ones left end at the same record at
+    /// every step. One that will not go is left and logged, and one passed
+    /// over is left for [`JournalWriter::delete_passed_over`]. Nothing goes
+    /// while no segment that names the checkpoint is active. Refused in a
+    /// child forked from the process that opened the writer, which moves and
+    /// deletes nothing.
+    pub fn set_stale_aside(&mut self) -> Result<Option<String>, Error> {
         self.check_process()?;
-        let mut kept = Vec::with_capacity(self.others.len());
+        if self.active.is_none() || (!self.others.iter().any(|o| o.stale) && !self.moved) {
+            return Ok(None);
+        }
+        let folder = if self.others.iter().any(SegmentReport::goes_aside) {
+            let folder = self.open_aside();
+            crate::kill_at(crate::KillPoint::AsideBeforeMove);
+            folder
+        } else {
+            Ok(String::new())
+        };
         let mut removed = false;
-        for other in self.others.drain(..) {
-            if !other.stale {
-                kept.push(other);
+        let passed_over = self.passed_over().map(|at| self.others[at].number);
+        for other in std::mem::take(&mut self.others) {
+            if !other.stale || passed_over == Some(other.number) {
+                self.others.push(other);
                 continue;
             }
-            match self.dir.remove_segment(other.number) {
-                Ok(()) => removed = true,
-                Err(error) => {
-                    warn!(target: LOG_TARGET, operation = "journal_segment_kept",
-                        journal = %self.path.display(),
-                        segment = other.number,
-                        error = %error,
-                        "A stale segment could not be deleted; the next open deletes it"
-                    );
-                    kept.push(other);
-                }
+            let aside = other.goes_aside();
+            let gone = match (&folder, aside) {
+                (_, false) => self
+                    .dir
+                    .remove_segment(other.number)
+                    .map_err(|error| error.to_string()),
+                (Ok(folder), true) => self
+                    .dir
+                    .set_segment_aside(other.number, folder)
+                    .map_err(|error| error.to_string()),
+                (Err(error), true) => Err(error.to_string()),
+            };
+            if let Err(error) = gone {
+                self.keep_stale(other, &error);
+            } else if aside {
+                self.moved = true;
+                crate::kill_at(crate::KillPoint::AsideMidMove);
+            } else {
+                removed = true;
             }
         }
-        self.others = kept;
-        if removed {
-            self.dir
-                .sync()
-                .map_err(Self::io(&self.path, "sync the entries of"))?;
+        let io = Self::io(&self.path, "sync the entries of");
+        match self.aside.as_ref().filter(|_| self.moved) {
+            Some(folder) => {
+                crate::kill_at(crate::KillPoint::AsideAfterMove);
+                self.dir.sync_quarantine(folder).map_err(io)?;
+                crate::kill_at(crate::KillPoint::AsideAfterSync);
+                Ok(Some(folder.clone()))
+            }
+            None if removed => self.dir.sync().map_err(io).map(|()| None),
+            None => Ok(None),
         }
-        Ok(())
+    }
+
+    /// Delete the segment that the reading passed over, which
+    /// [`JournalWriter::set_stale_aside`] leaves, and sync. That file is the
+    /// one sign of the save it follows, so the caller has what the load says
+    /// of it first. One that will not go is left and logged. Nothing goes
+    /// while no segment that names the checkpoint is active, and a child
+    /// forked from the process that opened the writer is refused.
+    pub fn delete_passed_over(&mut self) -> Result<(), Error> {
+        self.check_process()?;
+        let Some(at) = self.passed_over() else {
+            return Ok(());
+        };
+        let passed = self.others.remove(at);
+        crate::kill_at(crate::KillPoint::PassedOverBeforeDelete);
+        if let Err(error) = self.dir.remove_segment(passed.number) {
+            self.keep_stale(passed, &error.to_string());
+            return Ok(());
+        }
+        crate::kill_at(crate::KillPoint::PassedOverAfterDelete);
+        self.dir
+            .sync()
+            .map_err(Self::io(&self.path, "sync the entries of"))
+    }
+
+    /// Count the stale segment `segment`, which will not go for the reason
+    /// `error`, and log it.
+    fn keep_stale(&mut self, segment: SegmentReport, error: &str) {
+        warn!(target: LOG_TARGET, operation = "journal_segment_kept",
+            journal = %self.path.display(),
+            segment = segment.number,
+            error = %error,
+            "{}",
+            if segment.goes_aside() {
+                "A stale segment could not be moved into the quarantine folder; it stays where it \
+                 is, and the next open tries again"
+            } else {
+                "A stale segment that holds no record could not be deleted; the next open tries \
+                 again"
+            }
+        );
+        self.others.push(segment);
     }
 
     /// Sync the active segment's data to the device whatever the policy,
@@ -3005,17 +3393,33 @@ impl JournalWriter {
     /// a child forked from it. A sink dropped in such a child leaves the
     /// parent's thread and files alone.
     pub fn in_its_own_process(&self) -> bool {
-        std::process::id() == self.process
+        Process::current() == self.process
     }
 }
 
-/// The reason a writer takes nothing more where the empty segment numbered
-/// `number`, which the segment naming a checkpoint replaces, was not
-/// removed, with the system's `error`. The roll and the resume give it.
-fn namesake_kept(number: u64, error: &std::io::Error) -> String {
+/// The name in the quarantine of the segment `number` set aside in `folder`.
+fn aside_name(folder: &str, number: u64) -> String {
+    format!("{folder}/{}", segment_file_name(number))
+}
+
+/// Log that the next segment of the journal at `path` was not started, for
+/// the reason `error`, and that the writer stays on the full one.
+fn roll_failed(path: &Path, error: &Error) {
+    warn!(target: LOG_TARGET, operation = "journal_roll_failed",
+        journal = %path.display(),
+        error = %error,
+        "The journal's next segment could not be started; records go on into the full segment and \
+         the roll is tried at the next commit"
+    );
+}
+
+/// The reason a writer takes nothing more where the segment numbered
+/// `number`, which gives way to the segment naming a checkpoint, was not
+/// written or deleted, for the reason `cause`. The roll and the resume give it.
+fn namesake_kept(number: u64, cause: &str) -> String {
     format!(
-        "the empty segment numbered {number} could not give way to the checkpoint's ({error}), \
-         so the journal takes nothing more until checkpoint() succeeds."
+        "the segment numbered {number} could not give way to the checkpoint's ({cause}), so the \
+         journal takes nothing more until checkpoint() succeeds."
     )
 }
 
@@ -3062,6 +3466,10 @@ enum Left {
     /// a roll removes it, and `None` where it was removed and the sync after
     /// failed, so it may come back after a power loss.
     Abandoned { cause: String, kept: Option<u64> },
+    /// The segment `number`, which holds no record of the new one's and does
+    /// not give way to it, with the error. It stands under the name of the
+    /// new one, or between that one and the last segment.
+    Kept { number: u64, cause: String },
 }
 
 // ============================================================================

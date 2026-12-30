@@ -14,12 +14,13 @@ use super::{
     Locked, Staged, Storage,
 };
 use crate::error::Error;
+use crate::process::Process;
 use std::cell::RefCell;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{MutexGuard, PoisonError};
+use std::sync::{Arc, MutexGuard, PoisonError, TryLockError};
+use std::time::{Duration, Instant};
 use tracing::info;
 
 /// The target the records this module emits carry, which is the target the
@@ -347,6 +348,26 @@ fn written_by_a_save(path: &Path) -> io::Result<bool> {
     )
 }
 
+/// Whether the system records a later change for `path` than for `other`, and
+/// `false` where it records none for either.
+fn changed_after(path: &Path, other: &Path) -> bool {
+    matches!((changed(path), changed(other)), (Ok(path), Ok(other)) if path > other)
+}
+
+/// The time of the last change that the system records for `path`.
+fn changed(path: &Path) -> io::Result<std::time::SystemTime> {
+    fs::metadata(path)?.modified()
+}
+
+/// Give the directory at `path` the time `time`.
+fn set_changed(path: &Path, time: std::time::SystemTime) -> io::Result<()> {
+    #[cfg(any(unix, windows))]
+    open_directory(path)?.set_modified(time)?;
+    #[cfg(not(any(unix, windows)))]
+    let _ = (path, time);
+    Ok(())
+}
+
 impl Storage for FsStorage {
     /// `<name>.zdbold` present with no target is the one case that holds
     /// data: a save died between its two renames and that directory is the
@@ -488,6 +509,19 @@ impl Storage for FsStorage {
         self.journal.is_dir()
     }
 
+    fn journal_changed_since_save(&self) -> bool {
+        let directory = if self.target.exists() {
+            &self.target
+        } else {
+            &self.replaced
+        };
+        changed_after(&self.journal, &directory.join("manifest.json"))
+    }
+
+    fn journal_changed_since_segment(&self, number: u64) -> bool {
+        changed_after(&self.journal, &self.journal.join(segment_file_name(number)))
+    }
+
     /// The journal's directory is synced once it is emptied, and the folder
     /// it sits in once it is there, so neither a segment of the journal it
     /// replaces nor the loss of its own name can meet a later load.
@@ -529,6 +563,10 @@ impl Storage for FsStorage {
 
     fn remove_legacy_journal(&self) -> io::Result<()> {
         fs::remove_file(&self.legacy_journal)
+    }
+
+    fn set_legacy_journal_aside(&self, folder: &str) -> io::Result<()> {
+        move_into(&self.legacy_journal, &self.journal, folder)
     }
 
     fn sync_in_place(&self) -> io::Result<()> {
@@ -689,26 +727,27 @@ fn acquire(file: &File, mode: LockMode) -> Result<(), std::fs::TryLockError> {
     }
 }
 
-/// The lock files a process holds open, each beside the number its guard
-/// carries.
-type LockFileList = Vec<(u64, File)>;
+/// A lock file, open until its guard is dropped. The lock around it is held
+/// for the moment in which [`take_out`] takes the file.
+#[allow(clippy::disallowed_types)]
+type LockFile = std::sync::Mutex<Option<File>>;
 
-/// [`LockFileList`] behind the lock that every opening, closing and fork of
-/// a lock file takes.
+/// The lock files a process holds open, each shared with its guard.
+type LockFileList = Vec<Arc<LockFile>>;
+
+/// [`LockFileList`] behind the lock that every opening of a lock file and
+/// every fork takes.
 #[allow(clippy::disallowed_types)]
 type LockFiles = std::sync::Mutex<LockFileList>;
 
 /// This process's lock files.
 ///
-/// A file is kept here and not in its guard, so that a child forked from the
-/// process can close its copy of every one, wherever the guard that owns it
-/// lives. A lock on an open file goes only when the file is unlocked or the
-/// last copy of it is closed, so the child's close leaves the parent's lock
-/// held, and the lock then goes with the parent alone.
+/// A file is kept here as well as in its guard, so that a child forked from
+/// the process can close its copy of every one, wherever the guard that owns
+/// it lives. A lock on an open file goes only when the file is unlocked or
+/// the last copy of it is closed, so the child's close leaves the parent's
+/// lock held, and the lock then goes with the parent alone.
 static LOCK_FILES: LockFiles = LockFiles::new(Vec::new());
-
-/// The number the next lock file is kept under.
-static NEXT_LOCK_FILE: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     /// This process's lock files, while the thread that forks holds them
@@ -718,10 +757,14 @@ thread_local! {
 }
 
 /// Hold this process's lock files from just before a fork, so that no other
-/// thread opens or closes one while the process is copied. After the fork the
-/// parent lets them go through [`release_lock_files_after_fork`] and the
-/// child closes its copies through [`close_lock_files_in_forked_child`]. The
+/// thread opens one while the process is copied. After the fork the parent
+/// lets them go through [`release_lock_files_after_fork`] and the child
+/// closes its copies through [`close_lock_files_in_forked_child`]. The
 /// binding calls all three from `os.register_at_fork`.
+///
+/// This waits for another thread that holds them for a fork of its own. That
+/// thread runs Python code before it lets them go, so the caller releases the
+/// interpreter for this call.
 pub fn hold_lock_files_for_fork() {
     HELD_FOR_FORK.with(|slot| {
         let mut slot = slot.borrow_mut();
@@ -738,6 +781,27 @@ pub fn release_lock_files_after_fork() {
     drop(held);
 }
 
+/// How long [`wait_for_fork`] waits at most.
+const LONGEST_WAIT_FOR_FORK: Duration = Duration::from_secs(5);
+
+/// Wait for the end of a fork that another thread is making, which holds this
+/// process's lock files. The caller releases the interpreter for this call, as
+/// for [`hold_lock_files_for_fork`].
+///
+/// A hook that the program runs before the fork can wait for the calling
+/// thread, so this gives up after [`LONGEST_WAIT_FOR_FORK`].
+pub fn wait_for_fork() {
+    if HELD_FOR_FORK.with(|slot| slot.borrow().is_some()) {
+        return;
+    }
+    let since = Instant::now();
+    while matches!(LOCK_FILES.try_lock(), Err(TryLockError::WouldBlock))
+        && since.elapsed() < LONGEST_WAIT_FOR_FORK
+    {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 /// Close, in a child just forked, the child's copy of every lock file the
 /// parent held open. The parent keeps every lock, since a close releases a
 /// lock only with the last copy of its file, and the child holds none, so a
@@ -748,68 +812,57 @@ pub fn release_lock_files_after_fork() {
 /// nothing holds them they are taken here, unless a thread the child does not
 /// have held them at the fork, and then the child keeps its copies.
 pub fn close_lock_files_in_forked_child() {
-    let copies = match HELD_FOR_FORK.with(|slot| slot.borrow_mut().take()) {
-        Some(mut held) => std::mem::take(&mut *held),
-        None => try_with_lock_files(std::mem::take).unwrap_or_default(),
-    };
-    drop(copies);
-}
-
-/// Run `f` through the hold this thread has taken for a fork, where it has
-/// one, so that a lock taken or dropped there before the fork does not wait
-/// on itself, and hand `f` back where it has none.
-fn through_fork_hold<R, F>(f: F) -> Result<R, F>
-where
-    F: FnOnce(&mut LockFileList) -> R,
-{
-    HELD_FOR_FORK.with(|slot| match slot.borrow_mut().as_mut() {
-        Some(held) => Ok(f(held)),
-        None => Err(f),
-    })
-}
-
-/// Run `f` over this process's lock files, waiting for them where another
-/// thread has them.
-fn with_lock_files<R>(f: impl FnOnce(&mut LockFileList) -> R) -> R {
-    through_fork_hold(f)
-        .unwrap_or_else(|f| f(&mut LOCK_FILES.lock().unwrap_or_else(PoisonError::into_inner)))
-}
-
-/// Run `f` over this process's lock files unless another thread has them,
-/// which a child forked from the process cannot wait out, since that thread
-/// is not in the child.
-fn try_with_lock_files<R>(f: impl FnOnce(&mut LockFileList) -> R) -> Option<R> {
-    match through_fork_hold(f) {
-        Ok(result) => Some(result),
-        Err(f) => match LOCK_FILES.try_lock() {
-            Ok(mut held) => Some(f(&mut held)),
-            Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(f(&mut poisoned.into_inner())),
-            Err(std::sync::TryLockError::WouldBlock) => None,
-        },
+    let held = HELD_FOR_FORK.with(|slot| slot.borrow_mut().take());
+    let held = held.or_else(|| match LOCK_FILES.try_lock() {
+        Ok(held) => Some(held),
+        Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    });
+    let files = held.map(|mut held| std::mem::take(&mut *held));
+    for file in files.unwrap_or_default() {
+        drop(take_out(&file));
     }
 }
 
-/// Keep `file` among this process's lock files, and give the guard whose drop
-/// closes it.
+/// Run `f` over this process's lock files, waiting for them where another
+/// thread has them. A thread that holds them for a fork goes through that
+/// hold, so that a lock it takes before the fork does not wait on itself.
+fn with_lock_files<R>(f: impl FnOnce(&mut LockFileList) -> R) -> R {
+    HELD_FOR_FORK.with(|slot| match slot.borrow_mut().as_mut() {
+        Some(held) => f(held),
+        None => f(&mut LOCK_FILES.lock().unwrap_or_else(PoisonError::into_inner)),
+    })
+}
+
+/// Take the open file out of `file`, where it is still there. In a child, a
+/// thread that was inside this call at the fork is gone, and then the child
+/// keeps its copy.
+fn take_out(file: &LockFile) -> Option<File> {
+    file.try_lock().ok()?.take()
+}
+
+/// Keep `file` among this process's lock files, in place of those whose guard
+/// is gone, and give the guard whose drop closes it.
 fn keep(files: &mut LockFileList, file: File, mode: LockMode) -> FsLock {
-    let id = NEXT_LOCK_FILE.fetch_add(1, Ordering::Relaxed);
-    files.push((id, file));
+    files.retain(|kept| Arc::strong_count(kept) > 1);
+    let file = Arc::new(LockFile::new(Some(file)));
+    files.push(Arc::clone(&file));
     FsLock {
-        id,
+        file,
         mode,
-        process: std::process::id(),
+        process: Process::current(),
     }
 }
 
 /// A lock held through an open lock file, which this process's lock files
-/// keep under `id`. Dropping it in the process that took it unlocks the file
+/// keep as well. Dropping it in the process that took it unlocks the file
 /// and closes it; see [`LockGuard`].
 #[derive(Debug)]
 struct FsLock {
-    id: u64,
+    file: Arc<LockFile>,
     mode: LockMode,
     /// The process that took the lock.
-    process: u32,
+    process: Process,
 }
 
 impl LockGuard for FsLock {
@@ -824,32 +877,18 @@ impl LockGuard for FsLock {
 /// unlocks, since the open file it shares with the parent carries the
 /// parent's lock. A child forked from the process that took the lock has
 /// closed its copy already where the fork went through `os.register_at_fork`,
-/// and then the drop finds nothing to close. A child does not wait for the
-/// lock files, which a thread it does not have may hold, and keeps its copy
-/// where another thread had them.
+/// and then the drop finds nothing to close. The drop waits for no other
+/// thread, so an index can be dropped while the process forks.
 impl Drop for FsLock {
     fn drop(&mut self) {
-        let id = self.id;
-        let take = move |files: &mut LockFileList| {
-            files
-                .iter()
-                .position(|(kept, _)| *kept == id)
-                .map(|at| files.swap_remove(at).1)
+        let Some(file) = take_out(&self.file) else {
+            return;
         };
-        let file = if std::process::id() == self.process {
-            with_lock_files(|files| {
-                let file = take(files);
-                if let Some(file) = &file {
-                    // Where the unlock fails, the close still releases the
-                    // lock once no child holds a copy.
-                    let _ = file.unlock();
-                }
-                file
-            })
-        } else {
-            try_with_lock_files(take).flatten()
-        };
-        drop(file);
+        if Process::current() == self.process {
+            // Where the unlock fails, the close still releases the lock once
+            // no child holds a copy.
+            let _ = file.unlock();
+        }
     }
 }
 
@@ -884,7 +923,7 @@ impl JournalDir for FsJournalDir {
     }
 
     /// An entry whose name is not a segment's is left where it is. One that
-    /// is not the repair's `quarantine` folder is logged, once a listing.
+    /// is not the `quarantine` folder is logged, once a listing.
     fn segments(&self) -> io::Result<Vec<u64>> {
         let mut numbers = Vec::new();
         let mut others = Vec::new();
@@ -925,8 +964,44 @@ impl JournalDir for FsJournalDir {
         Ok(Box::new(FsJournalFile { file }))
     }
 
+    /// The permission is the owner's write bit on Linux and macOS, where a
+    /// segment in a folder that takes no write from anyone is left as it is.
+    /// It is the read-only attribute on Windows.
+    fn permit_writes(&self, number: u64, permitted: bool) -> io::Result<bool> {
+        let path = self.segment_path(number);
+        let held = fs::metadata(&path)?.permissions();
+        let mut given = held.clone();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if permitted && fs::metadata(&self.path)?.permissions().readonly() {
+                return Ok(false);
+            }
+            let others = held.mode() & !0o200;
+            given.set_mode(if permitted { others | 0o200 } else { others });
+        }
+        #[cfg(not(unix))]
+        given.set_readonly(!permitted);
+        if given == held {
+            return Ok(false);
+        }
+        fs::set_permissions(&path, given)?;
+        Ok(true)
+    }
+
+    fn mark_changed(&self, number: u64) -> io::Result<()> {
+        set_changed(&self.path, changed(&self.segment_path(number))?)
+    }
+
     fn remove_segment(&self, number: u64) -> io::Result<()> {
-        fs::remove_file(self.segment_path(number))
+        match fs::remove_file(self.segment_path(number)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            removed => removed,
+        }
+    }
+
+    fn set_segment_aside(&self, number: u64, folder: &str) -> io::Result<()> {
+        move_into(&self.segment_path(number), &self.path, folder)
     }
 
     fn sync(&self) -> io::Result<()> {
@@ -937,8 +1012,15 @@ impl JournalDir for FsJournalDir {
         self.path.join(segment_file_name(number))
     }
 
+    /// The journal's directory keeps its time, so where a load stops or fails
+    /// after this, the next one reads the same signs of a loss.
     fn create_quarantine(&self, folder: &str) -> io::Result<()> {
-        fs::create_dir_all(self.path.join(QUARANTINE).join(folder))
+        let before = changed(&self.path);
+        fs::create_dir_all(self.path.join(QUARANTINE).join(folder))?;
+        if let Ok(before) = before {
+            let _ = set_changed(&self.path, before);
+        }
+        Ok(())
     }
 
     fn quarantine(&self) -> Box<dyn Dir> {
@@ -969,9 +1051,16 @@ impl JournalDir for FsJournalDir {
     }
 }
 
-/// The folder under the journal's directory a repair copies what it sets
-/// aside into, one folder a repair.
+/// The folder under the journal's directory that takes what a load sets
+/// aside, one folder a repair, and one for each kind of file a load moves.
 const QUARANTINE: &str = "quarantine";
+
+/// Move `file` under its own name into the folder `folder` of the quarantine
+/// of the journal at `journal`.
+fn move_into(file: &Path, journal: &Path, folder: &str) -> io::Result<()> {
+    let name = file.file_name().unwrap_or_default();
+    fs::rename(file, journal.join(QUARANTINE).join(folder).join(name))
+}
 
 /// The staging directory, and the move that puts it in place. See
 /// [`FsStorage`] for what the move is on each platform.
@@ -1030,6 +1119,7 @@ impl Staged for FsStaged {
                 target: self.target.clone(),
                 error: error.to_string(),
                 kept: Some(self.replaced.clone()),
+                journaled: false,
             })?;
             remove_tree(&self.replaced, "the index this save replaced").ok();
         } else {
@@ -1043,6 +1133,7 @@ impl Staged for FsStaged {
                 target: self.target.clone(),
                 error: error.to_string(),
                 kept: None,
+                journaled: false,
             })?;
         }
         Ok(())
@@ -1104,13 +1195,14 @@ fn sync_directory(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// A directory opened for its sync, to read as Linux and macOS take it.
+/// A directory opened for its sync or its time, to read as Linux and macOS
+/// take it.
 #[cfg(unix)]
 fn open_directory(path: &Path) -> io::Result<File> {
     File::open(path)
 }
 
-/// A directory opened for its sync, with write access and
+/// A directory opened for its sync or its time, with write access and
 /// `FILE_FLAG_BACKUP_SEMANTICS`, whose value is `0x0200_0000`.
 #[cfg(windows)]
 fn open_directory(path: &Path) -> io::Result<File> {
@@ -1460,6 +1552,119 @@ mod tests {
         ));
     }
 
+    /// The journal's directory changed after the save where its time is later
+    /// than the time of the `manifest.json` in the directory in place, or in
+    /// the one a save left aside where none is in place. It did not where the
+    /// two times are equal, where it is earlier, and where either is absent.
+    /// The directory takes the time of a segment that it is given, and keeps
+    /// its own where a folder is made in the quarantine.
+    #[test]
+    fn the_journals_directory_changed_after_the_save_where_its_time_is_later() {
+        use std::time::{Duration, SystemTime};
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("index.zdb");
+        let aside = tmp.path().join("index.zdb.zdbold");
+        let storage = FsStorage::at(&target).unwrap();
+        let save_at = |directory: &Path, time: SystemTime| {
+            fs::create_dir_all(directory).unwrap();
+            let manifest = File::create(directory.join("manifest.json")).unwrap();
+            manifest.set_modified(time).unwrap();
+        };
+        fs::create_dir(storage.journal_path()).unwrap();
+        assert!(!storage.journal_changed_since_save());
+
+        let journal = fs::metadata(storage.journal_path()).unwrap();
+        let journal = journal.modified().unwrap();
+        let hour = Duration::from_secs(3600);
+        for (saved, changed) in [
+            (journal - hour, true),
+            (journal, false),
+            (journal + hour, false),
+        ] {
+            save_at(&target, saved);
+            assert_eq!(storage.journal_changed_since_save(), changed);
+        }
+        let dir = storage.journal_dir();
+        let segment = File::create(dir.segment_path(1)).unwrap();
+        segment.set_modified(journal - hour).unwrap();
+        assert!(storage.journal_changed_since_segment(1));
+        dir.mark_changed(1).unwrap();
+        assert!(!storage.journal_changed_since_segment(1));
+        save_at(&target, journal - hour);
+        dir.create_quarantine("a-aside").unwrap();
+        assert!(!storage.journal_changed_since_save());
+        save_at(&target, journal + hour);
+        save_at(&aside, journal - hour - hour);
+        assert!(!storage.journal_changed_since_save());
+        fs::remove_dir_all(&target).unwrap();
+        assert!(storage.journal_changed_since_save());
+        fs::remove_dir_all(storage.journal_path()).unwrap();
+        assert!(!storage.journal_changed_since_save());
+    }
+
+    /// A segment is given the write permission of its owner, which is one bit
+    /// on Linux and macOS, and has it taken back. One that has it is left, and
+    /// so is one in a folder that takes no write on Linux and macOS.
+    #[test]
+    fn a_segment_is_given_its_owners_write_permission_and_has_it_taken_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = FsStorage::at(&tmp.path().join("index.zdb")).unwrap();
+        storage.create_journal().unwrap();
+        let dir = storage.journal_dir();
+        drop(dir.create_segment(1).unwrap());
+        let held = || fs::metadata(dir.segment_path(1)).unwrap().permissions();
+        assert!(!dir.permit_writes(1, true).unwrap());
+        let mut refusing = held();
+        refusing.set_readonly(true);
+        fs::set_permissions(dir.segment_path(1), refusing.clone()).unwrap();
+        assert!(dir.permit_writes(1, true).unwrap());
+        dir.open_segment(1).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(held().mode(), refusing.mode() | 0o200);
+        }
+        assert!(dir.permit_writes(1, false).unwrap());
+        assert_eq!(held(), refusing);
+        #[cfg(unix)]
+        {
+            let folder = storage.journal_path();
+            let open = fs::metadata(folder).unwrap().permissions();
+            let mut locked = open.clone();
+            locked.set_readonly(true);
+            fs::set_permissions(folder, locked).unwrap();
+            assert!(!dir.permit_writes(1, true).unwrap());
+            assert_eq!(held(), refusing);
+            fs::set_permissions(folder, open).unwrap();
+        }
+        assert!(dir.permit_writes(2, true).is_err());
+        assert!(dir.permit_writes(1, true).unwrap());
+    }
+
+    /// The journal's directory changed after one of its segments where its
+    /// time is later than the segment's. It did not where the two times are
+    /// equal, where it is earlier, and where the segment is absent.
+    #[test]
+    fn the_journals_directory_changed_after_a_segment_where_its_time_is_later() {
+        use std::time::Duration;
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = FsStorage::at(&tmp.path().join("index.zdb")).unwrap();
+        fs::create_dir(storage.journal_path()).unwrap();
+        let segment = File::create(storage.journal_dir().segment_path(1)).unwrap();
+        let journal = fs::metadata(storage.journal_path()).unwrap();
+        let journal = journal.modified().unwrap();
+        let hour = Duration::from_secs(3600);
+        for (written, changed) in [
+            (journal - hour, true),
+            (journal, false),
+            (journal + hour, false),
+        ] {
+            segment.set_modified(written).unwrap();
+            assert_eq!(storage.journal_changed_since_segment(1), changed);
+        }
+        assert!(!storage.journal_changed_since_segment(2));
+    }
+
     /// A segment is named by its first sequence in twenty digits, so the
     /// names sort in sequence order, and nothing else reads as a segment.
     #[test]
@@ -1492,8 +1697,8 @@ mod tests {
 
     /// The journal's directory lists its segments in order and leaves every
     /// other entry where it is, a segment is created once, opened, read and
-    /// removed by its number, and creating the journal again empties it of
-    /// segments alone.
+    /// removed by its number, one that is not there counts as removed, and
+    /// creating the journal again empties it of segments alone.
     #[test]
     fn the_journal_directory_holds_segments_by_number() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1521,6 +1726,7 @@ mod tests {
         open.set_len(8).unwrap();
         assert_eq!(dir.read_segment(7).unwrap(), 7u64.to_le_bytes());
         drop(open);
+        dir.remove_segment(1).unwrap();
         dir.remove_segment(1).unwrap();
         assert_eq!(dir.segments().unwrap(), vec![7, 12]);
         assert_eq!(
@@ -1652,6 +1858,35 @@ mod tests {
             ["a-3", "b-9"],
             "emptying the journal of segments leaves the quarantine"
         );
+    }
+
+    /// A segment and the journal of format version 1 move whole into a folder
+    /// of the quarantine under their own names, and stand where they were no
+    /// more. A move into a folder that is not there changes nothing.
+    #[test]
+    fn a_file_set_aside_keeps_its_bytes_in_the_quarantine() {
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = FsStorage::at(&tmp.path().join("index.zdb")).unwrap();
+        storage.create_journal().unwrap();
+        let journal = storage.journal_dir();
+        let segment = journal.create_segment(5).unwrap();
+        segment.write_all(b"records").unwrap();
+        drop(segment);
+        fs::write(storage.legacy_journal_path(), b"older records").unwrap();
+        journal.set_segment_aside(5, "a-aside").unwrap_err();
+        storage.set_legacy_journal_aside("b-aside").unwrap_err();
+        assert_eq!(journal.segments().unwrap(), [5]);
+        assert!(storage.legacy_journal_exists());
+
+        journal.create_quarantine("a-aside").unwrap();
+        journal.create_quarantine("b-aside").unwrap();
+        journal.set_segment_aside(5, "a-aside").unwrap();
+        storage.set_legacy_journal_aside("b-aside").unwrap();
+        assert!(journal.segments().unwrap().is_empty());
+        assert!(!storage.legacy_journal_exists());
+        let read = |name: &str| journal.quarantine().read(name).unwrap();
+        assert_eq!(read("a-aside/00000000000000000005.zdbseg"), b"records");
+        assert_eq!(read("b-aside/index.zdb.zdbwal"), b"older records");
     }
 
     /// A sync of the journal's directory that fails after it is created or
@@ -2063,6 +2298,26 @@ mod tests {
         );
         drop(second);
         holder(&storage, LockMode::Shared).unwrap();
+    }
+
+    /// A guard that another thread drops while the lock files are held for a
+    /// fork lets its lock go before the end of the hold.
+    #[test]
+    fn a_guard_dropped_beside_a_hold_for_a_fork_does_not_wait_for_it() {
+        let _alone = alone();
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = FsStorage::at(&tmp.path().join("index.zdb")).unwrap();
+        let guard = holder(&storage, LockMode::Exclusive).unwrap();
+        hold_lock_files_for_fork();
+        let (say, said) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(guard);
+            say.send(())
+        });
+        said.recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the drop ends during the hold");
+        holder(&storage, LockMode::Exclusive).unwrap();
+        release_lock_files_after_fork();
     }
 
     /// Held for a fork and let go in the parent, the lock files are as they

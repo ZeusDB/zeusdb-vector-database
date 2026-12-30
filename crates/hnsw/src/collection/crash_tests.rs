@@ -34,23 +34,26 @@
 //!
 //! # The matrix
 //!
-//! Thirty-seven points: eleven inside an `add`, three of them reached only
+//! Fifty-one points: eleven inside an `add`, three of them reached only
 //! where its commit fails and one only where it replaces a held record, two
-//! in a roll by size, ten inside a checkpoint, five inside a backup, four
+//! in a roll by size, eleven inside a checkpoint, five inside a backup, four
 //! inside the upgrade of a journal of format version 1, three inside a
-//! repair, one with the lock held, and one inside the close-up on removal.
-//! The script's segments roll at a
-//! length set so its last step passes it and no earlier step does. The
-//! ordinary gate runs a reduced matrix, which reaches every point at least
-//! once: the add, overwrite, roll, checkpoint and backup points under the
-//! per-call arm, the backup points at the second backup, the three failing
-//! points under the failing arm at each step it fails, the lock, the upgrade
-//! over one fixture, the repair of one class of damage and the close-up on
-//! removal under the per-call arm. `ZEUSDB_KILL_MATRIX=full` runs every point
-//! at every step under the three durability arms, the three failing points
-//! at each step the failing arm fails and every point of every step after
-//! the first it fails under that arm, the upgrade over every fixture, the
-//! repair of every class and the close-up under the three durability arms.
+//! repair, nine where a load sets a journal's files aside, two where a
+//! segment is created, two where a load deletes the segment it passed over,
+//! one with the lock held, and one inside the close-up on removal. The
+//! script's segments roll at a length set so its last step passes it and no
+//! earlier step does. The ordinary gate runs a reduced matrix, which reaches
+//! every point at least once: the add, overwrite, roll, checkpoint and backup
+//! points under the per-call arm, the backup points at the second backup, the
+//! three failing points under the failing arm at each step it fails, the lock,
+//! the upgrade over one fixture, the repair of one class of damage, three
+//! states with the files of another save and the close-up on removal under the
+//! per-call arm. `ZEUSDB_KILL_MATRIX=full` runs every point at every step
+//! under the three durability arms, the three failing points at each step the
+//! failing arm fails and every point of every step after the first it fails
+//! under that arm, the upgrade over every fixture, the repair of every class,
+//! every state with the files of another save and the close-up under the three
+//! durability arms.
 //!
 //! # The close-up on removal
 //!
@@ -99,6 +102,24 @@
 //! marker, and the bytes set aside equal to the bytes the cut took, or to
 //! the stale segment whole.
 //!
+//! # The files of another save
+//!
+//! After each stop of the script and of an upgrade, the folder of the
+//! quarantine holds whole each file that the journal held and that follows
+//! another save, and a stop that leaves none makes no such folder.
+//!
+//! A load can stop too. Each case of its own leaves files of another save
+//! beside a directory, by a child that stops in a checkpoint or an upgrade
+//! or by hand, and a second child then loads the directory, armed at a point
+//! where that load moves the files, where it creates the directory's own
+//! segment, where it deletes the segment that it passed over, or in the
+//! checkpoint that it takes. Each of those files that holds a byte past its
+//! header stands whole at every step, in the journal or in the quarantine. A
+//! load, a second one, a repair and a load again each hold every record and no
+//! other. They warn of the files where neither a stopped save nor a stopped
+//! upgrade explains them and one was still to move, and of a later save while
+//! its segment was still to go, and otherwise do not.
+//!
 //! # How the child is run
 //!
 //! The parent spawns this test binary again with `--exact` naming the child
@@ -115,15 +136,17 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 use zeusdb_vector_core::{
-    InsertParts, KillPoint, LockFailure, LockMode, Locked, Operation, Storage,
-    JOURNAL_RECORD_OVERHEAD_BYTES, SEGMENT_HEADER_BYTES,
+    read_segment_header, FsStorage, InsertParts, KillPoint, LockFailure, LockMode, Locked,
+    Operation, Storage, JOURNAL_RECORD_HEADER_BYTES, JOURNAL_RECORD_OVERHEAD_BYTES,
+    SEGMENT_HEADER_BYTES,
 };
 
-use crate::journal::{Durability, JournalPolicy};
+use crate::journal::{journal_path, Durability, JournalPolicy, Note};
 
 use super::journal_support::{
-    copy_fixture, damaged_journal, holds_fixture, manifest, quarantine_of, sink_over,
-    FaultyStorage, DAMAGED_CALL_RECORDS, REPAIR_CLASSES,
+    copy_fixture, copy_journaled, copy_tree, damaged_journal, expected_of, files_under,
+    holds_fixture, manifest, put_back, quarantine_of, set_aside, sink_over, with_an_earlier_record,
+    FaultyStorage, Segments, TempDir, DAMAGED_CALL_RECORDS, FIXTURES, REPAIR_CLASSES,
 };
 use super::{Collection, Declaration, Int8Scale, ParsedRecord, QuantizationConfig, StorageMode};
 
@@ -169,6 +192,7 @@ const SCRIPT: &[Step] = &[
     Step::Remove(&[1]),
     Step::Add(&[8, 9, 10, 11, 12]),
     Step::Update(2),
+    Step::Checkpoint,
     Step::Checkpoint,
     Step::Backup,
     Step::Add(&[13, 14]),
@@ -312,10 +336,10 @@ impl Shape {
 
 /// The steps whose commit the failing arm fails, being an `add` and the
 /// first overwrite.
-const FAILING_STEPS: [usize; 2] = [5, 10];
+const FAILING_STEPS: [usize; 2] = [5, 11];
 
 /// The step that passes the segment's roll length.
-const ROLL_STEP: usize = 14;
+const ROLL_STEP: usize = 15;
 
 /// The points inside an `add` whose commit holds, in the order the call
 /// reaches them.
@@ -331,7 +355,7 @@ const ADD_POINTS: &[KillPoint] = &[
 
 /// The points inside an `add` that replaces held records, in the order the
 /// call reaches them.
-const OVERWRITE_POINTS: &[KillPoint] = &[
+pub(super) const OVERWRITE_POINTS: &[KillPoint] = &[
     KillPoint::AddBeforeFirstAppend,
     KillPoint::AddMidAppend,
     KillPoint::OverwriteAfterRemovalAppend,
@@ -352,7 +376,9 @@ const FAILING_POINTS: &[KillPoint] = &[
 /// The points of a roll by size.
 const ROLL_POINTS: &[KillPoint] = &[KillPoint::RollAfterSeal, KillPoint::RollAfterCreate];
 
-/// The points inside a checkpoint, in the order the call reaches them.
+/// The points inside a checkpoint, in the order the call reaches them. One
+/// with no change since the last writes a header and deletes no segment, and
+/// any other creates its segment.
 const CHECKPOINT_POINTS: &[KillPoint] = &[
     KillPoint::CheckpointBeforeSave,
     KillPoint::SaveAfterArtefacts,
@@ -361,6 +387,7 @@ const CHECKPOINT_POINTS: &[KillPoint] = &[
     KillPoint::SaveBetweenRenames,
     KillPoint::SaveAfterCommit,
     KillPoint::CheckpointAfterSaveBeforeRoll,
+    KillPoint::CheckpointAfterHeader,
     KillPoint::CheckpointAfterRoll,
     KillPoint::CheckpointMidDelete,
     KillPoint::CheckpointAfterDelete,
@@ -389,6 +416,60 @@ const REPAIR_POINTS: &[KillPoint] = &[
     KillPoint::RepairAfterCut,
     KillPoint::RepairAfterCheckpoint,
 ];
+
+/// The points at which a load moves segments into the quarantine.
+const MOVE_POINTS: &[KillPoint] = &[
+    KillPoint::AsideBeforeMove,
+    KillPoint::AsideMidMove,
+    KillPoint::AsideAfterMove,
+    KillPoint::AsideAfterSync,
+];
+
+/// The points at which a load copies the segment whose name the new one
+/// takes, and writes over it.
+const COPY_POINTS: &[KillPoint] = &[
+    KillPoint::AsideBeforeCopy,
+    KillPoint::AsideAfterCopy,
+    KillPoint::AsideAfterCut,
+    KillPoint::CheckpointAfterHeader,
+];
+
+/// The points at which a load moves a journal of format version 1.
+const LEGACY_POINTS: &[KillPoint] = &[
+    KillPoint::AsideLegacyBeforeMove,
+    KillPoint::AsideLegacyAfterMove,
+];
+
+/// The points at which a load creates the directory's own segment.
+const CREATE_POINTS: &[KillPoint] = &[KillPoint::SegmentAfterCreate, KillPoint::SegmentAfterHeader];
+
+/// The points at which a load deletes the segment that it passed over.
+const PASSED_OVER_POINTS: &[KillPoint] = &[
+    KillPoint::PassedOverBeforeDelete,
+    KillPoint::PassedOverAfterDelete,
+];
+
+/// The states with the files of another save, each with the lists of the
+/// points that load reaches; see [`left_beside`].
+const ASIDE_STATES: [(&str, &[&[KillPoint]]); 10] = [
+    ("namesake", &[COPY_POINTS, MOVE_POINTS]),
+    ("upgrade", &[LEGACY_POINTS]),
+    ("later", &[CREATE_POINTS, PASSED_OVER_POINTS]),
+    ("later-twice", &[CREATE_POINTS, PASSED_OVER_POINTS]),
+    (
+        "later-and-old",
+        &[CREATE_POINTS, MOVE_POINTS, PASSED_OVER_POINTS],
+    ),
+    ("save", &[&[KillPoint::CheckpointAfterHeader], MOVE_POINTS]),
+    ("histories", &[MOVE_POINTS]),
+    ("skipped", &[LEGACY_POINTS]),
+    ("abort", &[MOVE_POINTS, CHECKPOINT_POINTS]),
+    ("repair", &[MOVE_POINTS, CHECKPOINT_POINTS, REPAIR_POINTS]),
+];
+
+/// How many of those states the reduced matrix runs, which reach every point
+/// that sets a file aside, creates a segment or deletes one passed over.
+const REDUCED_ASIDE_STATES: usize = 4;
 
 /// The corpus, drawn the same way in every process, so the parent knows what
 /// vector each record was given.
@@ -499,7 +580,7 @@ fn record_lengths(vectors: &[Vec<f32>]) -> (u64, u64) {
 
 /// The length the child's segments roll at: thirteen of the script's
 /// inserts and four commits past a segment's header. The segment after the
-/// second checkpoint takes eleven inserts, two removals and four commits by
+/// last checkpoint takes eleven inserts, two removals and four commits by
 /// the second backup, short of it, and passes it at the last step, as the
 /// failing arm's segment after its last checkpoint does with six inserts,
 /// one removal and two commits before the last step. Every earlier segment
@@ -528,6 +609,7 @@ const ENV_MATRIX: &str = "ZEUSDB_KILL_MATRIX";
 const ENV_UPGRADE: &str = "ZEUSDB_KILL_UPGRADE";
 const ENV_REPAIR: &str = "ZEUSDB_KILL_REPAIR";
 const ENV_SHAPE: &str = "ZEUSDB_KILL_SHAPE";
+const ENV_ROLL: &str = "ZEUSDB_KILL_ROLL";
 
 /// Set where the parent asks the child for its error mode and nothing else.
 const ENV_ERROR_MODE: &str = "ZEUSDB_KILL_ERROR_MODE";
@@ -545,7 +627,7 @@ const QUIET_ABORT_MODE: u32 = 0x0001 | 0x0002;
 /// mode then in force. The child calls it before it arms a kill point, so an
 /// abort it takes leaves nothing behind whatever error mode it inherited.
 #[cfg(windows)]
-fn abort_quietly() -> u32 {
+pub(super) fn abort_quietly() -> u32 {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetErrorMode() -> u32;
@@ -862,10 +944,14 @@ fn the_kill_matrixs_child() {
     let shape = Shape::from_name(&std::env::var(ENV_SHAPE).unwrap_or_default());
     let vectors = corpus();
     let durability = durability(&arm);
-    zeusdb_vector_core::set_segment_roll_bytes(roll_length(&vectors));
+    let roll = std::env::var(ENV_ROLL)
+        .ok()
+        .and_then(|roll| roll.parse().ok());
+    zeusdb_vector_core::set_segment_roll_bytes(roll.unwrap_or_else(|| roll_length(&vectors)));
 
-    // An upgrade case loads a copy of a fixture, and a repair case a
-    // damaged journal with a repair, each armed inside the load.
+    // An upgrade case loads a copy of a fixture, a repair case a damaged
+    // journal with a repair, and a case of files set aside a directory with
+    // such files beside it, each armed inside the load.
     let policy = if std::env::var(ENV_UPGRADE).is_ok() {
         Some(JournalPolicy::Replay(Durability::PerCall))
     } else if std::env::var(ENV_REPAIR).is_ok() {
@@ -878,8 +964,9 @@ fn the_kill_matrixs_child() {
             zeusdb_vector_core::kill_arm(point, &marker);
         }
         let opened = Collection::recover_with(&dir.to_string_lossy(), None, policy);
+        let ended = opened.and_then(|(opened, _)| opened.end_load());
         zeusdb_vector_core::kill_disarm();
-        opened.expect("the directory opens");
+        ended.expect("the directory opens");
         return;
     }
 
@@ -899,8 +986,12 @@ fn the_kill_matrixs_child() {
     } else {
         let collection = Collection::build(declaration(), shape.quantization(&declaration()));
         let _ = std::fs::remove_file(&acknowledgements);
-        if point == Some(KillPoint::LockHeld) {
-            zeusdb_vector_core::kill_arm(KillPoint::LockHeld, &marker);
+        // The lock's point and a target that names no step are reached
+        // inside the call that opens the journal, before the script.
+        if let Some(point) = point {
+            if target_step.is_none() || point == KillPoint::LockHeld {
+                zeusdb_vector_core::kill_arm(point, &marker);
+            }
         }
         if arm == "fail" {
             let storage = FaultyStorage::at(&dir);
@@ -1048,8 +1139,9 @@ fn the_kill_matrixs_child() {
 // ============================================================================
 
 /// One case of the matrix, being an arm, a step of the script and a point
-/// inside it, a fixture and a point inside its upgrade, or a class of
-/// damage and a point inside its repair.
+/// inside it, a fixture and a point inside its upgrade, a class of damage
+/// and a point inside its repair, or a state with the files of another save
+/// and a point inside its load.
 #[derive(Clone, Debug)]
 struct Case {
     arm: &'static str,
@@ -1057,12 +1149,16 @@ struct Case {
     point: KillPoint,
     fixture: Option<&'static str>,
     repair: Option<&'static str>,
+    aside: Option<&'static str>,
     shape: Shape,
 }
 
 /// What a case is called in the matrix's lines and its folders.
 fn case_name(case: &Case) -> String {
     let point = case.point.name().replace(':', "_");
+    if let Some(state) = case.aside {
+        return format!("aside-{state}-{point}");
+    }
     match (case.fixture, case.repair) {
         (Some(fixture), _) => format!("upgrade-{fixture}-{point}"),
         (None, Some(class)) => format!("repair-{class}-{point}"),
@@ -1077,7 +1173,16 @@ fn points_of(step: usize) -> Vec<KillPoint> {
     let mut points: Vec<KillPoint> = match &SCRIPT[step] {
         Step::Add(_) => ADD_POINTS.to_vec(),
         Step::Overwrite(_) => OVERWRITE_POINTS.to_vec(),
-        Step::Checkpoint => CHECKPOINT_POINTS.to_vec(),
+        Step::Checkpoint => {
+            let follows_a_checkpoint = SCRIPT[step - 1] == Step::Checkpoint;
+            let passed_over = if follows_a_checkpoint {
+                KillPoint::CheckpointMidDelete
+            } else {
+                KillPoint::CheckpointAfterHeader
+            };
+            let reached = CHECKPOINT_POINTS.iter().copied();
+            reached.filter(|point| *point != passed_over).collect()
+        }
         Step::Backup => BACKUP_POINTS.to_vec(),
         Step::Remove(_) | Step::Update(_) => Vec::new(),
         Step::RemoveBase => vec![KillPoint::RemovalMidCloseUp],
@@ -1098,6 +1203,7 @@ fn cases(full: bool) -> Vec<Case> {
         point,
         fixture: None,
         repair: None,
+        aside: None,
         shape: Shape::Raw,
     };
     let arms: &[&'static str] = if full {
@@ -1166,6 +1272,24 @@ fn cases(full: bool) -> Vec<Case> {
             });
         }
     }
+    let states = if full {
+        &ASIDE_STATES[..]
+    } else {
+        &ASIDE_STATES[..REDUCED_ASIDE_STATES]
+    };
+    for (state, points) in states {
+        for point in points.iter().copied().flatten() {
+            // The checkpoint of such a load creates its segment.
+            let writes_over = *point == KillPoint::CheckpointAfterHeader;
+            if writes_over && ["abort", "repair"].contains(state) {
+                continue;
+            }
+            cases.push(Case {
+                aside: Some(state),
+                ..case("aside", 0, *point)
+            });
+        }
+    }
     // The close-up on removal, at the first step of the collection that
     // removes its base, under each arm the matrix runs.
     for &arm in arms {
@@ -1205,8 +1329,22 @@ fn child_command(dir: &Path, arm: &str, shape: Shape) -> std::process::Command {
         .env(ENV_SHAPE, shape.name())
         .env_remove(ENV_MATRIX)
         .env_remove(ENV_UPGRADE)
-        .env_remove(ENV_REPAIR);
+        .env_remove(ENV_REPAIR)
+        .env_remove(ENV_ROLL)
+        .env_remove(ENV_RESUME);
     command
+}
+
+/// Run `child` armed at `target`, and hold that it reached its point there
+/// and aborted.
+fn killed(child: &mut std::process::Command, target: &str, marker: &Path, name: &str) {
+    let ended = child
+        .env(ENV_TARGET, target)
+        .env(ENV_MARKER, marker)
+        .output()
+        .expect("the child runs");
+    assert!(marker.exists(), "{name}: the child never reached {target}");
+    assert!(!ended.status.success(), "{name}: the child did not abort");
 }
 
 /// A directory the whole matrix runs under, removed when it is done.
@@ -1235,9 +1373,54 @@ fn damage_of(report: &crate::Recovery) -> String {
     }
 }
 
+/// Hold that a load of the case `name` gave this many warnings of its journal.
+fn warned(report: &crate::Recovery, times: usize, name: &str) {
+    let warnings = report.journal_warnings("");
+    assert_eq!(warnings.len(), times, "{name}: {warnings:?}");
+}
+
+/// The segments beside the directory at `dir` that a load sets aside, being
+/// those with a byte past their header that follow another save than the one
+/// the directory is. None where the directory is not in place, since a save
+/// has then put no other there.
+fn stale_beside(dir: &Path) -> Segments {
+    let all = Segments::of(dir);
+    let mut stale = Segments {
+        numbers: Vec::new(),
+        files: Vec::new(),
+        bytes: Vec::new(),
+    };
+    if !dir.exists() {
+        return stale;
+    }
+    let snapshot = expected_of(dir).base.snapshot;
+    for ((number, file), bytes) in all.numbers.into_iter().zip(all.files).zip(all.bytes) {
+        let follows = read_segment_header(&bytes, &file).map(|header| header.base.snapshot);
+        if bytes.len() > SEGMENT_HEADER_BYTES && follows.is_ok_and(|other| other != snapshot) {
+            stale.numbers.push(number);
+            stale.files.push(file);
+            stale.bytes.push(bytes);
+        }
+    }
+    stale
+}
+
+/// Hold that the quarantine beside `dir` holds `stale` whole and nothing
+/// else, and that there is none where `stale` is empty.
+fn holds_aside(dir: &Path, stale: &Segments, name: &str) {
+    if stale.numbers.is_empty() {
+        let quarantine = journal_path(dir).unwrap().join("quarantine");
+        assert!(!quarantine.exists(), "{name}: a quarantine folder is made");
+    } else {
+        assert_eq!(quarantine_of(dir), set_aside(stale), "{name}");
+    }
+}
+
 /// An upgrade case: the child loads a copy of the fixture armed at the
 /// point, and the directory it leaves opens holding every record the
-/// fixture records, at 5.0.0, and again on a second open.
+/// fixture records, at 5.0.0, and again on a second open. Neither load warns
+/// of the journal, and one left beside the directory once it is at 5.0.0
+/// goes whole into the quarantine.
 fn upgrade_case(work: &Path, case: &Case, name: &str) -> Option<String> {
     let fixture = case.fixture.unwrap();
     let dir = copy_fixture(fixture, &work.join(name));
@@ -1253,19 +1436,315 @@ fn upgrade_case(work: &Path, case: &Case, name: &str) -> Option<String> {
         "{name}: the upgrade never reached its point"
     );
     assert!(!status.status.success(), "{name}: the child did not abort");
+    let file = version_1_of(&dir);
+    let left = std::fs::read(&file)
+        .ok()
+        .filter(|_| manifest(&dir)["format_version"] == json!("5.0.0"));
     let (upgraded, report) = Collection::recover(&dir.to_string_lossy(), None, Durability::NoSync)
         .unwrap_or_else(|e| panic!("recovering {name} refused: {e}"));
+    let quarantine = journal_path(&dir).unwrap().join("quarantine");
+    assert_eq!(quarantine.exists(), left.is_some(), "{name}");
+    let held: Vec<_> = left
+        .map(|bytes| (name_of(&file), bytes))
+        .into_iter()
+        .collect();
+    assert_eq!(quarantine_of(&dir).0, held, "{name}");
     holds_fixture(&upgraded, fixture).unwrap_or_else(|e| panic!("after {name}: {e}"));
     assert_eq!(manifest(&dir)["format_version"], json!("5.0.0"), "{name}");
+    warned(&report, 0, name);
     drop(upgraded);
-    let (again, _) = Collection::recover(&dir.to_string_lossy(), None, Durability::NoSync)
+    let (again, reopened) = Collection::recover(&dir.to_string_lossy(), None, Durability::NoSync)
         .unwrap_or_else(|e| panic!("reopening {name} refused: {e}"));
     holds_fixture(&again, fixture).unwrap_or_else(|e| panic!("reopening {name}: {e}"));
+    warned(&reopened, 0, name);
     Some(format!(
         "{name}: upgraded from {:?} replayed {} damage {}",
         report.upgraded_from,
         report.replayed,
         damage_of(&report)
+    ))
+}
+
+/// The journal of format version 1 beside the directory at `dir`.
+fn version_1_of(dir: &Path) -> PathBuf {
+    FsStorage::at(dir).unwrap().legacy_journal_path().into()
+}
+
+/// The name of the file at `file`.
+fn name_of(file: &Path) -> String {
+    file.file_name().unwrap().to_string_lossy().into_owned()
+}
+
+/// What a collection holds, as a check of it.
+type Holds<'a> = Box<dyn Fn(&Collection) -> Result<(), String> + 'a>;
+
+/// Leave the files of another save beside a directory in `work`, by what
+/// `state` names. Gives the directory, those files by name with their bytes,
+/// and a check of what the directory holds.
+///
+/// `save` is a save that stopped once its directory was in place, beside four
+/// segments with records and one with none, whose name the next one takes.
+/// `namesake` is the same with part of a record in that one, as a failed
+/// write whose cut failed too leaves. `histories` is a directory beside two
+/// segments of another history. `abort` is a journal whose last call was
+/// withdrawn, which a load follows with a checkpoint, and `repair` one whose
+/// last call is damaged, each beside a segment that a checkpoint could not
+/// delete. `later` is a directory put back beside the segment, with no record
+/// in it, that a later save began, `later-twice` the same beside the segment of
+/// another later save as well, and `later-and-old` beside a segment of the
+/// save before. `upgrade` is an upgrade that stopped
+/// before it deleted the journal of format version 1, and `skipped` one whose
+/// journal holds a record that the directory had.
+fn left_beside<'a>(
+    work: &Path,
+    state: &str,
+    name: &str,
+    vectors: &'a [Vec<f32>],
+) -> (PathBuf, Vec<(String, Vec<u8>)>, Holds<'a>) {
+    let dir = work.join(format!("{name}.zdb"));
+    let marker = work.join(format!("{name}.first"));
+    let path = dir.to_string_lossy().into_owned();
+    let open = |path: &str| {
+        Collection::recover(path, None, Durability::PerCall)
+            .unwrap()
+            .0
+    };
+    let add = |collection: &Collection, records: &[usize]| {
+        let batch = records.iter().map(|&i| parsed(i, vectors)).collect();
+        collection.add_records(batch, vec![], false).total_errors
+    };
+    let holding = |records: &[usize]| -> Holds<'a> {
+        let present = records.iter().map(|i| (format!("r{i}"), Form::Original));
+        let present: BTreeMap<String, Form> = present.collect();
+        Box::new(move |held| holds_exactly(held, &present, vectors, Shape::Raw))
+    };
+    let with_records = |segments: Segments| -> Vec<(String, Vec<u8>)> {
+        let files = segments.files.iter().map(|file| name_of(Path::new(file)));
+        let files = files.zip(segments.bytes);
+        files
+            .filter(|(_, bytes)| bytes.len() > SEGMENT_HEADER_BYTES)
+            .collect()
+    };
+    match state {
+        "save" | "namesake" => {
+            let mut child = child_command(&dir, "sync", Shape::Raw);
+            killed(
+                child.env(ENV_ROLL, "1"),
+                "7:save:after_commit",
+                &marker,
+                name,
+            );
+            let mut segments = Segments::of(&dir);
+            assert_eq!(segments.numbers.len(), 5, "{name}: {:?}", segments.numbers);
+            if state == "namesake" {
+                segments.bytes[4].extend_from_slice(&[7; 9]);
+                std::fs::write(&segments.files[4], &segments.bytes[4]).unwrap();
+            }
+            let expected = acknowledged(&dir.with_extension("ack"));
+            let holds = move |held: &Collection| {
+                holds_exactly(held, &expected.present, vectors, Shape::Raw)
+            };
+            (dir, with_records(segments), Box::new(holds))
+        }
+        "histories" => {
+            zeusdb_vector_core::set_segment_roll_bytes(1);
+            let collection = Collection::build(declaration(), None);
+            collection.journal_to(&path, Durability::PerCall).unwrap();
+            add(&collection, &[0, 1, 2]);
+            collection.checkpoint().unwrap();
+            drop(collection);
+            let other = copy_journaled(&dir, &format!("{name}-other.zdb"));
+            let taking = open(&other.to_string_lossy());
+            add(&taking, &[3]);
+            add(&taking, &[4]);
+            drop(taking);
+            let carried = open(&path);
+            add(&carried, &[5, 6, 7]);
+            add(&carried, &[8]);
+            carried.checkpoint().unwrap();
+            add(&carried, &[9]);
+            drop(carried);
+            zeusdb_vector_core::set_segment_roll_bytes(0);
+            let old = Segments::of(&other);
+            put_back(&dir, &old);
+            (dir, with_records(old), holding(&[0, 1, 2, 5, 6, 7, 8, 9]))
+        }
+        "abort" | "repair" => {
+            let storage = FaultyStorage::at(&dir);
+            let collection = Collection::build(declaration(), None);
+            let sink = sink_over(
+                &storage,
+                &dir,
+                collection.collection_id(),
+                Durability::PerCall,
+            );
+            collection.attach_sink(Box::new(sink));
+            collection.save(&path).unwrap();
+            add(&collection, &[0, 1, 2]);
+            let old = Segments::of(&dir);
+            collection.checkpoint().unwrap();
+            add(&collection, &[3]);
+            let kept = Segments::of(&dir).bytes[0].len();
+            storage.faults.syncs.arm(0, usize::from(state == "abort"));
+            let refused = add(&collection, &[4, 5]);
+            assert_eq!(refused, if state == "abort" { 2 } else { 0 }, "{name}");
+            drop(collection);
+            if state == "repair" {
+                let mut live = Segments::of(&dir);
+                live.bytes[0][kept + JOURNAL_RECORD_HEADER_BYTES] ^= 1;
+                put_back(&dir, &live);
+            }
+            put_back(&dir, &old);
+            (dir, with_records(old), holding(&[0, 1, 2, 3]))
+        }
+        "later" | "later-twice" | "later-and-old" => {
+            let collection = Collection::build(declaration(), None);
+            collection.journal_to(&path, Durability::PerCall).unwrap();
+            add(&collection, &[0, 1, 2]);
+            let old = Segments::of(&dir);
+            collection.checkpoint().unwrap();
+            let earlier = work.join(format!("{name}-earlier.zdb"));
+            copy_tree(&dir, &earlier);
+            add(&collection, &[3, 4]);
+            collection.checkpoint().unwrap();
+            let first_later = Segments::of(&dir);
+            if state == "later-twice" {
+                add(&collection, &[5, 6]);
+                collection.checkpoint().unwrap();
+            }
+            drop(collection);
+            put_back(&dir, &first_later);
+            std::fs::remove_dir_all(&dir).unwrap();
+            std::fs::rename(&earlier, &dir).unwrap();
+            let mut beside = Vec::new();
+            if state == "later-and-old" {
+                put_back(&dir, &old);
+                beside = with_records(old);
+            }
+            (dir, beside, holding(&[0, 1, 2]))
+        }
+        "upgrade" => {
+            let dir = copy_fixture(FIXTURES[0], &work.join(name));
+            let mut child = child_command(&dir, "upgrade", Shape::Raw);
+            let child = child.env(ENV_UPGRADE, "1");
+            killed(child, "0:upgrade:after_commit", &marker, name);
+            let file = version_1_of(&dir);
+            let old = vec![(name_of(&file), std::fs::read(&file).unwrap())];
+            (dir, old, Box::new(|held| holds_fixture(held, FIXTURES[0])))
+        }
+        "skipped" => {
+            let dir = copy_fixture(FIXTURES[0], &work.join(name));
+            with_an_earlier_record(&dir);
+            let file = version_1_of(&dir);
+            let old = vec![(name_of(&file), std::fs::read(&file).unwrap())];
+            (dir, old, Box::new(|held| holds_fixture(held, FIXTURES[0])))
+        }
+        _ => panic!("no state is called {state}"),
+    }
+}
+
+/// A case of the files of another save: a child loads a directory with such
+/// files beside it, armed at the point, and a load, a second one, a repair and
+/// a load again are each held to the records, to the files, which stand whole
+/// at every step, and to what they warn. The segment that a later save began
+/// goes once a load has warned of it.
+fn aside_case(work: &Path, case: &Case, name: &str, vectors: &[Vec<f32>]) -> Option<String> {
+    let state = case.aside.unwrap();
+    let (dir, old, holds) = left_beside(work, state, name, vectors);
+    let journal = journal_path(&dir).unwrap();
+    let file = version_1_of(&dir);
+    let stand = |when: &str| {
+        let held = files_under(&[&journal, &file]);
+        for (name_held, bytes) in &old {
+            let whole =
+                |(at, held): &(PathBuf, Vec<u8>)| name_of(at) == *name_held && held == bytes;
+            assert!(
+                held.iter().any(whole),
+                "{name}, {when}: {name_held} is not whole"
+            );
+        }
+    };
+    let of_a_later_save = state.starts_with("later").then(|| {
+        let last = Segments::of(&dir).numbers.last().copied();
+        last.expect("the later save began a segment")
+    });
+    let mut child = child_command(&dir, "aside", Shape::Raw);
+    let how = if state == "repair" {
+        ENV_REPAIR
+    } else {
+        ENV_UPGRADE
+    };
+    let target = format!("0:{}", case.point.name());
+    let marker = work.join(format!("{name}.marker"));
+    killed(child.env(how, "1"), &target, &marker, name);
+    stand("the stop");
+
+    let to_move = old.iter().any(|(file, _)| journal.join(file).exists());
+    let left = Segments::of(&dir).numbers;
+    let later = of_a_later_save.is_some_and(|number| left.contains(&number));
+    let deleted = case.point == KillPoint::PassedOverAfterDelete;
+    assert_eq!(
+        later,
+        of_a_later_save.is_some() && !deleted,
+        "{name}: {left:?}"
+    );
+    let unexplained = matches!(state, "histories" | "later-and-old") && to_move;
+    let unexplained = usize::from(unexplained) + usize::from(later);
+    // A plain load refuses the damage until the repair that stopped has cut it.
+    let damaged = case.point == KillPoint::RepairAfterQuarantine;
+    let plain = JournalPolicy::Replay(Durability::NoSync);
+    let repair = JournalPolicy::Repair(Durability::NoSync);
+    let first = if damaged { repair } else { plain };
+    let loads = [
+        ("the load after it", first, unexplained),
+        ("a second load", plain, 0),
+        ("a repair", repair, 0),
+        ("a load after that", plain, 0),
+    ];
+    for (n, (when, policy, warnings)) in loads.into_iter().enumerate() {
+        let (held, report) = Collection::recover_with(&dir.to_string_lossy(), None, policy)
+            .unwrap_or_else(|e| panic!("{name}, {when}: refused: {e}"));
+        holds(&held).unwrap_or_else(|e| panic!("{name}, {when}: {e}"));
+        let aside = |note: &&Note| !matches!(note, Note::RepairStopped { .. });
+        assert_eq!(
+            report.notes.iter().filter(aside).count(),
+            warnings,
+            "{name}, {when}"
+        );
+        let of_later = |note: &Note| {
+            matches!(
+                note,
+                Note::JournalLater { kept: 4, later, .. } if Some(later + 1) == of_a_later_save
+            )
+        };
+        assert_eq!(
+            report.notes.iter().any(of_later),
+            later && n == 0,
+            "{name}, {when}: {:?}",
+            report.notes
+        );
+        held.end_load()
+            .unwrap_or_else(|e| panic!("{name}, {when}: {e}"));
+        assert!(
+            n == 0 || report.repair.is_none(),
+            "{name}, {when}: it cut the journal"
+        );
+        drop(held);
+        stand(when);
+    }
+    let (files, folders, unsealed) = quarantine_of(&dir);
+    assert!(!unsealed, "{name}: a repair's marker is left");
+    assert!(
+        old.iter().all(|file| files.contains(file)),
+        "{name}: a file did not move"
+    );
+    if of_a_later_save.is_some() {
+        assert_eq!(Segments::of(&dir).numbers, [5], "{name}");
+        assert_eq!(files, old, "{name}");
+    }
+    Some(format!(
+        "{name}: {} files stand whole in {folders:?}, {unexplained} warnings",
+        old.len()
     ))
 }
 
@@ -1278,7 +1757,8 @@ fn kept_records(calls: usize) -> BTreeMap<String, Form> {
 
 /// A repair case: a damaged journal, a child loading it with a repair armed
 /// at the point, then a plain load, a second repair and a plain load again,
-/// each held to the calls the repair keeps.
+/// each held to the calls the repair keeps and to the warning it gives of what
+/// the repair set aside.
 fn repair_case(work: &Path, case: &Case, name: &str, vectors: &[Vec<f32>]) -> Option<String> {
     let class = case.repair.unwrap();
     let dir = work.join(format!("{name}.zdb"));
@@ -1300,7 +1780,7 @@ fn repair_case(work: &Path, case: &Case, name: &str, vectors: &[Vec<f32>]) -> Op
     // A plain load meets the damage where the child died before its cut,
     // and the journal the cut left otherwise.
     match Collection::recover(&dir.to_string_lossy(), None, Durability::NoSync) {
-        Ok((plain, _)) => {
+        Ok((plain, report)) => {
             assert_ne!(
                 case.point,
                 KillPoint::RepairAfterQuarantine,
@@ -1308,6 +1788,7 @@ fn repair_case(work: &Path, case: &Case, name: &str, vectors: &[Vec<f32>]) -> Op
             );
             holds_exactly(&plain, &kept, vectors, Shape::Raw)
                 .unwrap_or_else(|e| panic!("{name}, the plain load: {e}"));
+            warned(&report, 1, name);
         }
         Err(error) => assert_eq!(
             case.point,
@@ -1325,6 +1806,10 @@ fn repair_case(work: &Path, case: &Case, name: &str, vectors: &[Vec<f32>]) -> Op
     .unwrap_or_else(|e| panic!("{name}: the second repair refused: {e}"));
     holds_exactly(&repaired, &kept, vectors, Shape::Raw)
         .unwrap_or_else(|e| panic!("{name}, the second repair: {e}"));
+    // The second repair goes on in the folder of the first where the journal
+    // is still damaged, and otherwise says what that one set aside.
+    let stopped = usize::from(case.point != KillPoint::RepairAfterQuarantine);
+    warned(&report, stopped, name);
     drop(repaired);
     let (files, folders, unsealed) = quarantine_of(&dir);
     assert_eq!(folders.len(), 1, "{name}: one quarantine folder");
@@ -1338,10 +1823,11 @@ fn repair_case(work: &Path, case: &Case, name: &str, vectors: &[Vec<f32>]) -> Op
     );
 
     // And the directory opens plainly from then on.
-    let (again, _) = Collection::recover(&dir.to_string_lossy(), None, Durability::NoSync)
+    let (again, reopened) = Collection::recover(&dir.to_string_lossy(), None, Durability::NoSync)
         .unwrap_or_else(|e| panic!("{name}: reopening after the repair refused: {e}"));
     holds_exactly(&again, &kept, vectors, Shape::Raw)
         .unwrap_or_else(|e| panic!("{name}, reopened: {e}"));
+    warned(&reopened, 0, name);
     Some(format!(
         "{name}: kept {} calls, second repair cut {} checkpoint {:?}",
         calls,
@@ -1401,6 +1887,52 @@ fn lock_case(work: &Path, name: &str, vectors: &[Vec<f32>]) -> Option<String> {
     Some(format!("{name}: the lock was released with the process"))
 }
 
+/// `journal_to` killed once its save is in place and before it writes its
+/// first segment. The directory opens with what the save wrote, the load
+/// notes the journal and writes the segment, and the script run from there
+/// reaches its end.
+#[test]
+fn a_journal_to_killed_before_its_first_segment_opens_and_the_script_runs_on() {
+    let temp = TempDir::new("crash-tests");
+    let dir = temp.at("opened.zdb");
+    let marker = temp.at("opened.marker");
+    let point = KillPoint::CheckpointAfterSaveBeforeRoll;
+    let status = child_command(&dir, "sync", Shape::Raw)
+        .env(ENV_TARGET, format!("journal_to:{}", point.name()))
+        .env(ENV_MARKER, &marker)
+        .env_remove(ENV_RESUME)
+        .output()
+        .expect("the child runs");
+    assert!(marker.exists(), "the child never reached its point");
+    assert!(!status.status.success(), "the child did not abort");
+    assert!(Segments::of(&dir).numbers.is_empty());
+    let (opened, report) = Collection::recover(&dir.to_string_lossy(), None, Durability::NoSync)
+        .unwrap_or_else(|e| panic!("recovering the directory refused: {e}"));
+    assert_eq!(opened.len(), 0);
+    assert!(
+        matches!(report.notes[..], [Note::JournalEmpty(_)]),
+        "{report:?}"
+    );
+    drop(opened);
+
+    let status = child_command(&dir, "sync", Shape::Raw)
+        .env(ENV_TARGET, "")
+        .env(ENV_RESUME, "1")
+        .env_remove(ENV_MARKER)
+        .output()
+        .expect("the child resumes");
+    assert!(
+        status.status.success(),
+        "the script failed:\n{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let expected = acknowledged(&dir.with_extension("ack"));
+    assert!(expected.finished, "the script did not reach its end");
+    let (recovered, _) = Collection::recover(&dir.to_string_lossy(), None, Durability::NoSync)
+        .unwrap_or_else(|e| panic!("reopening the directory refused: {e}"));
+    holds(&recovered, &expected, &corpus(), None, Shape::Raw).unwrap_or_else(|e| panic!("{e}"));
+}
+
 /// The child sets its own error mode before it runs a case. Started with
 /// the system's default error mode, which holds neither flag, it reports a
 /// mode that holds both flags of [`QUIET_ABORT_MODE`], so the abort of an
@@ -1448,7 +1980,8 @@ fn the_kill_matrixs_child_aborts_under_a_quiet_error_mode() {
 /// renames where its directory does not exist yet, the half record of a
 /// step the failing arm fails, whose sync is the sync that arm fails, and
 /// the points after the commit of such a step, and the parent says so
-/// rather than failing on them.
+/// rather than failing on them. No load of a case outside a repair, two
+/// histories and a later save warns of the journal.
 #[test]
 fn the_kill_matrix_holds_at_every_point() {
     let full = std::env::var(ENV_MATRIX).as_deref() == Ok("full");
@@ -1468,6 +2001,11 @@ fn the_kill_matrix_holds_at_every_point() {
         }
         if case.repair.is_some() {
             lines.extend(repair_case(&work.0, case, &name, &vectors));
+            reached += 1;
+            continue;
+        }
+        if case.aside.is_some() {
+            lines.extend(aside_case(&work.0, case, &name, &vectors));
             reached += 1;
             continue;
         }
@@ -1503,12 +2041,18 @@ fn the_kill_matrix_holds_at_every_point() {
             "the child reached {name} and did not abort"
         );
 
+        // The parent's loads take a segment to be full at the length the
+        // child's writer rolled at.
+        zeusdb_vector_core::set_segment_roll_bytes(roll_length(&vectors));
+
         // What the child had acknowledged, and what opening the directory
         // again gives back.
         let expected = acknowledged(&dir.with_extension("ack"));
+        let stale = stale_beside(&dir);
         let (recovered, report) =
             Collection::recover(&dir.to_string_lossy(), None, Durability::NoSync)
                 .unwrap_or_else(|e| panic!("recovering {name} refused: {e}"));
+        holds_aside(&dir, &stale, &name);
         let unacknowledged = holds(&recovered, &expected, &vectors, in_flight, case.shape)
             .unwrap_or_else(|e| panic!("after {name}: {e}"));
         assert!(
@@ -1519,6 +2063,7 @@ fn the_kill_matrix_holds_at_every_point() {
             "recovering {name} found damage no crash produces: {:?}",
             report.damage
         );
+        warned(&report, 0, &name);
         // A save killed between its two renames left the whole index
         // beside the target and nothing at it, so opening it is the rename
         // back and then the load. Nothing else reaches that.
@@ -1531,8 +2076,8 @@ fn the_kill_matrix_holds_at_every_point() {
             .unwrap_or_else(|e| panic!("the backup after {name}: {e}"));
         lines.push(format!(
             "{name}: {} acknowledged, {} refused, {unacknowledged} unacknowledged present, \
-             replayed {} withdrawn {} skipped {} segments {} aside {} checkpoint {:?} damage {} \
-             backup {backup}",
+             replayed {} withdrawn {} skipped {} segments {} aside {} set aside {} checkpoint \
+             {:?} damage {} backup {backup}",
             expected.present.len(),
             expected.refused.len(),
             report.replayed,
@@ -1540,6 +2085,7 @@ fn the_kill_matrix_holds_at_every_point() {
             report.skipped,
             report.segments,
             report.restored_from_aside,
+            stale.numbers.len(),
             report.checkpoint_taken,
             damage_of(&report)
         ));
@@ -1566,11 +2112,15 @@ fn the_kill_matrix_holds_at_every_point() {
             HIGHEST_RECORD - expected.refused.len() + case.shape.kept(),
             "the finished script holds every record but the one it removes and those refused"
         );
-        let (recovered, _) = Collection::recover(&dir.to_string_lossy(), None, Durability::NoSync)
-            .unwrap_or_else(|e| panic!("reopening {name} after the resume refused: {e}"));
+        let (recovered, report) =
+            Collection::recover(&dir.to_string_lossy(), None, Durability::NoSync)
+                .unwrap_or_else(|e| panic!("reopening {name} after the resume refused: {e}"));
         holds(&recovered, &expected, &vectors, None, case.shape)
             .unwrap_or_else(|e| panic!("after resuming {name}: {e}"));
+        warned(&report, 0, &name);
+        holds_aside(&dir, &stale, &name);
         drop(recovered);
+        zeusdb_vector_core::set_segment_roll_bytes(0);
         let finished = backup_holds(&dir, &expected, &vectors, None, case.shape)
             .unwrap_or_else(|e| panic!("the backup after resuming {name}: {e}"));
         assert_eq!(finished, "as it was", "{name}: the last backup stands");
@@ -1606,6 +2156,7 @@ fn the_kill_matrix_holds_at_every_point() {
         .filter(|case| {
             case.fixture.is_some()
                 || case.repair.is_some()
+                || case.aside.is_some()
                 || !unreachable.contains(&case_name(case))
         })
         .map(|case| case.point.name())
